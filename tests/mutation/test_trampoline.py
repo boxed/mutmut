@@ -6,12 +6,15 @@ The functions under test are similar to how file_mutation.py would output the mu
 import asyncio
 import inspect
 import os
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
 from typing_extensions import Self
 
+import mutmut.mutation.trampoline
 from mutmut.mutation.trampoline import get_mutant_under_test
+from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.mutation.trampoline import wrap_in_trampoline
 
@@ -457,3 +460,95 @@ class TestClassMethods:
         assert type(SomeNumberChild.add_zero(123)) is SomeNumberChild, "Should use the subclass"
         # assert type(SomeNumberChild(1).add_zero(123)) is SomeNumberChild, 'Should use the subclass'
         # assert SomeNumberChild.add_zero(123).number == 123, 'Should use the subclass'
+
+
+mutants_return_value = {}
+mutants_call_return_value = {}
+
+
+@wrap_in_trampoline(mutants_return_value)
+def return_value(a: int) -> int:
+    return a
+
+
+def x_return_value__mutmut_orig(a: int) -> int:
+    return a
+
+
+@wrap_in_trampoline(mutants_call_return_value)
+def call_return_value(a: int) -> int:
+    return return_value(a)
+
+
+def x_call_return_value__mutmut_orig(a: int) -> int:
+    return return_value(a)
+
+
+mutants_return_value["_mutmut_orig"] = x_return_value__mutmut_orig
+mutants_call_return_value["_mutmut_orig"] = x_call_return_value__mutmut_orig
+
+
+class TestStatsRun:
+    @pytest.fixture
+    def recorded_hits(self, monkeypatch):
+        """Run the trampolines in stats mode and collect the hits they record."""
+        hits = []
+        monkeypatch.setattr(
+            mutmut.mutation.trampoline,
+            "record_trampoline_hit",
+            lambda name, caller=None: hits.append(name),
+        )
+        monkeypatch.setenv("MUTANT_UNDER_TEST", "stats")
+        # set_dependency_tracking_depth() writes os.environ, which monkeypatch restores afterwards
+        monkeypatch.setenv("MUTMUT_DEPENDENCY_DEPTH", "-1")
+        yield hits
+        set_dependency_tracking_depth(None)
+
+    def test_dependency_tracking_depth_set_in_process_limits_hits(self, recorded_hits):
+        """
+        The stats run records only calls up to the dependency tracking depth given to set_dependency_tracking_depth().
+
+        A call at depth 1 (return_value called by call_return_value) is not recorded with depth 1.
+        """
+        set_dependency_tracking_depth(1)
+        assert call_return_value(2) == 2
+        assert recorded_hits == [f"{__name__}.x_call_return_value"]
+
+        recorded_hits.clear()
+        set_dependency_tracking_depth(-1)
+        assert call_return_value(2) == 2
+        assert recorded_hits == [f"{__name__}.x_call_return_value", f"{__name__}.x_return_value"]
+
+    def test_dependency_tracking_depth_falls_back_to_env(self, recorded_hits, monkeypatch):
+        """
+        The stats run reads the dependency tracking depth from MUTMUT_DEPENDENCY_DEPTH when it was not set in process.
+        """
+        set_dependency_tracking_depth(None)
+        monkeypatch.setenv("MUTMUT_DEPENDENCY_DEPTH", "1")
+        assert call_return_value(2) == 2
+        assert recorded_hits == [f"{__name__}.x_call_return_value"]
+
+    def test_qualified_name_is_built_once_per_trampoline(self, recorded_hits, monkeypatch):
+        """
+        The stats run builds the qualified name of a trampolined function on its first call only.
+
+        A function in an inner loop runs millions of times in one test.
+        """
+        mutants = {}
+
+        @wrap_in_trampoline(mutants)
+        def return_value_once(a: int) -> int:
+            return a
+
+        def x_return_value_once__mutmut_orig(a: int) -> int:
+            return a
+
+        mutants["_mutmut_orig"] = x_return_value_once__mutmut_orig
+        mangle = Mock(wraps=mutmut.mutation.trampoline.mangled_name_from_mutant_name)
+        monkeypatch.setattr(mutmut.mutation.trampoline, "mangled_name_from_mutant_name", mangle)
+
+        for _ in range(3):
+            assert return_value_once(2) == 2
+
+        assert recorded_hits == [f"{__name__}.x_return_value_once"] * 3
+        assert mangle.call_count == 1

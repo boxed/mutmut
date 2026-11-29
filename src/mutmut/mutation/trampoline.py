@@ -51,11 +51,38 @@ def get_mutant_under_test() -> str:
     If the key is missing (for example after ``patch.dict(..., clear=True)``),
     fall back to the process-local copy set by ``set_mutant_under_test``.
     """
-    if "MUTANT_UNDER_TEST" in os.environ:
+    # The trampoline calls this on every call of a mutated function, so read os.environ once.
+    try:
         return os.environ["MUTANT_UNDER_TEST"]
+    except KeyError:
+        pass
     if _mutant_under_test is not None:
         return _mutant_under_test
     return ""
+
+
+# Process-local copy of the dependency tracking depth of the stats run, so the trampoline
+# does not read and parse ``MUTMUT_DEPENDENCY_DEPTH`` on every call.
+_dependency_tracking_depth: int | None = None
+
+
+def set_dependency_tracking_depth(depth: int | None) -> None:
+    """Record the dependency tracking depth of the stats run in process-local state.
+
+    ``None`` clears it so the trampoline falls back to ``os.environ``. An int value is
+    also mirrored into ``MUTMUT_DEPENDENCY_DEPTH`` for processes that do not inherit it.
+    """
+    global _dependency_tracking_depth
+    _dependency_tracking_depth = depth
+    if depth is not None:
+        os.environ["MUTMUT_DEPENDENCY_DEPTH"] = str(depth)
+
+
+def get_dependency_tracking_depth() -> int:
+    """Return the dependency tracking depth of the stats run, -1 for no limit."""
+    if _dependency_tracking_depth is not None:
+        return _dependency_tracking_depth
+    return int(os.environ.get("MUTMUT_DEPENDENCY_DEPTH", "-1"))
 
 
 def get_class_attribute(owner: Any, name: str) -> Any:
@@ -82,7 +109,12 @@ def wrap_in_trampoline(
         or to the currently active mutated method.
         """
 
+        # The qualified name of the original function, built on the first call in the stats run.
+        # It cannot be built here: the mutants dict is filled after the function is defined.
+        orig_qual_name: str | None = None
+
         def trampoline(*args: P.args, **kwargs: P.kwargs) -> R:
+            nonlocal orig_qual_name
             # orig_func is the non-mutated implementation.
             # we do not use `decorated_func` directly,
             # because using the func via SomeClass.foo makes it easier for classmethod wrapping
@@ -104,9 +136,11 @@ def wrap_in_trampoline(
                 )
 
             if mutant_under_test == "stats":
-                orig_qual_name = f"{orig_func.__module__}.{mangled_name_from_mutant_name(orig_func.__name__)}"
+                if orig_qual_name is None:
+                    orig = mutants_dict["_mutmut_orig"]
+                    orig_qual_name = f"{orig.__module__}.{mangled_name_from_mutant_name(orig.__name__)}"
                 caller_name, depth = MutmutCallStack.get()
-                max_depth = int(os.environ.get("MUTMUT_DEPENDENCY_DEPTH", "-1"))
+                max_depth = get_dependency_tracking_depth()
                 if max_depth == -1 or depth < max_depth:
                     record_trampoline_hit(orig_qual_name, caller=caller_name)
                     token = MutmutCallStack.set((orig_qual_name, depth + 1))
