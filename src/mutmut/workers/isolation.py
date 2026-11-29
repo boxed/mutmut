@@ -665,9 +665,11 @@ class ForkServerRunner(MutantRunner):
 
         if self.work_pipe_write is None:
             raise RuntimeError("ForkServerRunner not started - call startup() first")
-        send_message(self.work_pipe_write, (mutant_name, list(tests), cpu_time_limit))
+        # Run fast tests first.
+        tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+        send_message(self.work_pipe_write, (mutant_name, tests_sorted, cpu_time_limit))
         self._pending.add(mutant_name)
-        self._pending_work[mutant_name] = (list(tests), cpu_time_limit, estimated_time, datetime.now())
+        self._pending_work[mutant_name] = (tests_sorted, cpu_time_limit, estimated_time, datetime.now())
 
     def has_capacity(self) -> bool:
         return len(self._pending) < self.max_workers

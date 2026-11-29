@@ -271,6 +271,22 @@ class TestForkRunnerNoTestMutants:
         assert runner.pending_count() == 0
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+def test_forkserver_runner_sends_fast_tests_first(monkeypatch):
+    """The test run stops at the first failure, so a mutant is killed soonest if its fastest tests run first."""
+    monkeypatch.setattr(state(), "duration_by_test", {"test_slow": 3.0, "test_fast": 0.1, "test_medium": 1.0})
+    runner = ForkServerRunner(max_workers=1, test_runner_class=object, test_runner_args={})
+    r, runner.work_pipe_write = os.pipe()
+    try:
+        runner.submit(
+            "mod.x_foo__mutmut_1", ["test_slow", "test_fast", "test_medium"], cpu_time_limit=1, estimated_time=0.0
+        )
+        assert recv_message(r) == ("mod.x_foo__mutmut_1", ["test_fast", "test_medium", "test_slow"], 1)
+    finally:
+        os.close(r)
+        os.close(runner.work_pipe_write)
+
+
 class TestGetMutantRunner:
     """Tests for the get_mutant_runner factory."""
 
