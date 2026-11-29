@@ -152,3 +152,85 @@ def test_import_warmup_imports_listed_modules_and_skips_failures(patch_config, m
     monkeypatch.setattr(harness.importlib, "import_module", fake_import)
     harness.PytestRunner().warm_up()
     assert imported == ["json", "missing_module", "decimal"]
+
+
+def test_only_the_clean_run_gets_the_clean_run_args(patch_config, monkeypatch):
+    calls = []
+
+    def fake_execute_pytest(self, params, **kwargs):
+        calls.append(params)
+        return 0
+
+    patch_config("pytest_add_cli_args_clean_run", ["-n", "auto"])
+    monkeypatch.setattr(PytestRunner, "execute_pytest", fake_execute_pytest)
+    runner = PytestRunner()
+
+    runner.run_clean_tests(tests=["tests/test_mod.py::test_first"])
+    runner.run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=["tests/test_mod.py::test_first"])
+    runner.run_stats(tests=["tests/test_mod.py::test_first"])
+
+    clean, mutant, stats = calls
+    assert clean[-4:] == ["-p", "mutmut.runners.xdist_worker", "-n", "auto"]
+    assert "-n" not in mutant
+    assert "-n" not in stats
+
+
+class TestStatsRunUnderXdist:
+    @staticmethod
+    def _run_stats(patch_config, monkeypatch, stats_run_args):
+        captured = {}
+
+        def fake_execute_pytest(self, params, **kwargs):
+            captured["params"] = params
+            (captured["collector"],) = kwargs["plugins"]
+            return 0
+
+        patch_config("pytest_add_cli_args_stats_run", stats_run_args)
+        monkeypatch.setattr(PytestRunner, "execute_pytest", fake_execute_pytest)
+        PytestRunner().run_stats(tests=[])
+        return captured["params"], captured["collector"]
+
+    def test_stats_run_args_load_the_worker_plugin(self, patch_config, monkeypatch):
+        params, _ = self._run_stats(patch_config, monkeypatch, ["-n", "auto"])
+        assert params[-4:] == ["-p", "mutmut.runners.xdist_worker", "-n", "auto"]
+
+    def test_no_stats_run_args_leave_the_run_as_it_was(self, patch_config, monkeypatch):
+        params, _ = self._run_stats(patch_config, monkeypatch, [])
+        assert "mutmut.runners.xdist_worker" not in params
+
+    def test_workers_get_the_project_root_and_prefix(self, patch_config, monkeypatch, tmp_path):
+        _, collector = self._run_stats(patch_config, monkeypatch, ["-n", "auto"])
+        node = SimpleNamespace(workerinput={})
+        collector.pytest_configure_node(node)
+        assert node.workerinput == {"mutmut_project_root": str(tmp_path), "mutmut_prefix": "mutants/"}
+
+    def test_hits_from_the_workers_are_merged(self, patch_config, monkeypatch):
+        _, collector = self._run_stats(patch_config, monkeypatch, ["-n", "auto"])
+        state().tests_by_mangled_function_name["pkg.mod.x_table"].add("tests/test_mod.py::test_first")
+        for output in (
+            {"mutmut_tests_by_mangled_function_name": {"pkg.mod.x_table": ["tests/test_mod.py::test_second"]}},
+            {
+                "mutmut_tests_by_mangled_function_name": {"pkg.mod.x_chair": ["tests/test_mod.py::test_third"]},
+                "mutmut_function_dependencies": {"pkg.mod.x_chair": ["pkg.mod.x_table"]},
+            },
+            {},  # a worker that went down before it finished
+        ):
+            collector.pytest_testnodedown(SimpleNamespace(workeroutput=output), None)
+
+        assert dict(state().tests_by_mangled_function_name) == {
+            "pkg.mod.x_table": {"tests/test_mod.py::test_first", "tests/test_mod.py::test_second"},
+            "pkg.mod.x_chair": {"tests/test_mod.py::test_third"},
+        }
+        assert state().function_dependencies["pkg.mod.x_chair"] == {"pkg.mod.x_table"}
+
+    def test_durations_come_from_the_reports_of_the_workers(self, patch_config, monkeypatch):
+        _, collector = self._run_stats(patch_config, monkeypatch, ["-n", "auto"])
+        nodeid = "tests/test_mod.py::test_first"
+        collector.pytest_runtest_logstart(nodeid, None)
+        for when, duration in (("setup", 1.0), ("call", 0.25), ("teardown", 2.0)):
+            report = SimpleNamespace(node=object(), when=when, nodeid=nodeid, duration=duration)
+            collector.pytest_runtest_logreport(report)
+        # Without xdist, makereport already counted the call, so a report without a node adds nothing.
+        collector.pytest_runtest_logreport(SimpleNamespace(when="call", nodeid=nodeid, duration=4.0))
+
+        assert state().duration_by_test[nodeid] == 0.25

@@ -545,6 +545,10 @@ class _RecordingTestRunner:
         self._record()
         return 0
 
+    def run_clean_tests(self, *, tests):
+        self._record()
+        return 0
+
     def run_forced_fail(self):
         self._record()
         return 1
