@@ -75,6 +75,44 @@ def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
     return f"{message}\n\nTraceback from the child process:\n{child_traceback}"
 
 
+def _lead_own_process_group(pid: int) -> None:
+    """Make a forked mutant worker the leader of its own process group.
+
+    Both sides of the fork call this (the child with pid 0), so the group exists
+    before either relies on it. Processes the mutant's tests start join the group,
+    which lets ``_end_process_group`` find them after the worker has exited.
+    """
+    try:
+        os.setpgid(pid, 0)
+    except OSError:
+        pass  # The child has already exited.
+
+
+def _drop_inherited_stop_handlers(*handlers: Any) -> None:
+    """Let SIGTERM/SIGHUP end a forked child again if it inherited one of ``handlers``.
+
+    Those handlers stop all of mutmut (or the whole fork server), not just the child.
+    Signals someone chose to ignore, such as nohup's SIGHUP, stay ignored.
+    """
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) in handlers:
+            signal.signal(sig, signal.SIG_DFL)
+
+
+def _end_process_group(pgid: int, sig: int = signal.SIGTERM) -> None:
+    """Signal whatever is left of a mutant worker's process group.
+
+    Workers end with ``os._exit()``, which skips atexit hooks, so process pools
+    started by tests (joblib/loky, multiprocessing) are never shut down and would
+    outlive every mutant. SIGTERM rather than SIGKILL lets their resource trackers
+    clean up shared memory when the workers' pipes close.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass  # Nothing is left in the group.
+
+
 def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Fork a child to run a function, return its result via pipe.
 
@@ -408,6 +446,7 @@ class ForkServerRunner(MutantRunner):
         pid = os.fork()
         if pid == 0:
             # Child: become the fork server.
+            _drop_inherited_stop_handlers(signal.default_int_handler)
             os.close(self.work_pipe_write)
             os.close(self.result_pipe_read)
             try:
@@ -541,17 +580,16 @@ class ForkServerRunner(MutantRunner):
         running: dict[int, ForkServerRunner.RunningChild] = {}
 
         def terminate(signum: int, frame: Any) -> None:
-            # The parent SIGTERMs us on Ctrl-C. Take the grandchildren down too,
-            # otherwise they are reparented to init and keep burning CPU until
-            # their RLIMIT_CPU fires.
+            # The parent SIGTERMs us on Ctrl-C, and a hangup reaches us directly.
+            # Take the grandchildren down too, otherwise they are reparented to
+            # init and keep burning CPU until their RLIMIT_CPU fires.
             for child_pid in list(running):
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _end_process_group(child_pid, signal.SIGKILL)
             os._exit(0)
 
         signal.signal(signal.SIGTERM, terminate)
+        if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:  # Keep running under nohup.
+            signal.signal(signal.SIGHUP, terminate)
 
         while True:
             self._reap_children(running, result_fd, forkserver_logger, sigchld_pipe_r, block=False)
@@ -589,6 +627,8 @@ class ForkServerRunner(MutantRunner):
             child_pid = os.fork()
             if child_pid == 0:
                 # Grandchild: run this mutant's tests under a CPU limit.
+                _lead_own_process_group(0)
+                _drop_inherited_stop_handlers(terminate)
                 worker_logger = get_logger(f"mutmut.forkserver.worker.{os.getpid()}")
                 worker_logger.debug(f"Starting {mutant_name} ({len(tests)} tests)")
 
@@ -606,6 +646,7 @@ class ForkServerRunner(MutantRunner):
                 worker_logger.debug(f"Finished {mutant_name}: exit={exit_code}")
                 os._exit(exit_code)
 
+            _lead_own_process_group(child_pid)
             running[child_pid] = self.RunningChild(mutant_name, time.time(), wall_timeout)
             # A background thread sends SIGXCPU when the wall timeout expires.
             register_timeout(child_pid, wall_timeout)
@@ -651,6 +692,7 @@ class ForkServerRunner(MutantRunner):
                 continue
 
             child = running.pop(pid)
+            _end_process_group(pid)
             exit_code = os.waitstatus_to_exitcode(status)
             duration = time.time() - child.start_time
             forkserver_logger.debug(f"Completed {child.mutant_name}: exit={exit_code} ({duration:.3f}s)")
@@ -865,6 +907,8 @@ class ForkRunner(MutantRunner):
         pid = os.fork()
         if pid == 0:
             # In the child.
+            _lead_own_process_group(0)
+            _drop_inherited_stop_handlers(signal.default_int_handler)
             set_mutant_under_test(mutant_name)
             setproctitle(f"mutmut: {mutant_name}")
 
@@ -886,6 +930,7 @@ class ForkRunner(MutantRunner):
             os._exit(result)
         else:
             # In the parent.
+            _lead_own_process_group(pid)
             cfg = config()
             wall_time_limit_s = (estimated_time + cfg.timeout_constant) * cfg.timeout_multiplier
             register_timeout(pid=pid, timeout_s=wall_time_limit_s)
@@ -899,9 +944,14 @@ class ForkRunner(MutantRunner):
             return self._no_tests_results.pop(0)
 
         pid, wait_status = os.wait()
+        # Unknown pids are ignored, as in the fork server: processes started by the
+        # stats run in this process, or reparented to us when mutmut is PID 1.
+        while pid not in self._running:
+            pid, wait_status = os.wait()
         exit_code = os.waitstatus_to_exitcode(wait_status)
 
         worker = self._running.pop(pid)
+        _end_process_group(pid)
         duration = (datetime.now() - worker.start_time).total_seconds()
         return MutantResult(mutant_name=worker.mutant_name, exit_code=exit_code, duration=duration)
 

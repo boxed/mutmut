@@ -1,8 +1,12 @@
 """Tests for fork isolation utilities."""
 
 import os
+import select
+import signal
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -285,6 +289,85 @@ def test_forkserver_runner_sends_fast_tests_first(monkeypatch):
     finally:
         os.close(r)
         os.close(runner.work_pipe_write)
+
+
+class _StartsHelperProcess:
+    """Stands in for a test suite that starts a process pool and never shuts it down."""
+
+    def __init__(self, pid_file: Path, alive_fd: int) -> None:
+        self.pid_file = pid_file
+        self.alive_fd = alive_fd
+
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
+        helper = subprocess.Popen(["sleep", "60"], pass_fds=[self.alive_fd])
+        self.pid_file.write_text(str(helper.pid))
+        return 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+@pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+def test_processes_started_by_a_mutant_end_with_it(isolation, tmp_path, monkeypatch):
+    """Worker children exit with os._exit(), which skips the atexit hooks that shut pools
+    down, so anything a mutant's tests start must be ended with the worker (#584)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_x": 0.0})
+    pid_file = tmp_path / "helper.pid"
+    # The helper holds the write end, so EOF on the read end means it has ended,
+    # even if no init process reaps it (as in a container).
+    alive_r, alive_w = os.pipe()
+    if isolation == "fork":
+        runner = ForkRunner(max_workers=1, test_runner=_StartsHelperProcess(pid_file, alive_w))
+    else:
+        runner = ForkServerRunner(
+            max_workers=1,
+            test_runner_class=_StartsHelperProcess,
+            test_runner_args={"pid_file": pid_file, "alive_fd": alive_w},
+        )
+    runner.startup()
+    try:
+        runner.submit("mod.x_foo__mutmut_1", ["test_x"], cpu_time_limit=10, estimated_time=0.0)
+        os.close(alive_w)
+        runner.signal_work_complete()
+        assert runner.wait_for_result().exit_code == 0
+        runner.shutdown()
+
+        readable, _, _ = select.select([alive_r], [], [], 5)
+        assert readable and os.read(alive_r, 1) == b""
+    finally:
+        os.close(alive_r)
+        try:
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+
+
+class _SlowTests:
+    def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
+        time.sleep(0.5)
+        return 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+def test_fork_runner_ignores_children_that_are_not_workers(tmp_path, monkeypatch):
+    """When mutmut is PID 1 in a container, processes a mutant's tests started are
+    reparented to it, so os.wait() also returns pids that are not workers."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_x": 0.0})
+    runner = ForkRunner(max_workers=1, test_runner=_SlowTests())
+    runner.startup()
+    runner.submit("mod.x_foo__mutmut_1", ["test_x"], cpu_time_limit=10, estimated_time=0.0)
+    stray = subprocess.Popen(["true"])
+
+    assert runner.wait_for_result().mutant_name == "mod.x_foo__mutmut_1"
+    runner.shutdown()
+    stray.wait()
 
 
 class TestGetMutantRunner:
