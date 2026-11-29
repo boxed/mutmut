@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 import mutmut
 from mutmut.__main__ import PytestRunner
+from mutmut.__main__ import _run
 from mutmut.runners.harness import read_killers
 
 
@@ -40,6 +44,7 @@ def test_every_failing_test_is_recorded_and_x_is_dropped(tmp_path, monkeypatch):
 
         assert exit_code == 1
         assert "-x" not in calls[0]
+        assert "--maxfail=0" in calls[0]
         assert read_killers("pkg.x_f__mutmut_1") == ["tests/test_a.py::test_one", "tests/test_b.py::test_three"]
     finally:
         mutmut._reset_globals()
@@ -71,5 +76,67 @@ def test_default_run_stops_at_first_failure_and_records_nothing(tmp_path, monkey
         assert "-x" in calls[0][0]
         assert "plugins" not in calls[0][1]
         assert read_killers("pkg.x_f__mutmut_3") is None
+    finally:
+        mutmut._reset_globals()
+
+
+def test_real_pytest_records_parametrized_ids_and_setup_errors(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch, record_all_killers=True)
+    (tmp_path / "mutants" / "test_killers_real.py").write_text(
+        "import pytest\n"
+        "\n"
+        "@pytest.fixture\n"
+        "def broken():\n"
+        "    raise RuntimeError\n"
+        "\n"
+        "@pytest.mark.parametrize('value', ['a b', 'x/y', 'ok'])\n"
+        "def test_param(value):\n"
+        "    assert value == 'ok'\n"
+        "\n"
+        "def test_setup_error(broken):\n"
+        "    pass\n"
+        "\n"
+        "def test_passes():\n"
+        "    pass\n"
+    )
+    try:
+        exit_code = PytestRunner().run_tests(mutant_name="pkg.x_f__mutmut_4", tests=["test_killers_real.py"])
+
+        assert exit_code == 1
+        assert read_killers("pkg.x_f__mutmut_4") == [
+            "test_killers_real.py::test_param[a b]",
+            "test_killers_real.py::test_param[x/y]",
+            "test_killers_real.py::test_setup_error",
+        ]
+    finally:
+        mutmut._reset_globals()
+
+
+@pytest.mark.parametrize("process_isolation", ["fork", "forkserver", "spawn"])
+def test_run_records_killers_and_forgets_stale_ones(tmp_path, monkeypatch, process_isolation):
+    if process_isolation != "spawn" and sys.platform == "win32":
+        pytest.skip("fork is not available on Windows")
+    (tmp_path / "src" / "calc").mkdir(parents=True)
+    (tmp_path / "src" / "calc" / "__init__.py").write_text("def add(a, b):\n    return a + b\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from calc import add\n\ndef test_one():\n    assert add(1, 2) == 3\n\ndef test_two():\n    assert add(2, 2) == 4\n"
+    )
+
+    def run(record_all_killers):
+        (tmp_path / "pyproject.toml").write_text(
+            f'[tool.mutmut]\nprocess_isolation = "{process_isolation}"\n'
+            f"record_all_killers = {'true' if record_all_killers else 'false'}\n"
+        )
+        mutmut._reset_globals()
+        _run(["calc.x_add__mutmut_1"], None)
+
+    monkeypatch.chdir(tmp_path)
+    try:
+        run(record_all_killers=True)
+        assert read_killers("calc.x_add__mutmut_1") == ["tests/test_calc.py::test_one", "tests/test_calc.py::test_two"]
+
+        run(record_all_killers=False)
+        assert read_killers("calc.x_add__mutmut_1") is None
     finally:
         mutmut._reset_globals()

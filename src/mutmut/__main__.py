@@ -56,6 +56,8 @@ from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import collected_test_names
+from mutmut.runners.harness import killers_dir
+from mutmut.runners.harness import killers_file
 from mutmut.runners.harness import read_killers
 from mutmut.state import state
 from mutmut.stats import calculate_summary_stats
@@ -1261,6 +1263,10 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         _register_mutant_result(result, mutation_data_by_mutant_name)
         count_tried += 1
 
+    # A mutant that is tested again must not keep the killers of an earlier run: it may now survive, time
+    # out, or be tested without record_all_killers. Checked once, so runs that never recorded pay nothing.
+    forget_killers = config().record_all_killers or killers_dir().exists()
+
     # Run estimated fast mutants first, calculated as the estimated time for a surviving mutant.
     mutants = sorted(mutants, key=lambda x: estimated_worst_case_time(x[1]))
     start = datetime.now()
@@ -1279,6 +1285,9 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             # Rerun mutant if it's explicitly mentioned, but otherwise let the result stand
             if not mutant_names and result is not None:
                 continue
+
+            if forget_killers:
+                killers_file(mutant_name).unlink(missing_ok=True)
 
             if not tests:
                 mutation_data.exit_code_by_key[mutant_name] = 33
@@ -1368,8 +1377,8 @@ def show(mutant_name: str) -> None:
     m = find_mutant(mutant_name)
     print(f"# {mutant_name}: {status_by_exit_code[m.exit_code_by_key[mutant_name]]}")
     killers = read_killers(mutant_name)
-    if killers is not None:
-        print(f"# killed by: {', '.join(killers) or '-'}")
+    if killers:
+        print(f"# killed by: {', '.join(killers)}")
     print(get_diff_for_mutant(mutant_name, path=m.path))
     return
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
@@ -93,9 +94,13 @@ class ListAllTestsResult:
         return self.ids - collected_test_names()
 
 
+def killers_dir() -> Path:
+    """Where ``record_all_killers`` stores the tests that killed each mutant."""
+    return get_mutants_dir() / "killers"
+
+
 def killers_file(mutant_name: str) -> Path:
-    """Where ``record_all_killers`` stores the tests that killed ``mutant_name``."""
-    return get_mutants_dir() / "killers" / f"{mutant_name}.txt"
+    return killers_dir() / f"{mutant_name}.txt"
 
 
 def read_killers(mutant_name: str) -> list[str] | None:
@@ -204,20 +209,23 @@ class PytestRunner(TestRunner):
 
         class KillerCollector:
             def __init__(self) -> None:
-                self.killers: list[str] = []
+                self.killers: set[str] = set()
 
             def pytest_runtest_logreport(self, report: Any) -> None:
+                # Failing in setup or teardown kills the mutant too, as it does without this option.
                 if report.failed:
-                    nodeid = strip_prefix(report.nodeid, prefix=prefix)
-                    if nodeid not in self.killers:
-                        self.killers.append(nodeid)
+                    self.killers.add(strip_prefix(report.nodeid, prefix=prefix))
 
         collector = KillerCollector()
-        pytest_args = [arg for arg in self._pytest_args_regular_run(tests) if arg != "-x"]
+        # --maxfail=0 (no limit) replaces -x, and also overrides an -x in the project's addopts.
+        pytest_args = ["--maxfail=0" if arg == "-x" else arg for arg in self._pytest_args_regular_run(tests)]
         with change_cwd(get_mutants_dir()):
             exit_code = int(self.execute_pytest(pytest_args, plugins=[collector]))
+        # Write to a temporary file and rename it, so a reader never sees a partial list.
         killers_path.parent.mkdir(parents=True, exist_ok=True)
-        killers_path.write_text("".join(f"{nodeid}\n" for nodeid in collector.killers), encoding="utf-8")
+        temporary_path = killers_path.with_name(f"{killers_path.name}.tmp")
+        temporary_path.write_text("".join(f"{nodeid}\n" for nodeid in sorted(collector.killers)), encoding="utf-8")
+        os.replace(temporary_path, killers_path)
         return exit_code
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:

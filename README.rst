@@ -240,7 +240,8 @@ each one that fails:
 
     record_all_killers=true
 
-Killed mutants then take longer, since every covering test runs. ``mutmut show <mutant>`` prints the
+Killed mutants then take longer, since every covering test runs. Killing tests are stored per mutant in
+``mutants/killers/``, and are not recorded for a mutant that timed out or crashed. ``mutmut show <mutant>`` prints the
 killing tests, and ``mutmut export-results --output results.json`` writes every mutant's status, line,
 covering tests (``covered_by``) and killing tests (``killed_by``, null when not recorded) as JSON.
 
