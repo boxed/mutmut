@@ -262,6 +262,7 @@ def _load_config() -> Config:
         pytest_add_cli_args=s("pytest_add_cli_args", []),
         pytest_add_cli_args_test_selection=pytest_add_cli_args_test_selection,
         pytest_add_cli_args_clean_run=s("pytest_add_cli_args_clean_run", []),
+        pytest_add_cli_args_stats_run=s("pytest_add_cli_args_stats_run", []),
         timeout_multiplier=s("timeout_multiplier", 15.0),
         timeout_constant=s("timeout_constant", 1.0),
         type_check_command=s("type_check_command", []),
@@ -323,6 +324,9 @@ class Config:
     preload_modules: list[str] = field(default_factory=list)
     # Only the clean run gets these, which decides whether the run goes on, so no verdict depends on them.
     pytest_add_cli_args_clean_run: list[str] = field(default_factory=list)
+    # Only the stats run gets these, for running it under pytest-xdist; selecting tests is
+    # pytest_add_cli_args_test_selection's job, so these stay out of the fingerprint.
+    pytest_add_cli_args_stats_run: list[str] = field(default_factory=list)
 
     def config_fingerprint(self) -> dict[str, str]:
         """Hash the config fields that can change cached mutant *results*, grouped so the

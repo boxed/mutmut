@@ -585,6 +585,10 @@ You can add and override pytest arguments:
     # out, so the clean run can spread over pytest-xdist workers
     pytest_add_cli_args_clean_run = ["-n", "auto"]
 
+    # for CLI args of the stats run alone, the run that records which tests reach which
+    # function; under pytest-xdist each worker records its tests and returns them to mutmut
+    pytest_add_cli_args_stats_run = ["-n", "auto"]
+
 
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

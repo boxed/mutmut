@@ -4,6 +4,7 @@ import importlib
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -33,6 +34,11 @@ class BadTestExecutionCommandsException(Exception):
 
 def unused(*_: object) -> None:
     pass
+
+
+def _with_xdist_worker(pytest_args: list[str]) -> list[str]:
+    """Load mutmut's pytest-xdist worker plugin along with run-specific pytest arguments."""
+    return ["-p", "mutmut.runners.xdist_worker", *pytest_args] if pytest_args else []
 
 
 class TestRunner(ABC):
@@ -101,6 +107,7 @@ class PytestRunner(TestRunner):
         self._pytest_add_cli_args: list[str] = config().pytest_add_cli_args
         self._pytest_add_cli_args_test_selection: list[str] = config().pytest_add_cli_args_test_selection
         self._pytest_add_cli_args_clean_run: list[str] = config().pytest_add_cli_args_clean_run
+        self._pytest_add_cli_args_stats_run: list[str] = config().pytest_add_cli_args_stats_run
 
     def warm_up(self) -> None:
         """Pre-load test infrastructure per the ``forkserver_warmup`` config.
@@ -148,6 +155,10 @@ class PytestRunner(TestRunner):
         return pytest_args
 
     def run_stats(self, *, tests: Iterable[str]) -> int:
+        import pytest
+
+        from mutmut.runners import xdist_worker
+
         mutants_dir = get_mutants_dir()
         prefix = f"{mutants_dir.as_posix().rstrip('/')}/"
 
@@ -177,10 +188,35 @@ class PytestRunner(TestRunner):
                     return
                 state().duration_by_test[item.nodeid] += call.duration
 
+            # Under pytest-xdist the tests run in workers: the controller sees each report,
+            # which xdist gives a ``node``, and the workers return the hits (xdist_worker).
+            # noinspection PyMethodMayBeStatic
+            def pytest_runtest_logreport(self, report: Any) -> None:
+                if getattr(report, "node", None) is not None and report.when == "call":
+                    state().duration_by_test[report.nodeid] += report.duration
+
+            # noinspection PyMethodMayBeStatic
+            @pytest.hookimpl(optionalhook=True)
+            def pytest_configure_node(self, node: Any) -> None:
+                node.workerinput[xdist_worker.PROJECT_ROOT] = str(project_root)
+                node.workerinput[xdist_worker.PREFIX] = prefix
+
+            # noinspection PyMethodMayBeStatic
+            @pytest.hookimpl(optionalhook=True)
+            def pytest_testnodedown(self, node: Any, error: Any) -> None:
+                unused(error)
+                output = getattr(node, "workeroutput", {})
+                for function, tests_of_function in output.get(xdist_worker.TESTS_BY_FUNCTION, {}).items():
+                    state().tests_by_mangled_function_name[function].update(tests_of_function)
+                for function, callers in output.get(xdist_worker.FUNCTION_DEPENDENCIES, {}).items():
+                    state().function_dependencies[function].update(callers)
+
         stats_collector = StatsCollector()
+        project_root = Path.cwd()
+        pytest_args = self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_stats_run)
 
         with change_cwd(mutants_dir):
-            return int(self.execute_pytest(self._pytest_args_regular_run(tests), plugins=[stats_collector]))
+            return int(self.execute_pytest(pytest_args, plugins=[stats_collector]))
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         with change_cwd(get_mutants_dir()):
@@ -188,7 +224,11 @@ class PytestRunner(TestRunner):
 
     def run_clean_tests(self, *, tests: Iterable[str]) -> int:
         with change_cwd(get_mutants_dir()):
-            return int(self.execute_pytest(self._pytest_args_regular_run(tests) + self._pytest_add_cli_args_clean_run))
+            return int(
+                self.execute_pytest(
+                    self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_clean_run)
+                )
+            )
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         with change_cwd(get_mutants_dir()), cov.collect():
