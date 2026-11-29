@@ -256,6 +256,7 @@ def _load_config() -> Config:
         also_copy=also_copy,
         max_stack_depth=s("max_stack_depth", -1),
         debug=s("debug", False),
+        record_all_killers=s("record_all_killers", False),
         mutate_only_covered_lines=s("mutate_only_covered_lines", False),
         source_paths=source_paths,
         resolved_mutated_source_paths=resolved_mutated_source_paths,
@@ -319,6 +320,7 @@ class Config:
     log_file_path: str
     mutants_dir: Path = Path("mutants")
     disable_mutation_types: list[str] = field(default_factory=list)
+    record_all_killers: bool = False
     preload_modules: list[str] = field(default_factory=list)
 
     def config_fingerprint(self) -> dict[str, str]:

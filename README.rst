@@ -228,6 +228,23 @@ With `pyright` and `ty`, mutating a class method `Foo.bar()` can break the types
 and therefore mutmut cannot match the type error with the mutant that caused the type error.
 
 
+Record every killing test
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default mutmut stops a mutant at the first failing test (``pytest -x``), which is the fastest way to
+know whether it was killed. To find redundant tests or the only test that catches a mutant you need
+every test that kills it. Set ``record_all_killers`` to run all of a mutant's covering tests and record
+each one that fails:
+
+.. code-block::
+
+    record_all_killers=true
+
+Killed mutants then take longer, since every covering test runs. ``mutmut show <mutant>`` prints the
+killing tests, and ``mutmut export-results --output results.json`` writes every mutant's status, line,
+covering tests (``covered_by``) and killing tests (``killed_by``, null when not recorded) as JSON.
+
+
 Enable debug output (increase verbosity)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

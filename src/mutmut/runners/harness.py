@@ -4,6 +4,7 @@ import importlib
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -92,6 +93,19 @@ class ListAllTestsResult:
         return self.ids - collected_test_names()
 
 
+def killers_file(mutant_name: str) -> Path:
+    """Where ``record_all_killers`` stores the tests that killed ``mutant_name``."""
+    return get_mutants_dir() / "killers" / f"{mutant_name}.txt"
+
+
+def read_killers(mutant_name: str) -> list[str] | None:
+    """Every test that killed the mutant, or None when it was not recorded."""
+    path = killers_file(mutant_name)
+    if not path.exists():
+        return None
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
 class PytestRunner(TestRunner):
     def __init__(self) -> None:
         self._pytest_add_cli_args: list[str] = config().pytest_add_cli_args
@@ -178,8 +192,33 @@ class PytestRunner(TestRunner):
             return int(self.execute_pytest(self._pytest_args_regular_run(tests), plugins=[stats_collector]))
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
+        if mutant_name is not None and config().record_all_killers:
+            return self._run_tests_recording_killers(mutant_name, tests)
         with change_cwd(get_mutants_dir()):
             return int(self.execute_pytest(self._pytest_args_regular_run(tests)))
+
+    def _run_tests_recording_killers(self, mutant_name: str, tests: Iterable[str]) -> int:
+        """Run every selected test against the mutant (no ``-x``) and record each one that fails."""
+        killers_path = killers_file(mutant_name)
+        prefix = f"{get_mutants_dir().as_posix().rstrip('/')}/"
+
+        class KillerCollector:
+            def __init__(self) -> None:
+                self.killers: list[str] = []
+
+            def pytest_runtest_logreport(self, report: Any) -> None:
+                if report.failed:
+                    nodeid = strip_prefix(report.nodeid, prefix=prefix)
+                    if nodeid not in self.killers:
+                        self.killers.append(nodeid)
+
+        collector = KillerCollector()
+        pytest_args = [arg for arg in self._pytest_args_regular_run(tests) if arg != "-x"]
+        with change_cwd(get_mutants_dir()):
+            exit_code = int(self.execute_pytest(pytest_args, plugins=[collector]))
+        killers_path.parent.mkdir(parents=True, exist_ok=True)
+        killers_path.write_text("".join(f"{nodeid}\n" for nodeid in collector.killers), encoding="utf-8")
+        return exit_code
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         with change_cwd(get_mutants_dir()), cov.collect():
