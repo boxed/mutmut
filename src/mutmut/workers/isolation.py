@@ -825,9 +825,7 @@ class ForkServerRunner(MutantRunner):
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
         tests_list = list(tests)
-        return self._exit_code_from_child(
-            lambda child_runner: child_runner.run_tests(mutant_name=None, tests=tests_list)
-        )
+        return self._exit_code_from_child(lambda child_runner: child_runner.run_clean_tests(tests=tests_list))
 
     def run_forced_fail(self) -> int:
         return self._exit_code_from_child(lambda child_runner: child_runner.run_forced_fail())
@@ -933,7 +931,7 @@ class ForkRunner(MutantRunner):
         return self.test_runner.run_stats(tests=tests or [])
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_tests(mutant_name=None, tests=tests)
+        return self.test_runner.run_clean_tests(tests=tests)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()
@@ -1082,7 +1080,7 @@ class SpawnRunner(MutantRunner):
         return self.test_runner.run_stats(tests=tests or [])
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_tests(mutant_name=None, tests=tests)
+        return self.test_runner.run_clean_tests(tests=tests)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()

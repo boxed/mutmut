@@ -48,6 +48,10 @@ class TestRunner(ABC):
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         raise NotImplementedError()
 
+    def run_clean_tests(self, *, tests: Iterable[str]) -> int:
+        """Run the tests against the unmutated code, which only gates the run."""
+        return self.run_tests(mutant_name=None, tests=tests)
+
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         raise NotImplementedError()
 
@@ -96,6 +100,7 @@ class PytestRunner(TestRunner):
     def __init__(self) -> None:
         self._pytest_add_cli_args: list[str] = config().pytest_add_cli_args
         self._pytest_add_cli_args_test_selection: list[str] = config().pytest_add_cli_args_test_selection
+        self._pytest_add_cli_args_clean_run: list[str] = config().pytest_add_cli_args_clean_run
 
     def warm_up(self) -> None:
         """Pre-load test infrastructure per the ``forkserver_warmup`` config.
@@ -180,6 +185,10 @@ class PytestRunner(TestRunner):
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         with change_cwd(get_mutants_dir()):
             return int(self.execute_pytest(self._pytest_args_regular_run(tests)))
+
+    def run_clean_tests(self, *, tests: Iterable[str]) -> int:
+        with change_cwd(get_mutants_dir()):
+            return int(self.execute_pytest(self._pytest_args_regular_run(tests) + self._pytest_add_cli_args_clean_run))
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         with change_cwd(get_mutants_dir()), cov.collect():

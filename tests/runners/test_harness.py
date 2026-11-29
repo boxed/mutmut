@@ -152,3 +152,24 @@ def test_import_warmup_imports_listed_modules_and_skips_failures(patch_config, m
     monkeypatch.setattr(harness.importlib, "import_module", fake_import)
     harness.PytestRunner().warm_up()
     assert imported == ["json", "missing_module", "decimal"]
+
+
+def test_only_the_clean_run_gets_the_clean_run_args(patch_config, monkeypatch):
+    calls = []
+
+    def fake_execute_pytest(self, params, **kwargs):
+        calls.append(params)
+        return 0
+
+    patch_config("pytest_add_cli_args_clean_run", ["-n", "auto"])
+    monkeypatch.setattr(PytestRunner, "execute_pytest", fake_execute_pytest)
+    runner = PytestRunner()
+
+    runner.run_clean_tests(tests=["tests/test_mod.py::test_first"])
+    runner.run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=["tests/test_mod.py::test_first"])
+    runner.run_stats(tests=["tests/test_mod.py::test_first"])
+
+    clean, mutant, stats = calls
+    assert clean[-2:] == ["-n", "auto"]
+    assert "-n" not in mutant
+    assert "-n" not in stats

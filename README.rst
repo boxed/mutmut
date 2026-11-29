@@ -580,6 +580,11 @@ You can add and override pytest arguments:
     pytest_add_cli_args = ["-c", "mutmut_pytest.ini"]
     also_copy = ["mutmut_pytest.ini"]
 
+    # for CLI args of the clean run alone, the run of the unmutated code that decides
+    # whether mutation testing starts; the stats run and the run of each mutant leave them
+    # out, so the clean run can spread over pytest-xdist workers
+    pytest_add_cli_args_clean_run = ["-n", "auto"]
+
 
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
