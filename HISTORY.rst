@@ -4,7 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
-* Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show`` prints them and the new ``mutmut export-results`` command writes every mutant's status, line, covering tests and killing tests as JSON
+* Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
 
 3.9.0
 ~~~~~

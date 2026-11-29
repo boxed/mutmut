@@ -1383,45 +1383,6 @@ def show(mutant_name: str) -> None:
     return
 
 
-@cli.command(name="export-results")
-@click.option("--output", default="-", help="File to write the JSON report to (default: stdout).")
-@click.option("--diffs/--no-diffs", default=True, help="Include the diff of every mutant that was not killed.")
-def export_results(output: str, diffs: bool) -> None:
-    """Write every mutant's status, covering tests and killing tests as JSON.
-
-    ``killed_by`` lists every killing test when ``record_all_killers`` was enabled for the run,
-    and is null otherwise (mutmut stops at the first failing test by default).
-    """
-    load_stats()
-    mutants = []
-    for path in walk_mutatable_files():
-        m = SourceFileMutationData(path=path)
-        m.load()
-        for mutant_name, exit_code in sorted(m.exit_code_by_key.items()):
-            status = status_by_exit_code[exit_code]
-            covered_by = sorted(
-                state().tests_by_mangled_function_name.get(mangled_name_from_mutant_name(mutant_name), set())
-            )
-            entry: dict[str, object] = {
-                "name": mutant_name,
-                "path": str(path),
-                "line": span.start_line if (span := m.source_span_by_key.get(mutant_name)) else None,
-                "status": status,
-                "covered_by": covered_by,
-                "killed_by": read_killers(mutant_name),
-                "duration_seconds": m.durations_by_key.get(mutant_name),
-            }
-            if diffs and status != "killed":
-                entry["diff"] = get_diff_for_mutant(mutant_name, path=m.path)
-            mutants.append(entry)
-    report = {"schema_version": 1, "record_all_killers": config().record_all_killers, "mutants": mutants}
-    text = json.dumps(report, indent=1)
-    if output == "-":
-        print(text)
-    else:
-        Path(output).write_text(text + "\n", encoding="utf-8")
-
-
 @cli.command()
 @click.argument("mutant_name")
 def apply(mutant_name: str) -> None:
