@@ -1,7 +1,9 @@
+import dataclasses
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict
 from collections.abc import Sequence
@@ -16,12 +18,18 @@ import mutmut
 from mutmut.__main__ import CatchOutput
 from mutmut.__main__ import _apply_config_change_invalidation
 from mutmut.__main__ import _changed_dependency_files
+from mutmut.__main__ import _changed_hashed_files
+from mutmut.__main__ import _changed_test_files
 from mutmut.__main__ import _cleanup_stale_stats
+from mutmut.__main__ import _forget_tests_in_changed_files
 from mutmut.__main__ import _invalidate_stale_dependency_edges
 from mutmut.__main__ import _refresh_change_detection_baseline
+from mutmut.__main__ import _refresh_test_file_baseline
 from mutmut.__main__ import _register_mutant_result
 from mutmut.__main__ import _report_watched_file_changes
 from mutmut.__main__ import _reset_mutant_results
+from mutmut.__main__ import _reset_results_for_test_changes
+from mutmut.__main__ import compute_test_file_hashes
 from mutmut.__main__ import compute_watched_file_hashes
 from mutmut.__main__ import git_changed_non_py_files
 from mutmut.__main__ import git_head
@@ -359,6 +367,25 @@ def test_basic_mutations(original, expected):
     assert sorted(mutants) == sorted(expected)
 
 
+def test_disable_specific_mutation_type(patch_config):
+    patch_config("disable_mutation_types", ["string.lower"])
+
+    assert sorted(mutants_for_source('"FoO"')) == ['"FOO"', '"XXFoOXX"']
+
+
+def test_disable_mutation_type_group(patch_config):
+    patch_config("disable_mutation_types", ["string"])
+
+    assert mutants_for_source('"FoO"') == []
+    assert mutants_for_source("value.lower()") == []
+
+
+def test_disable_unrelated_mutation_type(patch_config):
+    patch_config("disable_mutation_types", ["number"])
+
+    assert sorted(mutants_for_source('"FoO"')) == ['"FOO"', '"XXFoOXX"', '"foo"']
+
+
 def test_do_not_mutate_annotations():
     source = """
 def foo() -> int:
@@ -423,6 +450,26 @@ def concat():
     mutants = mutants_for_source(source)
 
     assert sorted(mutants) == []
+
+
+def test_match_case_does_not_flip_unary_sign():
+    # Flipping `-` to `+` inside a match-case pattern produces `case +2`,
+    # which is a syntax error (see #583).
+    source = """
+match x:
+    case -2:
+        y = 1
+    case _:
+        y = 2""".strip()
+
+    mutants = mutants_for_source(source)
+
+    assert not any("case +2" in mutant for mutant in mutants)
+    # Every generated mutant must still be valid syntax.
+    for mutant in mutants:
+        compile(mutant, "<mutant>", "exec")
+    # Other mutants (case drop, number bump, body changes) are unaffected.
+    assert any("case -3" in mutant for mutant in mutants)
 
 
 def test_basic_class():
@@ -645,6 +692,22 @@ def foo(a):
     assert "a / 2" not in mutated_code
     assert "a * 3,  # pragma" not in mutated_code
     assert "a / 3" in mutated_code
+
+
+def test_pragma_no_mutate_on_closing_line_of_multiline_call():
+    """A pragma after the closing bracket suppresses the last line of the call;
+    the earlier arguments are still mutated."""
+    source = """
+def foo(a, b):
+    return max(
+        a + 1,
+        b * 2)  # pragma: no mutate
+""".strip()
+    mutated_code = mutated_module(source)
+    assert "b / 2" not in mutated_code
+    assert "b * 3" not in mutated_code
+    assert "a - 1" in mutated_code
+    assert "a + 2" in mutated_code
 
 
 def test_pragma_no_mutate_on_match_case_guard():
@@ -1102,11 +1165,11 @@ def write_mutants_dir(directory: Path, source: str, *, write_line_spans: bool) -
 
     :return: The names of the mutants that were generated."""
     (directory / "pyproject.toml").write_text('[tool.mutmut]\nsource_paths = ["test.py"]\n')
-    (directory / "test.py").write_text(source)
+    (directory / "test.py").write_text(source, encoding="utf-8")
 
     mutated_file = mutate_file_contents("test.py", source)
     (directory / "mutants").mkdir()
-    (directory / "mutants" / "test.py").write_text(mutated_file.code)
+    (directory / "mutants" / "test.py").write_text(mutated_file.code, encoding="utf-8")
     if write_line_spans:
         MutantLineSpans(path="test.py", span_by_function_name=mutated_file.line_span_by_function_name).save()
 
@@ -1155,12 +1218,56 @@ def test_apply_mutant_from_line_span_index(mutant_index: int, tmp_path: Path, mo
         mutant_names = write_mutants_dir(directory, DIFF_SOURCE, write_line_spans=write_line_spans)
 
         apply_mutant(mutant_names[mutant_index])
-        applied[write_line_spans] = (directory / "test.py").read_text()
+        applied[write_line_spans] = (directory / "test.py").read_text(encoding="utf-8")
 
     assert applied[True] == applied[False]
     assert applied[True] != DIFF_SOURCE
     # the mutated function keeps its name, and the comment above it is left alone
     assert "# a comment above the function\nasync def foo(\n" in applied[True]
+
+
+SAME_NAME_SOURCE = """\
+class Box:
+    def size(self, n):
+        return n + 1
+
+
+class Crate:
+    def size(self, n):
+        return n - 1
+
+
+def size(n):
+    return n * 2
+"""
+
+
+@pytest.mark.parametrize("write_line_spans", [True, False], ids=["with index", "without index"])
+@pytest.mark.parametrize(
+    ("mutant_name", "original_line", "mutated_line"),
+    [
+        ("test.x_size__mutmut_1", "return n * 2", "return n / 2"),
+        ("test.xǁBoxǁsize__mutmut_1", "return n + 1", "return n - 1"),
+        ("test.xǁCrateǁsize__mutmut_1", "return n - 1", "return n + 1"),
+    ],
+    ids=["top level function", "method of first class", "method of second class"],
+)
+def test_apply_mutant_only_changes_the_function_it_belongs_to(
+    mutant_name: str,
+    original_line: str,
+    mutated_line: str,
+    write_line_spans: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A method and a function, or the methods of two classes, can share a name without being mixed up."""
+    monkeypatch.chdir(tmp_path)
+    mutant_names = write_mutants_dir(tmp_path, SAME_NAME_SOURCE, write_line_spans=write_line_spans)
+    assert mutant_name in mutant_names
+
+    apply_mutant(mutant_name)
+
+    assert (tmp_path / "test.py").read_text() == SAME_NAME_SOURCE.replace(original_line, mutated_line)
 
 
 def test_from_future_still_first():
@@ -1283,6 +1390,105 @@ class Foo:
 
     mutants = mutants_for_source(source)
     assert mutants == [source.replace("self.x + self.y", "self.x - self.y")]
+
+
+@pytest.mark.parametrize(
+    "imports, bases",
+    [
+        ("from typing import Protocol", "Protocol"),
+        ("import typing", "typing.Protocol"),
+        ("import typing as t", "t.Protocol"),
+        ("from typing import Protocol as P", "P"),
+        ("import typing_extensions", "typing_extensions.Protocol"),
+        ("from typing_extensions import Protocol", "Protocol"),
+        ("from typing import *", "Protocol"),
+        ("from typing import Protocol", "Protocol[T]"),
+        ("import typing", "Generic[T], typing.Protocol[T]"),
+        ("from typing import Protocol", "Protocol, metaclass=Meta"),
+    ],
+)
+def test_do_not_mutate_protocol_classes(imports, bases):
+    # Mutating a method of a Protocol adds the generated mutant methods as members
+    # of the protocol, so implementations of it no longer conform (#590)
+    source = f"""
+{imports}
+
+class Source({bases}):
+    def read(self, size: int = 10) -> str: ...
+
+    def read_twice(self) -> str:
+        return self.read() + self.read()
+""".strip()
+
+    assert mutants_for_source(source) == []
+    assert "xǁSourceǁ" not in mutated_module(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            """
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Source(Protocol):
+    def read(self, size: int = 10) -> str: ...
+""",
+            id="runtime_checkable",
+        ),
+        pytest.param(
+            """
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Protocol
+else:
+    Protocol = object
+
+class Source(Protocol):
+    def read(self, size: int = 10) -> str: ...
+""",
+            id="type_checking_import",
+        ),
+        pytest.param(
+            """
+from typing import Protocol
+
+class Source[T](Protocol):
+    def read(self, size: int = 10) -> T: ...
+""",
+            id="pep695_type_parameters",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 syntax needs Python 3.12"),
+        ),
+    ],
+)
+def test_do_not_mutate_protocol_class_forms(source):
+    assert "xǁSourceǁ" not in mutated_module(source.strip())
+
+
+@pytest.mark.parametrize(
+    "imports, bases",
+    [
+        # a subclass of a protocol that does not list Protocol itself is a regular class
+        ("from typing import Protocol\nclass Source(Protocol): ...", "Source"),
+        # other classes named Protocol are regular base classes
+        ("import asyncio", "asyncio.Protocol"),
+        ("from twisted.internet.protocol import Protocol", "Protocol"),
+        ("from .typing import Protocol", "Protocol"),
+    ],
+)
+def test_mutate_classes_that_are_not_protocols(imports, bases):
+    source = f"""
+{imports}
+
+class File({bases}):
+    def read(self, size: int = 10) -> str:
+        return "x" * size
+""".strip()
+
+    assert mutants_for_source(source)
+    assert "xǁFileǁread__mutmut_orig" in mutated_module(source)
 
 
 def test_do_not_mutate_pattern_single_line(patch_config):
@@ -1591,6 +1797,60 @@ def test_record_trampoline_hit_skips_caller_when_disabled(monkeypatch):
     reset_state()
 
 
+def test_record_trampoline_hit_with_max_stack_depth_from_dataclass_init(monkeypatch):
+    """
+    A trampoline hit from a dataclass's generated __init__ is recorded when max_stack_depth is set.
+
+    The generated __init__ has no source file (its co_filename is "<string>"),
+    so the stack walk must skip that frame instead of failing to resolve it.
+    """
+
+    reset_state()
+    state()._stats.clear()
+
+    cfg = Mock(spec=Config)
+    cfg.max_stack_depth = 5
+    cfg.source_paths = []
+    cfg.resolved_mutated_source_paths = []
+    cfg.track_dependencies = False
+    monkeypatch.setattr(mutmut.stats, "config", lambda: cfg)
+
+    @dataclasses.dataclass
+    class Point:
+        x: int
+
+        def __post_init__(self):
+            record_trampoline_hit("my_module.xǁPointǁ__post_init__")
+
+    Point(1)
+
+    assert "my_module.xǁPointǁ__post_init__" in state()._stats
+    reset_state()
+
+
+def test_record_trampoline_hit_without_resolvable_config(monkeypatch, tmp_path):
+    """
+    A trampoline hit in a process without a resolvable mutmut config is skipped instead of crashing.
+
+    Tests can run mutated code in a subprocess with another working directory, where no
+    config can be loaded. Hits from such a process never reach mutmut's stats anyway.
+    The failed load is remembered, so later hits do not try to load the config again.
+    """
+
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.stats, "_config_unavailable", False)
+    load_config = Mock(wraps=mutmut.configuration._load_config)
+    monkeypatch.setattr(mutmut.configuration, "_load_config", load_config)
+
+    record_trampoline_hit("my_module.x_foo")
+    record_trampoline_hit("my_module.x_foo")
+
+    assert "my_module.x_foo" not in state()._stats
+    assert load_config.call_count == 1
+    reset_state()
+
+
 def test_cleanup_stale_stats_removes_unknown_modules(monkeypatch):
     """_cleanup_stale_stats removes test associations for modules not in current_function_hashes."""
 
@@ -1728,6 +1988,26 @@ def test_timeout_config_change_resets_only_timeouts(tmp_path, monkeypatch):
     reset_state()
 
 
+def test_mutation_type_config_change_resets_all_results(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    old_cfg = _config_for_invalidation()
+    state().old_config_fingerprint = old_cfg.config_fingerprint()
+
+    monkeypatch.setattr(
+        mutmut.__main__,
+        "config",
+        lambda: _config_for_invalidation(disable_mutation_types=["string.lower"]),
+    )
+    _write_meta({"first": 1, "second": 0, "uncached": None})
+
+    force_full = _apply_config_change_invalidation({})
+
+    assert force_full is False
+    assert _load_results() == {"first": None, "second": None, "uncached": None}
+    reset_state()
+
+
 def test_type_check_config_change_resets_symmetric_difference(tmp_path, monkeypatch):
     """A type-check command change re-tests verdicts whose type-check status flips."""
     reset_state()
@@ -1849,6 +2129,200 @@ def test_compute_watched_file_hashes_includes_user_globs(tmp_path, monkeypatch):
 
     assert "pyproject.toml" in hashes
     assert "query.sql" in hashes
+
+
+# --- test file change detection ---
+
+
+def _write_tests(files):
+    for rel, content in files.items():
+        path = pathlib.Path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+def test_compute_test_file_hashes_includes_conftests_above_test_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_tests(
+        {
+            "conftest.py": "",
+            "tests/conftest.py": "",
+            "tests/unit/test_a.py": "def test_a(): pass",
+            "other/conftest.py": "",  # not above any test, so not tracked
+        }
+    )
+
+    hashes = compute_test_file_hashes(["tests/unit/test_a.py::test_a", "tests/unit/test_a.py::TestX::test_b[1]"])
+
+    assert set(hashes) == {"conftest.py", "tests/conftest.py", "tests/unit/test_a.py"}
+
+
+def test_compute_test_file_hashes_skips_ids_without_a_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert compute_test_file_hashes(["tests.test_a.test_a"]) == {}
+
+
+def test_edited_test_file_forgets_its_tests_and_returns_covered_functions(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _write_tests({"tests/test_a.py": "v1", "tests/test_b.py": "v1"})
+    state().old_test_file_hashes = compute_test_file_hashes(["tests/test_a.py::t", "tests/test_b.py::t"])
+    state().duration_by_test.update({"tests/test_a.py::t": 1.0, "tests/test_b.py::t": 1.0})
+    state().tests_by_mangled_function_name["mymod.x_foo"] = {"tests/test_a.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_bar"] = {"tests/test_a.py::t", "tests/test_b.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_baz"] = {"tests/test_b.py::t"}
+
+    pathlib.Path("tests/test_a.py").write_text("v2")
+
+    assert _forget_tests_in_changed_files() == {"mymod.x_foo", "mymod.x_bar"}
+    # the edited test is forgotten, so the incremental stats collection treats it as new
+    assert set(state().duration_by_test) == {"tests/test_b.py::t"}
+    assert state().tests_by_mangled_function_name["mymod.x_foo"] == set()
+    assert state().tests_by_mangled_function_name["mymod.x_bar"] == {"tests/test_b.py::t"}
+    assert state().tests_by_mangled_function_name["mymod.x_baz"] == {"tests/test_b.py::t"}
+    reset_state()
+
+
+def test_deleted_test_file_counts_as_changed(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _write_tests({"tests/test_a.py": "v1"})
+    state().old_test_file_hashes = compute_test_file_hashes(["tests/test_a.py::t"])
+    state().duration_by_test["tests/test_a.py::t"] = 1.0
+    state().tests_by_mangled_function_name["mymod.x_foo"] = {"tests/test_a.py::t"}
+
+    pathlib.Path("tests/test_a.py").unlink()
+
+    assert _forget_tests_in_changed_files() == {"mymod.x_foo"}
+    reset_state()
+
+
+def test_unchanged_test_files_keep_their_stats(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _write_tests({"tests/test_a.py": "v1"})
+    state().old_test_file_hashes = compute_test_file_hashes(["tests/test_a.py::t"])
+    state().duration_by_test["tests/test_a.py::t"] = 1.0
+    state().tests_by_mangled_function_name["mymod.x_foo"] = {"tests/test_a.py::t"}
+
+    assert _forget_tests_in_changed_files() == set()
+    assert set(state().duration_by_test) == {"tests/test_a.py::t"}
+    reset_state()
+
+
+def test_absent_test_file_baseline_is_silent(tmp_path, monkeypatch):
+    # cache written by an older mutmut, without test file hashes
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _write_tests({"tests/test_a.py": "v1"})
+    state().duration_by_test["tests/test_a.py::t"] = 1.0
+
+    assert _changed_test_files() == set()
+    assert _forget_tests_in_changed_files() == set()
+    reset_state()
+
+
+def test_conftest_changes_are_left_to_the_dependency_policy(tmp_path, monkeypatch, capsys):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
+    _write_tests({"tests/conftest.py": "v1", "tests/test_a.py": "v1"})
+    state().old_test_file_hashes = compute_test_file_hashes(["tests/test_a.py::t"])
+    state().duration_by_test["tests/test_a.py::t"] = 1.0
+
+    pathlib.Path("tests/conftest.py").write_text("v2")
+
+    assert _forget_tests_in_changed_files() == set()
+    assert _report_watched_file_changes() is False  # default policy: warn
+    assert "tests/conftest.py" in capsys.readouterr().out
+
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(on_dependency_change="rerun"))
+    assert _report_watched_file_changes() is True
+    reset_state()
+
+
+def test_new_conftest_next_to_known_tests_is_detected(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _write_tests({"tests/test_a.py": "v1"})
+    state().old_test_file_hashes = compute_test_file_hashes(["tests/test_a.py::t"])
+    state().duration_by_test["tests/test_a.py::t"] = 1.0
+
+    _write_tests({"tests/conftest.py": "import pytest"})
+
+    assert _changed_test_files() == {"tests/conftest.py"}
+    reset_state()
+
+
+def test_test_changes_reset_only_affected_verdicts(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
+    state().tests_by_mangled_function_name["mymod.x_newly_covered"] = {"tests/test_new.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_unrelated"] = {"tests/test_other.py::t"}
+    _write_meta(
+        {
+            "mymod.x_edited__mutmut_1": 1,  # killed by a test that was edited -> may now survive
+            "mymod.x_edited__mutmut_2": 0,
+            "mymod.x_newly_covered__mutmut_1": 0,  # survived -> new test may kill it
+            "mymod.x_newly_covered__mutmut_2": 33,  # no tests -> new test may kill it
+            "mymod.x_newly_covered__mutmut_3": 1,  # killed by another test -> stays killed
+            "mymod.x_unrelated__mutmut_1": 0,
+        }
+    )
+
+    _reset_results_for_test_changes({"mymod.x_edited"}, {"tests/test_new.py::t"})
+
+    assert _load_results() == {
+        "mymod.x_edited__mutmut_1": None,
+        "mymod.x_edited__mutmut_2": None,
+        "mymod.x_newly_covered__mutmut_1": None,
+        "mymod.x_newly_covered__mutmut_2": None,
+        "mymod.x_newly_covered__mutmut_3": 1,
+        "mymod.x_unrelated__mutmut_1": 0,
+    }
+    reset_state()
+
+
+def test_test_file_baseline_keeps_changed_conftest_until_full_run(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _write_tests({"tests/conftest.py": "v1", "tests/test_a.py": "v1"})
+    state().duration_by_test["tests/test_a.py::t"] = 1.0
+    state().old_test_file_hashes = compute_test_file_hashes(["tests/test_a.py::t"])
+    old = dict(state().old_test_file_hashes)
+
+    _write_tests({"tests/conftest.py": "v2", "tests/test_a.py": "v2"})
+
+    _refresh_test_file_baseline(full_run=False)
+    assert state().test_file_hashes["tests/conftest.py"] == old["tests/conftest.py"]  # warn keeps firing
+    assert state().test_file_hashes["tests/test_a.py"] != old["tests/test_a.py"]  # edit already handled
+
+    _refresh_test_file_baseline(full_run=True)
+    assert state().test_file_hashes == compute_test_file_hashes(["tests/test_a.py::t"])
+    reset_state()
+
+
+def test_cache_invalidation_glob_matches_top_level_file(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        mutmut.__main__,
+        "config",
+        lambda: _config_for_invalidation(cache_invalidation_files=["tests/**/*.py"]),
+    )
+    pathlib.Path("tests/sub").mkdir(parents=True)
+    pathlib.Path("tests/test_ops.py").write_text("x = 1")
+    pathlib.Path("tests/sub/test_deep.py").write_text("x = 1")
+    state().old_watched_file_hashes = {
+        "tests/test_ops.py": "deadbeef0000",
+        "tests/sub/test_deep.py": "deadbeef0000",
+    }
+
+    changed = _changed_hashed_files(restrict_to=["tests/**/*.py"])
+
+    assert changed == {"tests/test_ops.py", "tests/sub/test_deep.py"}
+    reset_state()
 
 
 # --- git-based change detection (soft dependency) ---
@@ -2099,3 +2573,45 @@ class TestRegisterMutantResult:
             )
 
         assert unknown not in data.exit_code_by_key
+
+
+class TestSourceFileMutationDataLoad:
+    """load() must treat an unusable cache file like a missing one."""
+
+    @staticmethod
+    def _meta_path(tmp_path):
+        meta_path = tmp_path / "mutants" / "mymod.py.meta"
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        return meta_path
+
+    def test_round_trip(self, tmp_path):
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = self._meta_path(tmp_path)
+        data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 1}
+        data.durations_by_key = {"mymod.x_foo__mutmut_1": 0.5}
+        data.save()
+
+        reloaded = SourceFileMutationData(path="mymod.py")
+        reloaded.meta_path = data.meta_path
+        reloaded.load()
+        assert reloaded.exit_code_by_key == {"mymod.x_foo__mutmut_1": 1}
+        assert reloaded.durations_by_key == {"mymod.x_foo__mutmut_1": 0.5}
+
+    def test_missing_meta_file_is_fine(self, tmp_path):
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = self._meta_path(tmp_path)
+        data.load()
+        assert data.exit_code_by_key == {}
+
+    @pytest.mark.parametrize("contents", ["", '{"exit_code_by_key": {"mymod.x_foo__mutmut_1": 1,', "this is not json"])
+    def test_torn_meta_file_is_treated_like_a_missing_one(self, tmp_path, contents):
+        """A run killed mid-write can leave an empty or truncated .meta behind;
+        load() must not crash with JSONDecodeError but start from empty state."""
+        meta_path = self._meta_path(tmp_path)
+        meta_path.write_text(contents)
+
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = meta_path
+        data.load()
+        assert data.exit_code_by_key == {}
+        assert data.durations_by_key == {}

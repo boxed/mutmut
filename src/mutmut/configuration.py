@@ -11,11 +11,31 @@ from configparser import ConfigParser
 from configparser import NoOptionError
 from configparser import NoSectionError
 from dataclasses import dataclass
+from dataclasses import field
 from enum import Enum
 from os.path import isdir
 from os.path import isfile
 from pathlib import Path
 from typing import Any
+
+from mutmut.mutation.mutators import mutation_type_names
+
+
+def _mutation_type_matches(configured_type: str, mutation_type: str) -> bool:
+    return mutation_type == configured_type or mutation_type.startswith(f"{configured_type}.")
+
+
+def _validate_mutation_types(configured_types: list[str]) -> None:
+    invalid_types = [
+        configured_type
+        for configured_type in configured_types
+        if not any(_mutation_type_matches(configured_type, mutation_type) for mutation_type in mutation_type_names)
+    ]
+    if invalid_types:
+        available_types = ", ".join(sorted(mutation_type_names))
+        raise ValueError(
+            f"Unknown mutation type(s): {', '.join(invalid_types)}. Available mutation types: {available_types}"
+        )
 
 
 class ProcessIsolation(str, Enum):
@@ -31,6 +51,8 @@ class ProcessIsolation(str, Enum):
     - FORKSERVER: keep the main process free of pytest and fork a dedicated
       server process that does nothing but import and fork workers. For test
       setups that are not fork-safe (gevent, grpc, torch).
+    - SPAWN: start a fresh Python process per mutant. Slowest, but the only one
+      that works without ``os.fork``, so it is the default on Windows.
 
     Subclassing ``str`` allows direct string comparison while still giving us
     validation and IDE support.
@@ -38,6 +60,7 @@ class ProcessIsolation(str, Enum):
 
     FORK = "fork"
     FORKSERVER = "forkserver"
+    SPAWN = "spawn"
 
 
 class ForkServerWarmup(str, Enum):
@@ -48,7 +71,8 @@ class ForkServerWarmup(str, Enum):
 
     - COLLECT: run ``pytest --collect-only`` to pre-load conftest, plugins, and
       test modules (default; biggest speedup for most projects).
-    - IMPORT: import the modules listed in ``preload_modules_file`` (useful when
+    - IMPORT: import the modules listed in ``preload_modules`` and in
+      ``preload_modules_file`` (useful when
       test collection has side effects you do not want shared).
     - NONE: import nothing extra beyond what running a test needs.
     """
@@ -84,7 +108,7 @@ def _config_reader() -> Callable[[str, Any], Any]:
             return toml_conf
 
     config_parser = ConfigParser()
-    config_parser.read("setup.cfg")
+    config_parser.read("setup.cfg", encoding="utf-8")
 
     def setup_cfg_conf(key: str, default: Any) -> Any:
         try:
@@ -135,6 +159,28 @@ def _guess_source_paths() -> list[str]:
     )
 
 
+def _parse_mutants_dir(raw: Any) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Invalid mutants_dir value: must be a non-empty path.")
+    mutants_dir = Path(raw)
+    cwd = Path.cwd().resolve()
+    resolved = (cwd / mutants_dir).resolve()
+    if cwd.is_relative_to(resolved):
+        raise ValueError("Invalid mutants_dir value: must not be the project root or an ancestor directory.")
+    return mutants_dir
+
+
+def _validate_mutants_dir_overlap(mutants_dir: Path, source_paths: list[Path], also_copy: list[Path]) -> None:
+    cwd = Path.cwd().resolve()
+    resolved_mutants = (cwd / mutants_dir).resolve()
+    for entry in [*source_paths, *also_copy]:
+        resolved_entry = (cwd / entry).resolve()
+        if resolved_entry == cwd:
+            continue
+        if resolved_mutants.is_relative_to(resolved_entry) or resolved_entry.is_relative_to(resolved_mutants):
+            raise ValueError(f"Invalid mutants_dir value: {mutants_dir} must not overlap configured path {entry}.")
+
+
 def _load_config() -> Config:
     s = _config_reader()
 
@@ -144,8 +190,11 @@ def _load_config() -> Config:
     source_paths = [Path(path) for path in s("source_paths", [])]
     source_paths = source_paths or paths_to_mutate or [Path(path) for path in _guess_source_paths()]
 
+    mutants_dir = _parse_mutants_dir(s("mutants_dir", "mutants"))
+    resolved_mutants = (Path.cwd().resolve(strict=True) / mutants_dir).resolve()
+
     # We resolve at startup, s.t. we are still in the current working directory (and no tests modified the directory)
-    resolved_mutated_source_paths = [Path.cwd().resolve(strict=True) / "mutants" / p for p in source_paths]
+    resolved_mutated_source_paths = [(resolved_mutants / p).resolve() for p in source_paths]
 
     tests_dir = s("tests_dir", [])
     if tests_dir:
@@ -163,12 +212,19 @@ def _load_config() -> Config:
             f'The configs only_mutate and do_not_mutate expect glob patterns like "src/api/*" or "src/main.py". Following patterns are likely invalid: {invalid_patterns}'
         )
 
-    isolation_str = s("process_isolation", "fork")
+    disable_mutation_types = s("disable_mutation_types", [])
+    _validate_mutation_types(disable_mutation_types)
+
+    isolation_str = s("process_isolation", "spawn" if sys.platform == "win32" else "fork")
     try:
         process_isolation = ProcessIsolation(isolation_str)
     except ValueError:
         valid = [e.value for e in ProcessIsolation]
         raise ValueError(f"Invalid process_isolation value: {isolation_str!r}. Expected one of: {valid}") from None
+    if sys.platform == "win32" and process_isolation != ProcessIsolation.SPAWN:
+        # A pyproject.toml shared with POSIX users must keep working here, so fall back instead of failing.
+        warnings.warn(f'process_isolation = "{isolation_str}" needs os.fork, which Windows lacks. Using "spawn".')
+        process_isolation = ProcessIsolation.SPAWN
 
     warmup_str = s("forkserver_warmup", "collect")
     try:
@@ -177,11 +233,8 @@ def _load_config() -> Config:
         valid = [e.value for e in ForkServerWarmup]
         raise ValueError(f"Invalid forkserver_warmup value: {warmup_str!r}. Expected one of: {valid}") from None
 
-    return Config(
-        only_mutate=only_mutate,
-        do_not_mutate=do_not_mutate,
-        do_not_mutate_patterns=s("do_not_mutate_patterns", []),
-        also_copy=[Path(y) for y in s("also_copy", [])]
+    also_copy = (
+        [Path(y) for y in s("also_copy", [])]
         + [
             Path("tests/"),
             Path("test/"),
@@ -192,7 +245,15 @@ def _load_config() -> Config:
             Path("Pipfile.lock"),
             Path("pdm.lock"),
         ]
-        + list(Path(".").glob("test*.py")),
+        + list(Path(".").glob("test*.py"))
+    )
+    _validate_mutants_dir_overlap(mutants_dir, source_paths, also_copy)
+
+    return Config(
+        only_mutate=only_mutate,
+        do_not_mutate=do_not_mutate,
+        do_not_mutate_patterns=s("do_not_mutate_patterns", []),
+        also_copy=also_copy,
         max_stack_depth=s("max_stack_depth", -1),
         debug=s("debug", False),
         mutate_only_covered_lines=s("mutate_only_covered_lines", False),
@@ -200,6 +261,8 @@ def _load_config() -> Config:
         resolved_mutated_source_paths=resolved_mutated_source_paths,
         pytest_add_cli_args=s("pytest_add_cli_args", []),
         pytest_add_cli_args_test_selection=pytest_add_cli_args_test_selection,
+        pytest_add_cli_args_clean_run=s("pytest_add_cli_args_clean_run", []),
+        pytest_add_cli_args_stats_run=s("pytest_add_cli_args_stats_run", []),
         timeout_multiplier=s("timeout_multiplier", 15.0),
         timeout_constant=s("timeout_constant", 1.0),
         type_check_command=s("type_check_command", []),
@@ -215,9 +278,12 @@ def _load_config() -> Config:
         process_isolation=process_isolation,
         forkserver_warmup=forkserver_warmup,
         max_forkserver_restarts=s("max_forkserver_restarts", 3),
+        preload_modules=s("preload_modules", []),
         preload_modules_file=s("preload_modules_file", None),
         log_to_file=s("log_to_file", False),
-        log_file_path=s("log_file_path", "mutants/mutmut-debug.log"),
+        log_file_path=s("log_file_path", str(mutants_dir / "mutmut-debug.log")),
+        mutants_dir=mutants_dir,
+        disable_mutation_types=disable_mutation_types,
     )
 
 
@@ -253,6 +319,14 @@ class Config:
     preload_modules_file: str | None
     log_to_file: bool
     log_file_path: str
+    mutants_dir: Path = Path("mutants")
+    disable_mutation_types: list[str] = field(default_factory=list)
+    preload_modules: list[str] = field(default_factory=list)
+    # Only the clean run gets these, which decides whether the run goes on, so no verdict depends on them.
+    pytest_add_cli_args_clean_run: list[str] = field(default_factory=list)
+    # Only the stats run gets these, for running it under pytest-xdist; selecting tests is
+    # pytest_add_cli_args_test_selection's job, so these stay out of the fingerprint.
+    pytest_add_cli_args_stats_run: list[str] = field(default_factory=list)
 
     def config_fingerprint(self) -> dict[str, str]:
         """Hash the config fields that can change cached mutant *results*, grouped so the
@@ -275,7 +349,14 @@ class Config:
             "timeout": _hash((self.timeout_multiplier, self.timeout_constant)),
             # only changes the type-check pre-filter
             "type_check": _hash(tuple(self.type_check_command)),
+            # Filtering changes mutant numbering, so no cached verdict is safe to reuse.
+            "mutant_generation": _hash(tuple(self.disable_mutation_types)),
         }
+
+    def should_mutate_type(self, mutation_type: str) -> bool:
+        return not any(
+            _mutation_type_matches(disabled_type, mutation_type) for disabled_type in self.disable_mutation_types
+        )
 
     def should_mutate(self, path: Path | str) -> bool:
         return self._should_include_for_mutation(path) and not self._should_ignore_for_mutation(path)
@@ -306,6 +387,13 @@ def config() -> Config:
     if _config is None:
         _config = _load_config()
     return _config
+
+
+def get_mutants_dir() -> Path:
+    """Return the configured mutants directory without requiring source_paths to resolve."""
+    if _config is not None:
+        return _config.mutants_dir
+    return _parse_mutants_dir(_config_reader()("mutants_dir", "mutants"))
 
 
 def reset_config() -> None:

@@ -1,9 +1,12 @@
 import json
 from collections.abc import Mapping
 from collections.abc import Sequence
+from dataclasses import astuple
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+
+from mutmut.configuration import get_mutants_dir
 
 
 @dataclass(frozen=True)
@@ -12,6 +15,23 @@ class LineSpan:
 
     start: int
     end: int
+
+
+@dataclass(frozen=True)
+class SourceSpan:
+    """A range of code in a source file, as libcst reports it.
+
+    Lines are 1-based and columns 0-based. The end column is exclusive."""
+
+    start_line: int
+    start_column: int
+    end_line: int
+    end_column: int
+
+    def contains(self, other: "SourceSpan") -> bool:
+        starts_before = (self.start_line, self.start_column) <= (other.start_line, other.start_column)
+        ends_after = (other.end_line, other.end_column) <= (self.end_line, self.end_column)
+        return starts_before and ends_after
 
 
 class MutantLineSpans:
@@ -26,9 +46,10 @@ class MutantLineSpans:
     format_version = 1
 
     def __init__(self, *, path: Path | str, span_by_function_name: Mapping[str, LineSpan]) -> None:
+        base = get_mutants_dir()
         self.path = path
-        self.mutants_path = Path("mutants") / str(path)
-        self.index_path = Path("mutants") / (str(path) + ".spans")
+        self.mutants_path = base / str(path)
+        self.index_path = base / (str(path) + ".spans")
         self.span_by_function_name = span_by_function_name
 
     @classmethod
@@ -40,7 +61,7 @@ class MutantLineSpans:
         """
         index = cls(path=path, span_by_function_name={})
         try:
-            with open(index.index_path) as f:
+            with open(index.index_path, encoding="utf-8") as f:
                 data = json.load(f)
         except (FileNotFoundError, json.JSONDecodeError):
             return None
@@ -52,7 +73,7 @@ class MutantLineSpans:
         return index
 
     def save(self) -> None:
-        with open(self.index_path, "w") as f:
+        with open(self.index_path, "w", encoding="utf-8") as f:
             json.dump(
                 {
                     "version": self.format_version,
@@ -78,7 +99,7 @@ def read_line_spans(file_path: Path | str, spans: Sequence[LineSpan]) -> list[st
     """
     sources: list[str] = [""] * len(spans)
 
-    with open(file_path) as f:
+    with open(file_path, encoding="utf-8") as f:
         line_number = 1
         for i in sorted(range(len(spans)), key=lambda i: spans[i].start):
             span = spans[i]
@@ -98,17 +119,24 @@ class SourceFileMutationData:
     def __init__(self, *, path: Path | str) -> None:
         self.estimated_time_of_tests_by_mutant: dict[str, float] = {}
         self.path = path
-        self.meta_path = Path("mutants") / (str(path) + ".meta")
+        self.meta_path = get_mutants_dir() / (str(path) + ".meta")
         self.exit_code_by_key: dict[str, int | None] = {}
         self.hash_by_function_name: dict[str, str] = {}
         self.durations_by_key: dict[str, float] = {}
         self.type_check_error_by_key: dict[str, str | None] = {}
+        #: The code in the source file that each mutant changes
+        self.source_span_by_key: dict[str, SourceSpan] = {}
+        #: The code that mutants like `a = b` -> `a = None` remove, see `shadowed_by_key`
+        self.removed_span_by_key: dict[str, SourceSpan] = {}
 
     def load(self) -> None:
         try:
-            with open(self.meta_path) as f:
+            with open(self.meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
-        except FileNotFoundError:
+        except (FileNotFoundError, json.JSONDecodeError):
+            # A missing cache and a torn one (e.g. the run was killed
+            # mid-write, leaving an empty or truncated file) are equivalent:
+            # there is no usable prior state, so start from empty.
             return
 
         self.exit_code_by_key = meta.pop("exit_code_by_key")
@@ -116,10 +144,12 @@ class SourceFileMutationData:
         self.type_check_error_by_key = meta.pop("type_check_error_by_key", {})
         self.durations_by_key = meta.pop("durations_by_key")
         self.estimated_time_of_tests_by_mutant = meta.pop("estimated_durations_by_key")
+        self.source_span_by_key = {k: SourceSpan(*v) for k, v in meta.pop("source_span_by_key", {}).items()}
+        self.removed_span_by_key = {k: SourceSpan(*v) for k, v in meta.pop("removed_span_by_key", {}).items()}
         assert not meta, f"Meta file {self.meta_path} constains unexpected keys: {set(meta.keys())}"
 
     def save(self) -> None:
-        with open(self.meta_path, "w") as f:
+        with open(self.meta_path, "w", encoding="utf-8") as f:
             json.dump(
                 {
                     "exit_code_by_key": self.exit_code_by_key,
@@ -127,7 +157,35 @@ class SourceFileMutationData:
                     "type_check_error_by_key": self.type_check_error_by_key,
                     "durations_by_key": self.durations_by_key,
                     "estimated_durations_by_key": self.estimated_time_of_tests_by_mutant,
+                    "source_span_by_key": {k: astuple(v) for k, v in self.source_span_by_key.items()},
+                    "removed_span_by_key": {k: astuple(v) for k, v in self.removed_span_by_key.items()},
                 },
                 f,
                 indent=4,
             )
+
+    def shadowed_by_key(self) -> dict[str, str]:
+        """Find the mutants that are shadowed by a surviving mutant that removes their code.
+
+        If the tests do not notice that `x = foo(a + 1)` became `x = None`, the mutants inside
+        `foo(a + 1)` are not worth looking at on their own. Fixing the tests for the mutant that
+        removes the code is likely to deal with them too.
+
+        :return: The outermost surviving mutant that shadows each shadowed mutant."""
+        # exit code 0 means the mutant survived
+        shadowing_keys = [key for key in self.removed_span_by_key if self.exit_code_by_key.get(key) == 0]
+
+        def outermost_first(key: str) -> tuple[int, int, int, int]:
+            # the removed spans that contain a mutant are nested in each other
+            span = self.removed_span_by_key[key]
+            return span.start_line, span.start_column, -span.end_line, -span.end_column
+
+        shadowing_keys.sort(key=outermost_first)
+
+        shadowed_by_key: dict[str, str] = {}
+        for key, span in self.source_span_by_key.items():
+            for shadowing_key in shadowing_keys:
+                if key != shadowing_key and self.removed_span_by_key[shadowing_key].contains(span):
+                    shadowed_by_key[key] = shadowing_key
+                    break
+        return shadowed_by_key

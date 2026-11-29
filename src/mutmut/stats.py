@@ -8,9 +8,12 @@ from json import JSONDecodeError
 from pathlib import Path
 
 from mutmut.configuration import config
+from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.state import state
 from mutmut.ui.terminal import print_status
+
+SUSPICIOUS_EXIT_CODE = 35
 
 status_by_exit_code = defaultdict(
     lambda: "suspicious",
@@ -23,7 +26,7 @@ status_by_exit_code = defaultdict(
         None: "not checked",
         33: "no tests",
         34: "skipped",
-        35: "suspicious",
+        SUSPICIOUS_EXIT_CODE: "suspicious",
         36: "timeout",
         37: "caught by type check",
         -24: "timeout",  # SIGXCPU
@@ -94,12 +97,15 @@ def calculate_summary_stats(source_file_mutation_data_by_path: dict[str, SourceF
     )
 
 
+def _format(s: Stat) -> str:
+    return f"{(s.total - s.not_checked)}/{s.total}  🎉 {s.killed} 🫥 {s.no_tests}  ⏰ {s.timeout}  🤔 {s.suspicious}  🙁 {s.survived}  🔇 {s.skipped}  🧙 {s.caught_by_type_check}"
+
+
 def print_stats(
     source_file_mutation_data_by_path: dict[str, SourceFileMutationData], force_output: bool = False
 ) -> None:
-    s = calculate_summary_stats(source_file_mutation_data_by_path)
     print_status(
-        f"{(s.total - s.not_checked)}/{s.total}  🎉 {s.killed} 🫥 {s.no_tests}  ⏰ {s.timeout}  🤔 {s.suspicious}  🙁 {s.survived}  🔇 {s.skipped}  🧙 {s.caught_by_type_check}",
+        lambda: _format(calculate_summary_stats(source_file_mutation_data_by_path)),
         force_output=force_output,
     )
 
@@ -107,7 +113,7 @@ def print_stats(
 def load_stats() -> bool:
     did_load = False
     try:
-        with open("mutants/mutmut-stats.json") as f:
+        with open(get_mutants_dir() / "mutmut-stats.json", encoding="utf-8") as f:
             data = json.load(f)
             for k, v in data.pop("tests_by_mangled_function_name").items():
                 state().tests_by_mangled_function_name[k] |= set(v)
@@ -119,6 +125,8 @@ def load_stats() -> bool:
             state().old_config_fingerprint = data.pop("config_fingerprint", {})
             state().old_watched_file_hashes = data.pop("watched_file_hashes", {})
             state().old_git_commit = data.pop("git_commit", None)
+            state().old_test_file_hashes = data.pop("test_file_hashes", {})
+            state().test_file_hashes = state().old_test_file_hashes
             # Preserve the loaded baseline; only a full run refreshes it.
             state().watched_file_hashes = state().old_watched_file_hashes
             state().git_commit = state().old_git_commit
@@ -130,7 +138,7 @@ def load_stats() -> bool:
 
 
 def save_stats() -> None:
-    with open("mutants/mutmut-stats.json", "w") as f:
+    with open(get_mutants_dir() / "mutmut-stats.json", "w", encoding="utf-8") as f:
         json.dump(
             dict(
                 tests_by_mangled_function_name={k: list(v) for k, v in state().tests_by_mangled_function_name.items()},
@@ -141,26 +149,46 @@ def save_stats() -> None:
                 config_fingerprint=config().config_fingerprint(),
                 watched_file_hashes=state().watched_file_hashes,
                 git_commit=state().git_commit,
+                test_file_hashes=state().test_file_hashes,
             ),
             f,
             indent=4,
         )
 
 
+# Set once loading the config failed in this process, so later hits skip the reload.
+_config_unavailable = False
+
+
 def record_trampoline_hit(name: str, caller: str | None = None) -> None:
+    global _config_unavailable
     assert not name.startswith("src."), "Failed trampoline hit. Module name starts with `src.`, which is invalid"
 
-    mutated_source_paths = config().resolved_mutated_source_paths
+    if _config_unavailable:
+        return
+    try:
+        cfg = config()
+    except FileNotFoundError:
+        # Mutated code can run in a process that mutmut did not start, e.g. a subprocess that a test
+        # spawns in another working directory. Its hits never reach mutmut's stats, so skip them.
+        _config_unavailable = True
+        return
 
-    if config().max_stack_depth != -1:
+    mutated_source_paths = cfg.resolved_mutated_source_paths
+
+    if cfg.max_stack_depth != -1:
         f = inspect.currentframe()
-        c = config().max_stack_depth
+        c = cfg.max_stack_depth
         while c and f:
             filename = f.f_code.co_filename
             f = f.f_back
             if "pytest" in filename or "hammett" in filename or "unittest" in filename:
                 break
-            file_path = Path(filename).resolve(strict=True)
+            try:
+                file_path = Path(filename).resolve(strict=True)
+            except OSError:
+                # frames without a source file, e.g. "<string>" for the __init__ that @dataclass generates
+                continue
             if any(path in file_path.parents for path in mutated_source_paths):
                 # only include stack frames of user-code; exclude mutmut and 3rd library stack frames
                 c -= 1
@@ -169,5 +197,5 @@ def record_trampoline_hit(name: str, caller: str | None = None) -> None:
             return
 
     state()._stats.add(name)
-    if caller is not None and config().track_dependencies:
+    if caller is not None and cfg.track_dependencies:
         state().function_dependencies[name].add(caller)

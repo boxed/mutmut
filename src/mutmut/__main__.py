@@ -1,43 +1,37 @@
 from __future__ import annotations
 
-import os
-import platform
-import sys
-from collections.abc import Iterable
-from typing import Any
-
-from mutmut.state import state
-from mutmut.utils.format_utils import get_module_from_key
-from mutmut.utils.format_utils import get_mutant_name
-from mutmut.utils.format_utils import mangled_name_from_mutant_name
-
-if platform.system() == "Windows":
-    print(
-        "To run mutmut on Windows, please use the WSL. Native windows support is tracked in issue https://github.com/boxed/mutmut/issues/397"
-    )
-    sys.exit(1)
 import ast
+import ctypes
 import fnmatch
 import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
 import warnings
 from collections.abc import Callable
+from collections.abc import Iterable
 from colorsys import hls_to_rgb
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 from io import TextIOBase
+from io import TextIOWrapper
 from json import JSONDecodeError
 from math import ceil
-from multiprocessing import Pool
 from multiprocessing import get_start_method
 from multiprocessing import set_start_method
+from multiprocessing.sharedctypes import RawArray
 from os import makedirs
 from pathlib import Path
 from time import process_time
 from types import TracebackType
+from typing import Any
 
 import click
 import libcst as cst
@@ -50,6 +44,7 @@ from mutmut.code_coverage import get_covered_lines_for_file
 from mutmut.code_coverage import get_excluded_lines_for_file
 from mutmut.configuration import Config
 from mutmut.configuration import config
+from mutmut.configuration import get_mutants_dir
 from mutmut.core import MutmutProgrammaticFailException
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
@@ -64,6 +59,7 @@ from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import collected_test_names
+from mutmut.state import state
 from mutmut.stats import calculate_summary_stats
 from mutmut.stats import emoji_by_status
 from mutmut.stats import load_stats
@@ -77,9 +73,18 @@ from mutmut.utils.file_utils import copy_src_dir
 from mutmut.utils.file_utils import setup_source_paths
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.file_utils import walk_source_files
+from mutmut.utils.format_utils import get_module_from_key
+from mutmut.utils.format_utils import get_mutant_name
+from mutmut.utils.format_utils import mangled_name_from_mutant_name
 from mutmut.workers.isolation import MutantResult
 from mutmut.workers.isolation import MutantRunner
 from mutmut.workers.isolation import get_mutant_runner
+
+if sys.platform == "win32":
+    # A redirected stdout uses the ANSI code page on Windows, which cannot encode the spinner or the emoji.
+    for _stream in (sys.__stdout__, sys.__stderr__):
+        if isinstance(_stream, TextIOWrapper):
+            _stream.reconfigure(encoding="utf-8")
 
 # Document: surviving mutants are retested when you ask mutmut to retest them, interactively in the UI or via command line
 
@@ -92,6 +97,22 @@ class InvalidGeneratedSyntaxException(Exception):
             f"Mutmut generated invalid python syntax for {file}. "
             "If the original file has valid python syntax, please file an issue "
             "with a minimal reproducible example file."
+        )
+
+
+class MutantGenerationWorkerDiedException(Exception):
+    def __init__(self, files: list[Path]) -> None:
+        if len(files) == 1:
+            working_on = f" while generating mutants for {files[0]}"
+        elif files:
+            working_on = f" while generating mutants for one of {', '.join(str(f) for f in files)}"
+        else:
+            working_on = ""
+        super().__init__(
+            f"A worker process died unexpectedly{working_on}. "
+            "This usually means it was killed by the operating system for using too much memory. "
+            "Try running with fewer worker processes, e.g. `mutmut run --max-children 1` "
+            "(the default is the number of CPUs), or give mutmut more memory."
         )
 
 
@@ -116,8 +137,26 @@ class MutantGenerationStats:
 
 def create_mutants(max_children: int) -> MutantGenerationStats:
     stats = MutantGenerationStats()
-    with Pool(processes=max_children) as p:
-        for result in p.imap_unordered(create_file_mutants, walk_source_files()):
+    paths = list(walk_source_files())
+    # A flag per file, set while a worker processes that file. It is in shared memory, so it
+    # is still readable after a worker is killed, to report what that worker was working on.
+    files_in_progress = RawArray(ctypes.c_bool, len(paths))
+    # Not multiprocessing.Pool: when one of its workers dies, the task it was running is
+    # lost and we would wait for its result forever. The executor raises BrokenProcessPool.
+    executor = ProcessPoolExecutor(
+        max_workers=max_children,
+        initializer=_init_mutant_generation_worker,
+        # Under the spawn start method the workers do not inherit state(), so hand them what they read from it.
+        initargs=(files_in_progress, state()._covered_lines, state()._excluded_lines),
+    )
+    try:
+        futures = [executor.submit(_create_file_mutants_in_worker, i, path) for i, path in enumerate(paths)]
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+            except BrokenProcessPool as e:
+                in_progress = [path for path, flag in zip(paths, files_in_progress, strict=True) if flag]
+                raise MutantGenerationWorkerDiedException(in_progress) from e
             for warning in result.warnings:
                 warnings.warn(warning)
             if result.error:
@@ -130,13 +169,41 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
                 stats.mutated += 1
             if result.current_hashes:
                 state().current_function_hashes.update(result.current_hashes)
+    finally:
+        # if we stop early, skip the files not yet handed to a worker
+        executor.shutdown(cancel_futures=True)
     return stats
+
+
+_files_in_progress: ctypes.Array[ctypes.c_bool] | None = None
+
+
+def _init_mutant_generation_worker(
+    files_in_progress: ctypes.Array[ctypes.c_bool],
+    covered_lines: dict[str, set[int]] | None,
+    excluded_lines: dict[str, set[int]] | None,
+) -> None:
+    global _files_in_progress
+    _files_in_progress = files_in_progress
+    _set_lines_covered_by_tests(covered_lines, excluded_lines)
+    # Die on Ctrl-C, like the workers of multiprocessing.Pool did. Otherwise a worker
+    # reports the KeyboardInterrupt and goes on with the next file, and we wait for it.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+def _create_file_mutants_in_worker(index: int, path: Path) -> FileMutationResult:
+    assert _files_in_progress is not None
+    _files_in_progress[index] = True
+    try:
+        return create_file_mutants(path)
+    finally:
+        _files_in_progress[index] = False
 
 
 def create_file_mutants(path: Path) -> FileMutationResult:
     try:
         print(path)
-        output_path = Path("mutants") / path
+        output_path = get_mutants_dir() / path
         makedirs(output_path.parent, exist_ok=True)
 
         if config().should_mutate(path):
@@ -146,6 +213,13 @@ def create_file_mutants(path: Path) -> FileMutationResult:
             return FileMutationResult(ignored=True)
     except Exception as e:
         return FileMutationResult(error=e)
+
+
+def _set_lines_covered_by_tests(
+    covered_lines: dict[str, set[int]] | None, excluded_lines: dict[str, set[int]] | None
+) -> None:
+    state()._covered_lines = covered_lines
+    state()._excluded_lines = excluded_lines
 
 
 def store_lines_covered_by_tests() -> None:
@@ -175,10 +249,10 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
     except OSError:
         pass
 
-    with open(filename) as f:
+    with open(filename, encoding="utf-8") as f:
         source = f.read()
 
-    with open(output_path, "w") as out:
+    with open(output_path, "w", encoding="utf-8") as out:
         try:
             mutated_file = write_all_mutants_to_file(out=out, source=source, filename=filename)
         except cst.ParserSyntaxError as e:
@@ -190,7 +264,7 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
             )
 
     # validate no syntax errors of mutants
-    with open(output_path) as f:
+    with open(output_path, encoding="utf-8") as f:
         try:
             ast.parse(f.read())
         except (IndentationError, SyntaxError) as e:
@@ -215,6 +289,12 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
             merged[key] = data.exit_code_by_key.get(key)
     data.exit_code_by_key = merged
     data.hash_by_function_name = dict(hash_by_function_name)
+    data.source_span_by_key = {
+        get_mutant_name(filename, name): span for name, span in mutated_file.source_span_by_mutant_name.items()
+    }
+    data.removed_span_by_key = {
+        get_mutant_name(filename, name): span for name, span in mutated_file.removed_span_by_mutant_name.items()
+    }
     data.save()
 
     MutantLineSpans(path=filename, span_by_function_name=mutated_file.line_span_by_function_name).save()
@@ -440,6 +520,21 @@ _DEFAULT_INVALIDATION_EXCLUDE = (
 )
 
 
+def _matches_glob(path: str, pattern: str) -> bool:
+    """Match ``path`` against ``pattern``; ``**/`` may match zero directories."""
+    if fnmatch.fnmatch(path, pattern):
+        return True
+    if "**/" not in pattern:
+        return False
+    variants = {pattern}
+    while True:
+        expanded = {variant.replace("**/", "", 1) for variant in variants if "**/" in variant}
+        if not expanded or expanded <= variants:
+            break
+        variants |= expanded
+    return any(fnmatch.fnmatch(path, variant) for variant in variants)
+
+
 def _hash_files(paths: Iterable[str]) -> dict[str, str]:
     """Content hash each existing path; missing files are simply omitted."""
     hashes: dict[str, str] = {}
@@ -453,8 +548,100 @@ def _hash_files(paths: Iterable[str]) -> dict[str, str]:
 def compute_watched_file_hashes() -> dict[str, str]:
     """Map watched-file path -> content hash for the default set plus user globs."""
     patterns = list(_DEFAULT_WATCHED_FILES) + list(config().cache_invalidation_files)
-    paths = [str(path) for pattern in patterns for path in sorted(Path(".").glob(pattern))]
+    paths = [path.as_posix() for pattern in patterns for path in sorted(Path(".").glob(pattern))]
     return _hash_files(paths)
+
+
+def _test_file_of(test_name: str) -> str:
+    # "tests/test_x.py::TestA::test_b[1]" -> "tests/test_x.py"
+    return test_name.split("::", 1)[0]
+
+
+def _is_conftest(path: str) -> bool:
+    return Path(path).name == "conftest.py"
+
+
+def compute_test_file_hashes(test_names: Iterable[str]) -> dict[str, str]:
+    """Hash the files these tests live in, plus any conftest.py above them."""
+    files = {_test_file_of(name) for name in test_names}
+    conftests = {
+        (parent / "conftest.py").as_posix()
+        for f in files
+        for parent in Path(f).parents
+        if (parent / "conftest.py").is_file()
+    }
+    return _hash_files(sorted(files | conftests))
+
+
+def _changed_test_files() -> set[str]:
+    """Test files (and conftest.py files) that were changed, added or deleted since the last run."""
+    old = state().old_test_file_hashes
+    if not old:
+        return set()
+    new = _hash_files(old.keys())
+    new.update(compute_test_file_hashes(collected_test_names()))
+    return {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
+
+
+def _forget_tests_in_changed_files() -> set[str]:
+    """Forget the stats of tests in changed files so they get collected again as new tests.
+
+    Returns the functions those tests used to cover. conftest.py changes are left to
+    on_dependency_change since they can affect any test.
+    """
+    changed_files = {p for p in _changed_test_files() if not _is_conftest(p)}
+    if not changed_files:
+        return set()
+
+    tests_by_function = state().tests_by_mangled_function_name
+    known_tests = collected_test_names().union(*tests_by_function.values())
+    stale_tests = {t for t in known_tests if _test_file_of(t) in changed_files}
+    covered = {f for f, tests in tests_by_function.items() if tests & stale_tests}
+    for f in covered:
+        tests_by_function[f] -= stale_tests
+    for t in stale_tests:
+        state().duration_by_test.pop(t, None)
+
+    print(f"    {len(changed_files)} test file(s) changed since the last run: {', '.join(sorted(changed_files))}")
+    return covered
+
+
+def _reset_results_for_test_changes(edited_functions: set[str], recollected_tests: set[str]) -> None:
+    """Reset verdicts that new or edited tests may have changed.
+
+    Functions an edited test used to cover get all their verdicts reset (a weaker test
+    can turn a kill into a survivor). Functions that new/edited tests now cover only get
+    survived and "no tests" reset, since extra coverage can't un-kill a mutant.
+    """
+    newly_covered = {
+        f for f, tests in state().tests_by_mangled_function_name.items() if tests & recollected_tests
+    } - edited_functions
+    if not edited_functions and not newly_covered:
+        return
+
+    def should_reset(key: str, exit_code: int) -> bool:
+        function = mangled_name_from_mutant_name(key)
+        if function in edited_functions:
+            return True
+        return function in newly_covered and status_by_exit_code[exit_code] in ("survived", "no tests")
+
+    count = _reset_mutant_results(should_reset)
+    if count:
+        print(f"    Re-testing {count} mutant(s) affected by the test changes")
+
+
+def _refresh_test_file_baseline(*, full_run: bool) -> None:
+    """Save test file hashes for the next run.
+
+    conftest.py hashes are only updated on a full run, same as the watched files, so the
+    warning keeps showing until the cache is rebuilt.
+    """
+    new = compute_test_file_hashes(collected_test_names())
+    old = state().old_test_file_hashes
+    if not full_run and old:
+        new = {p: h for p, h in new.items() if not _is_conftest(p)}
+        new.update({p: h for p, h in old.items() if _is_conftest(p)})
+    state().test_file_hashes = new
 
 
 def _run_git(args: list[str]) -> str | None:
@@ -463,7 +650,7 @@ def _run_git(args: list[str]) -> str | None:
     never raises so callers can silently fall back to content hashing.
     """
     try:
-        result = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+        result = subprocess.run(["git", *args], capture_output=True, check=False, encoding="utf-8")
     except OSError:
         return None
     if result.returncode != 0:
@@ -516,19 +703,32 @@ def _changed_hashed_files(restrict_to: list[str] | None = None) -> set[str]:
     new.update(compute_watched_file_hashes())  # pick up newly-added curated/user files
     changed = {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
     if restrict_to is not None:
-        changed = {p for p in changed if any(fnmatch.fnmatch(p, pat) for pat in restrict_to)}
+        changed = {p for p in changed if any(_matches_glob(p, pat) for pat in restrict_to)}
     return changed
+
+
+def _is_in_mutants_dir(path: str, mutants_dir: Path) -> bool:
+    cwd = Path.cwd().resolve()
+    resolved_mutants = (cwd / mutants_dir).resolve()
+    if not resolved_mutants.is_relative_to(cwd):
+        return False
+    rel_mutants = resolved_mutants.relative_to(cwd).as_posix()
+    rel_path = Path(path).as_posix()
+    return rel_path == rel_mutants or rel_path.startswith(f"{rel_mutants}/")
 
 
 def _is_excluded(path: str, config: Config) -> bool:
     """Whether ``path`` should be dropped from change reporting as noise.
 
-    Files explicitly registered in ``cache_invalidation_files`` are never excluded.
+    Generated files under ``mutants_dir`` are always excluded. Files explicitly
+    registered in ``cache_invalidation_files`` are otherwise never excluded.
     """
-    if any(fnmatch.fnmatch(path, pat) for pat in config.cache_invalidation_files):
+    if _is_in_mutants_dir(path, config.mutants_dir):
+        return True
+    if any(_matches_glob(path, pat) for pat in config.cache_invalidation_files):
         return False
     patterns = list(_DEFAULT_INVALIDATION_EXCLUDE) + list(config.cache_invalidation_exclude)
-    return any(fnmatch.fnmatch(path, pat) for pat in patterns)
+    return any(_matches_glob(path, pat) for pat in patterns)
 
 
 def _changed_dependency_files() -> set[str]:
@@ -550,6 +750,8 @@ def _changed_dependency_files() -> set[str]:
             changed = _changed_hashed_files()
     else:
         changed = _changed_hashed_files()
+    # conftest.py can affect every test, so treat it like a dependency file
+    changed |= {p for p in _changed_test_files() if _is_conftest(p)}
     return {p for p in changed if not _is_excluded(p, cfg)}
 
 
@@ -584,7 +786,7 @@ def _reset_mutant_results(should_reset: Callable[[str, int], bool]) -> int:
     """
     count = 0
     for path in walk_mutatable_files():
-        meta_path = Path("mutants") / (str(path) + ".meta")
+        meta_path = get_mutants_dir() / (str(path) + ".meta")
         if not meta_path.exists():
             continue
         m = SourceFileMutationData(path=path)
@@ -601,7 +803,7 @@ def _reset_mutant_results(should_reset: Callable[[str, int], bool]) -> int:
 
 
 def _report_watched_file_changes() -> bool:
-    """Surface non-Python files that changed since the last full run.
+    """Surface non-Python files (and conftest.py) that changed since the last full run.
 
     Returns True only when the configured policy is ``rerun`` and something changed,
     asking the caller to reset all results. Silent when there is no baseline yet.
@@ -615,12 +817,14 @@ def _report_watched_file_changes() -> bool:
         return False
     listed = sorted(changed)
     if policy == "rerun":
-        print(f"    {len(listed)} non-Python file(s) changed; rerunning all mutants: {', '.join(listed)}")
+        print(f"    {len(listed)} dependency file(s) changed; rerunning all mutants: {', '.join(listed)}")
         return True
     # default: warn but keep the cache
-    print(f"    Warning: {len(listed)} non-Python file(s) changed since the last full run: {', '.join(listed)}")
+    print(f"    Warning: {len(listed)} dependency file(s) changed since the last full run: {', '.join(listed)}")
     print("    These cannot be tracked for behavioral changes, so cached results were kept.")
-    print('    If the changes affect your tests, delete the mutants/ directory or set on_dependency_change = "rerun".')
+    print(
+        f'    If the changes affect your tests, delete the {get_mutants_dir()}/ directory or set on_dependency_change = "rerun".'
+    )
     return False
 
 
@@ -644,6 +848,10 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
         state().tests_by_mangled_function_name.clear()
         state().function_dependencies.clear()
         return True
+
+    # Filtering can shift the numeric IDs of every later mutant in a function.
+    if "mutant_generation" in changed_groups:
+        _reset_mutant_results(lambda key, exit_code: True)
 
     # Timeout config only reclassifies timeouts; keep every other verdict.
     if "timeout" in changed_groups:
@@ -671,7 +879,8 @@ def collect_or_load_stats(
     if did_load and apply_config_invalidation:
         force_full = _apply_config_change_invalidation(mutants_caught_by_type_checker or {})
 
-    if not did_load or force_full:
+    full_run = not did_load or force_full
+    if full_run:
         # A full run rebuilds the cache, so reset the change-detection baseline to "now".
         _refresh_change_detection_baseline()
         # Run full stats
@@ -681,6 +890,9 @@ def collect_or_load_stats(
         if config().track_dependencies and invalidate_stale_callers:
             _invalidate_stale_dependency_edges()
         save_stats()
+
+        # tests in edited files are forgotten here so they get picked up as new tests below
+        edited_functions = _forget_tests_in_changed_files()
 
         # Run incremental stats
         with CatchOutput(spinner_title="Listing all tests") as output_catcher:
@@ -697,13 +909,18 @@ def collect_or_load_stats(
         new_tests = all_tests_result.new_tests()
 
         if new_tests:
-            print(f"Found {len(new_tests)} new tests, rerunning stats collection")
+            print(f"Found {len(new_tests)} new or changed tests, rerunning stats collection")
             run_stats_collection(runner, tests=new_tests)
+
+        _reset_results_for_test_changes(edited_functions, new_tests)
+
+    _refresh_test_file_baseline(full_run=full_run)
+    save_stats()
 
 
 def save_cicd_stats(source_file_mutation_data_by_path: dict[str, SourceFileMutationData]) -> None:
     s = calculate_summary_stats(source_file_mutation_data_by_path)
-    with open("mutants/mutmut-cicd-stats.json", "w") as f:
+    with open(get_mutants_dir() / "mutmut-cicd-stats.json", "w", encoding="utf-8") as f:
         json.dump(
             dict(
                 killed=s.killed,
@@ -735,7 +952,7 @@ def export_cicd_stats() -> None:
     source_file_mutation_data_by_path: dict[str, SourceFileMutationData] = {}
 
     for path in walk_mutatable_files():
-        meta_path = Path("mutants") / (str(path) + ".meta")
+        meta_path = get_mutants_dir() / (str(path) + ".meta")
         if not meta_path.exists():
             continue
 
@@ -751,7 +968,7 @@ def export_cicd_stats() -> None:
         return
 
     save_cicd_stats(source_file_mutation_data_by_path)
-    print("Saved CI/CD stats to mutants/mutmut-cicd-stats.json")
+    print(f"Saved CI/CD stats to {get_mutants_dir() / 'mutmut-cicd-stats.json'}")
 
 
 def create_junitxml_report(*, suspicious_policy: str, untested_policy: str) -> str:
@@ -809,15 +1026,19 @@ def junitxml(suspicious_policy: str, untested_policy: str) -> None:
 @click.option(
     "--input",
     "input_path",
-    default="mutants/mutmut-cicd-stats.json",
-    show_default=True,
+    default=None,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Path to mutmut-cicd-stats.json (defaults to <mutants_dir>/mutmut-cicd-stats.json).",
 )
 @click.option("--output", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--label", default="mutation", show_default=True)
-def badge(input_path: Path, output: Path, label: str) -> None:
+def badge(input_path: Path | None, output: Path, label: str) -> None:
+    if input_path is None:
+        input_path = get_mutants_dir() / "mutmut-cicd-stats.json"
+        if not input_path.is_file():
+            raise click.ClickException(f"{input_path} does not exist")
     try:
-        with input_path.open() as f:
+        with input_path.open(encoding="utf-8") as f:
             stats = json.load(f)
     except JSONDecodeError as e:
         raise click.ClickException(f"{input_path} does not contain valid JSON") from e
@@ -825,7 +1046,7 @@ def badge(input_path: Path, output: Path, label: str) -> None:
     tested = int(stats.get("total", 0)) - int(stats.get("skipped", 0))
     score = 0.0 if tested <= 0 else ((int(stats.get("killed", 0)) + int(stats.get("timeout", 0))) / tested) * 100
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("w") as f:
+    with output.open("w", encoding="utf-8") as f:
         json.dump(
             {
                 "schemaVersion": 1,
@@ -976,7 +1197,9 @@ def _register_mutant_result(
 
 # Guard against "context has already been set" when mutmut.__main__ is
 # re-executed (see GH-466).
-if get_start_method(allow_none=True) is None:
+if sys.platform == "win32":
+    pass  # Windows only has the spawn start method, and spawned children import this module again.
+elif get_start_method(allow_none=True) is None:
     set_start_method("fork")
 elif "mutmut.__main__" not in sys.modules:
     warnings.warn(
@@ -995,8 +1218,33 @@ def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None) 
     _run(mutant_names, max_children)
 
 
+def _pin_macos_proxy_settings() -> None:
+    """Query macOS system proxy settings once, before forking, and reuse the answers.
+
+    On macOS, ``urllib.request.getproxies()`` and ``proxy_bypass()`` (used by requests,
+    httpx, aiohttp, ...) query the SystemConfiguration framework through ``_scproxy``
+    when no ``*_proxy`` environment variable is set. That framework is not fork-safe:
+    calling it in a forked child aborts or segfaults the child, so every mutant reports
+    as a segfault. Querying it here, in the unforked parent, and replacing urllib's
+    lookups with the cached answers keeps children off that code path. Forked children
+    inherit the patched module, and proxy and bypass results stay exactly the same.
+    """
+    if sys.platform != "darwin":
+        return
+    import urllib.request
+
+    try:
+        proxies = urllib.request._get_proxies()
+        settings = urllib.request._get_proxy_settings()
+    except Exception:
+        return
+    urllib.request._get_proxies = lambda: dict(proxies)
+    urllib.request._get_proxy_settings = lambda: dict(settings)
+
+
 # separate function, so we can call it directly from the tests
 def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> None:
+    _pin_macos_proxy_settings()
     # TODO: run no-ops once in a while to detect if we get false negatives
     # TODO: we should be able to get information on which tests killed mutants, which means we can get a list of tests and how many mutants each test kills. Those that kill zero mutants are redundant!
     set_mutant_under_test("mutant_generation")
@@ -1005,7 +1253,9 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         max_children = os.cpu_count() or 4
 
     start = datetime.now()
-    makedirs(Path("mutants"), exist_ok=True)
+    # Validate full config before creating the output directory.
+    config()
+    makedirs(get_mutants_dir(), exist_ok=True)
     with CatchOutput(spinner_title="Generating mutants"):
         copy_src_dir()
         copy_also_copy_files()

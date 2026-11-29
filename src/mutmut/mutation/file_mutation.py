@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from pathlib import Path
 from typing import Union
@@ -16,15 +17,21 @@ from typing import cast
 
 import libcst as cst
 import libcst.matchers as m
+from libcst.helpers import get_full_name_for_node
 from libcst.metadata import MetadataWrapper
 from libcst.metadata import PositionProvider
 
 from mutmut.configuration import config
+from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import LineSpan
+from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.mutators import OPERATORS_TYPE
+from mutmut.mutation.mutators import code_removing_operators
 from mutmut.mutation.mutators import mutation_operators
+from mutmut.mutation.mutators import operator_swap_op
 from mutmut.mutation.pragma_handling import IgnoredCode
 from mutmut.mutation.pragma_handling import get_ignored_lines
+from mutmut.mutation.trampoline_templates import GENERATED_MARKER
 from mutmut.mutation.trampoline_templates import build_mutants_dict_and_name
 from mutmut.mutation.trampoline_templates import mangle_function_name
 from mutmut.mutation.trampoline_templates import trampoline_imports
@@ -88,6 +95,10 @@ class Mutation:
     original_node: cst.CSTNode
     mutated_node: cst.CSTNode
     contained_by_top_level_function: cst.FunctionDef | None
+    #: The code this mutation changes
+    source_span: SourceSpan | None = None
+    #: The code this mutation removes, if it is made by one of the `code_removing_operators`
+    removed_span: SourceSpan | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,10 @@ class MutatedFile:
     line_span_by_function_name: Mapping[str, LineSpan]
     #: Hash of each mutated function, used to detect which functions changed between runs
     hash_by_function_name: Mapping[str, str]
+    #: The code in the source file that each mutant changes
+    source_span_by_mutant_name: Mapping[str, SourceSpan] = field(default_factory=dict)
+    #: The code that each mutant made by one of the `code_removing_operators` removes
+    removed_span_by_mutant_name: Mapping[str, SourceSpan] = field(default_factory=dict)
 
 
 def mutate_file_contents(
@@ -190,6 +205,22 @@ class OuterFunctionVisitor(cst.CSTVisitor):
         return True
 
 
+class _MatchPatternUnaryCollector(cst.CSTVisitor):
+    """Collect unary operations inside a match-case pattern.
+
+    Flipping `-`/`+` there can produce invalid syntax (e.g. `case -2`
+    becomes `case +2`), so those nodes are skipped by the mutators."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: list[cst.UnaryOperation] = []
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        if isinstance(node, cst.UnaryOperation):
+            self.nodes.append(node)
+        return True
+
+
 class MutationVisitor(cst.CSTVisitor):
     """Iterate through all nodes in the module and create mutations for them.
 
@@ -220,10 +251,21 @@ class MutationVisitor(cst.CSTVisitor):
         self.ignored_classes: set[str] = set()
         self.ignored_functions: set[str] = set()
         self._enum_creation_hooks: set[cst.FunctionDef] = set()
+        self._match_pattern_unary_ops: set[int] = set()
+        # names that `typing.Protocol` is imported as (`Protocol`, or an alias), and that its modules are imported as
+        self._protocol_names: set[str] = set()
+        self._protocol_module_names: set[str] = set()
 
     def on_visit(self, node: cst.CSTNode) -> bool:
+        self._record_protocol_import(node)
+
         if self._skip_node_and_children(node):
             return False
+
+        if isinstance(node, cst.MatchCase):
+            collector = _MatchPatternUnaryCollector()
+            node.pattern.visit(collector)
+            self._match_pattern_unary_ops.update(map(id, collector.nodes))
 
         if self._should_mutate_node(node):
             self._create_mutations(node)
@@ -232,8 +274,14 @@ class MutationVisitor(cst.CSTVisitor):
         return True
 
     def _create_mutations(self, node: cst.CSTNode) -> None:
-        for t, operator in self._operators:
+        for t, mutation_type, operator in self._operators:
+            if not config().should_mutate_type(mutation_type):
+                continue
             if isinstance(node, t):
+                if operator is operator_swap_op and id(node) in self._match_pattern_unary_ops:
+                    # Swapping -/+ inside a match-case pattern can produce
+                    # invalid syntax (e.g. `case -2` becomes `case +2`).
+                    continue
                 for mutated_node in operator(node):
                     if self._removes_ignored_code(node, mutated_node):
                         continue
@@ -241,8 +289,44 @@ class MutationVisitor(cst.CSTVisitor):
                         original_node=node,
                         mutated_node=mutated_node,
                         contained_by_top_level_function=self.get_metadata(OuterFunctionProvider, node, None),  # type: ignore
+                        source_span=self._source_span(node),
+                        removed_span=self._removed_span(node, mutated_node)
+                        if operator in code_removing_operators
+                        else None,
                     )
                     self.mutations.append(mutation)
+
+    def _source_span(self, node: cst.CSTNode) -> SourceSpan | None:
+        position = self.get_metadata(PositionProvider, node, None)
+        if position is None:
+            return None
+        return SourceSpan(position.start.line, position.start.column, position.end.line, position.end.column)
+
+    def _removed_span(self, node: cst.CSTNode, mutated_node: cst.CSTNode) -> SourceSpan | None:
+        """The span of the children of `node` that are not in `mutated_node` anymore.
+
+        The operators build the mutated node with `node.with_changes(...)`, so the children
+        that are kept are the very same objects.
+
+        Replacing a plain name or literal, like `x = False` -> `x = None`, does not count as
+        removing code. Such mutants often survive (None is falsy too), and would then hide
+        the mutants worth looking at, like `x = False` -> `x = True`."""
+        kept = {id(child) for child in mutated_node.children}
+        removed = [child for child in node.children if id(child) not in kept]
+        if all(_is_name_or_literal(child.value if isinstance(child, cst.Arg) else child) for child in removed):
+            return None
+
+        spans: list[SourceSpan] = []
+        for child in removed:
+            span = self._source_span(child)
+            if span is None:
+                return None
+            spans.append(span)
+
+        return SourceSpan(
+            *min((span.start_line, span.start_column) for span in spans),
+            *max((span.end_line, span.end_column) for span in spans),
+        )
 
     def _removes_ignored_code(self, node: cst.CSTNode, mutated_node: cst.CSTNode) -> bool:
         """Does this mutation delete code that we were told not to mutate?
@@ -346,6 +430,17 @@ class MutationVisitor(cst.CSTVisitor):
                     return False
             return True
 
+        # ignore Protocol classes, because
+        # 1) the trampoline setup adds the mutant methods (`xǁFooǁbar__mutmut_1`, ...) as members of the protocol,
+        #    so classes that implement it structurally no longer conform and type checkers report errors at every
+        #    place where they are used as the protocol, which either crashes the type check filter or gets
+        #    attributed to unrelated mutants
+        # 2) method stubs are never executed, so mutants of their default arguments cannot be killed
+        # This also leaves method bodies of protocols unmutated, including default implementations
+        # that explicit subclasses inherit, because mutating them changes the members in the same way.
+        if isinstance(node, cst.ClassDef) and self._is_protocol_class(node):
+            return True
+
         # decorators are executed at definition time, so mutating them can raise
         # exceptions on import. A decorated class is still recursed into, because
         # its decorator is kept on the original class and only its methods get
@@ -355,10 +450,57 @@ class MutationVisitor(cst.CSTVisitor):
 
         return False
 
+    def _is_protocol_class(self, node: cst.ClassDef) -> bool:
+        """Does this class list `typing.Protocol` (or `Protocol[T]`, or the `typing_extensions` one) among its bases?
+
+        A class is only a protocol if it lists `Protocol` explicitly, so subclasses of a protocol
+        that do not are regular classes and still get mutated. The base is resolved through the
+        imports, so other classes named `Protocol` (`asyncio.Protocol`, ...) are not matched."""
+        for base in node.bases:
+            value = base.value
+            if isinstance(value, cst.Subscript):
+                value = value.value
+            if isinstance(value, cst.Name) and value.value in self._protocol_names:
+                return True
+            if (
+                isinstance(value, cst.Attribute)
+                and value.attr.value == "Protocol"
+                and isinstance(value.value, cst.Name)
+                and value.value.value in self._protocol_module_names
+            ):
+                return True
+        return False
+
+    def _record_protocol_import(self, node: cst.CSTNode) -> None:
+        """Record the names under which `typing.Protocol` and its modules are imported."""
+        if isinstance(node, cst.Import):
+            for alias in node.names:
+                if alias.evaluated_name in PROTOCOL_MODULES:
+                    self._protocol_module_names.add(alias.evaluated_alias or alias.evaluated_name)
+        elif (
+            isinstance(node, cst.ImportFrom)
+            and not node.relative
+            and node.module is not None
+            and get_full_name_for_node(node.module) in PROTOCOL_MODULES
+        ):
+            if isinstance(node.names, cst.ImportStar):
+                self._protocol_names.add("Protocol")
+                return
+            for alias in node.names:
+                if alias.evaluated_name == "Protocol":
+                    self._protocol_names.add(alias.evaluated_alias or "Protocol")
+
+
+PROTOCOL_MODULES = {"typing", "typing_extensions"}
+
 
 def _is_enum_class(node: cst.ClassDef) -> bool:
     bases = (base.value.attr if isinstance(base.value, cst.Attribute) else base.value for base in node.bases)
     return any(isinstance(base, cst.Name) and base.value in ENUM_BASE_NAMES for base in bases)
+
+
+def _is_name_or_literal(node: cst.CSTNode) -> bool:
+    return isinstance(node, cst.Name | cst.BaseNumber | cst.SimpleString | cst.Ellipsis)
 
 
 def _walk(node: cst.CSTNode) -> Iterator[cst.CSTNode]:
@@ -397,6 +539,16 @@ def combine_mutations_to_source(
     # copy start of the module (in particular __future__ imports)
     result: list[MODULE_STATEMENT] = get_statements_until_func_or_class(module.body)
     mutation_names: list[str] = []
+    source_span_by_mutant_name: dict[str, SourceSpan] = {}
+    removed_span_by_mutant_name: dict[str, SourceSpan] = {}
+
+    def add_mutant_names(mutant_names: Sequence[str], mutants: Sequence[Mutation]) -> None:
+        mutation_names.extend(mutant_names)
+        for mutant_name, mutant in zip(mutant_names, mutants, strict=True):
+            if mutant.source_span is not None:
+                source_span_by_mutant_name[mutant_name] = mutant.source_span
+            if mutant.removed_span is not None:
+                removed_span_by_mutant_name[mutant_name] = mutant.removed_span
 
     # statements we still need to potentially mutate and add to the result
     remaining_statements = module.body[len(result) :]
@@ -422,7 +574,7 @@ def combine_mutations_to_source(
             result.extend(empty_dict_nodes)
             result.extend(nodes)
             result.extend(mutant_dict_assignment_nodes)
-            mutation_names.extend(mutant_names)
+            add_mutant_names(mutant_names, func_mutants)
         elif isinstance(statement, cst.ClassDef):
             cls = statement
             if not isinstance(cls.body, cst.IndentedBlock):
@@ -444,7 +596,7 @@ def combine_mutations_to_source(
                     pre_class_nodes.extend(empty_dict_nodes)
                     mutated_body.extend(nodes)
                     post_class_nodes.extend(mutant_dict_assignment_nodes)
-                    mutation_names.extend(mutant_names)
+                    add_mutant_names(mutant_names, method_mutants)
 
                 result.extend(pre_class_nodes)
                 result.append(cls.with_changes(body=cls.body.with_changes(body=mutated_body)))
@@ -459,6 +611,8 @@ def combine_mutations_to_source(
         mutant_names=mutation_names,
         line_span_by_function_name=line_spans,
         hash_by_function_name={},
+        source_span_by_mutant_name=source_span_by_mutant_name,
+        removed_span_by_mutant_name=removed_span_by_mutant_name,
     )
 
 
@@ -537,7 +691,7 @@ def function_trampoline_arrangement(
     mangled_name = mangle_function_name(name=name, class_name=class_name) + "__mutmut"
     mutants_dict_name = f"mutants_{mangled_name}"
 
-    mutants_dict_empty_code = f"{mutants_dict_name}: MutantDict = {{}}  # type: ignore"
+    mutants_dict_empty_code = f"{mutants_dict_name}: MutantDict = {{}}  {GENERATED_MARKER}"
     mutant_dict_declaration_nodes = list(cst.parse_module(mutants_dict_empty_code).body)
 
     # trampoline with same signature, that forwards the calls to the activated mutant/original method
@@ -671,7 +825,7 @@ def group_by_path(errors: list[TypeCheckingError]) -> dict[Path, list[TypeChecki
 
 
 def filter_mutants_with_type_checker() -> dict[str, FailedTypeCheckMutant]:
-    with change_cwd(Path("mutants")):
+    with change_cwd(get_mutants_dir()):
         errors = run_type_checker(config().type_check_command)
         errors_by_path = group_by_path(errors)
 
@@ -694,6 +848,9 @@ def filter_mutants_with_type_checker() -> dict[str, FailedTypeCheckMutant]:
                     (m for m in mutated_methods if m.line_number_start <= error.line_number <= m.line_number_end), None
                 )
                 if mutant is None:
+                    line = source.splitlines()[error.line_number - 1]
+                    if GENERATED_MARKER in line:
+                        continue
                     raise Exception(
                         f"Could not find mutant for type error {error.file_path}:{error.line_number} ({error.error_description}). \n"
                         "Probably, a code mutation influenced types in unexpected locations. \n"
