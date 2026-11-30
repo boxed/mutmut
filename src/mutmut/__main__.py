@@ -1188,6 +1188,21 @@ def _pin_macos_proxy_settings() -> None:
     urllib.request._get_proxy_settings = lambda: dict(settings)
 
 
+def _stop_on_termination_signals() -> dict[int, Any]:
+    """Make SIGTERM and SIGHUP stop the workers the way Ctrl-C does, returning the previous handlers.
+
+    Workers lead their own process groups, so a signal sent to mutmut's group (by
+    ``timeout``, a cancelled CI job or a closed terminal) no longer reaches them.
+    Handlers someone already chose, such as nohup's SIG_IGN, are left alone.
+    """
+    previous = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)  # Windows has no SIGHUP.
+        if sig is not None and signal.getsignal(sig) is signal.SIG_DFL:
+            previous[sig] = signal.signal(sig, signal.default_int_handler)
+    return previous
+
+
 # separate function, so we can call it directly from the tests
 def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> None:
     _pin_macos_proxy_settings()
@@ -1264,6 +1279,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     mutants = sorted(mutants, key=lambda x: estimated_worst_case_time(x[1]))
     start = datetime.now()
     runner.startup()
+    previous_handlers = _stop_on_termination_signals()
     try:
         print("Running mutation testing")
 
@@ -1314,6 +1330,8 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         runner.stop_all_workers()
     finally:
         runner.shutdown()
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
 
     elapsed_time = datetime.now() - start
 
