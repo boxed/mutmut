@@ -52,6 +52,7 @@ from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import PytestRunner
@@ -402,8 +403,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
 
     set_mutant_under_test("stats")
     os.environ["PY_IGNORE_IMPORTMISMATCH"] = "1"
-    depth = config().dependency_tracking_depth
-    os.environ["MUTMUT_DEPENDENCY_DEPTH"] = str(depth)
+    set_dependency_tracking_depth(config().dependency_tracking_depth)
     start_cpu_time = process_time()
 
     with CatchOutput(spinner_title="Running stats") as output_catcher:
