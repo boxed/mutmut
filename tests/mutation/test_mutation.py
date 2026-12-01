@@ -46,6 +46,7 @@ from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.mutation.file_mutation import create_mutations
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.trampoline import get_mutant_under_test
 from mutmut.mutation.trampoline_templates import CLASS_NAME_SEPARATOR
 from mutmut.mutation.trampoline_templates import mangle_function_name
 from mutmut.state import reset_state
@@ -1313,7 +1314,7 @@ def test_run_forced_fail_test_with_failing_test(_start, _stop, _dump_output, cap
     print(f"out: {out}")
     print(f"err: {err}")
     assert "done" in out
-    assert not os.environ["MUTANT_UNDER_TEST"]
+    assert get_mutant_under_test() == ""
 
 
 # Negate the effects of CatchOutput because it does not play nicely with capfd in GitHub Actions
@@ -1327,7 +1328,7 @@ def test_run_forced_fail_test_with_mutmut_programmatic_fail_exception(_start, _s
 
     out, _ = capfd.readouterr()
     assert "done" in out
-    assert not os.environ["MUTANT_UNDER_TEST"]
+    assert get_mutant_under_test() == ""
 
 
 # Negate the effects of CatchOutput because it does not play nicely with capfd in GitHub Actions
