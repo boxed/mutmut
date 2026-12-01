@@ -1337,11 +1337,12 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
 
 
 def tests_for_mutant_names(mutant_names: tuple[str, ...] | list[str]) -> set[str]:
-    tests = set()
+    tests: set[str] = set()
     for mutant_name in mutant_names:
-        if "*" in mutant_name:
+        if any(ch in mutant_name for ch in "*?["):
+            function_pattern = mutant_name.partition("__mutmut_")[0] if "__mutmut_" in mutant_name else mutant_name
             for name, tests_of_this_name in state().tests_by_mangled_function_name.items():
-                if fnmatch.fnmatch(name, mutant_name):
+                if fnmatch.fnmatch(name, function_pattern):
                     tests |= set(tests_of_this_name)
         else:
             tests |= set(state().tests_by_mangled_function_name[mangled_name_from_mutant_name(mutant_name)])
