@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 from inline_snapshot import snapshot
 
+from mutmut.mutation.data import LineSpan
+from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.trampoline_templates import GENERATED_MARKER
 from mutmut.type_checking import TypeCheckingError
@@ -195,6 +197,7 @@ def test_filter_mutants_ignores_type_errors_on_generated_lines(tmp_path, monkeyp
     )
 
     monkeypatch.chdir(project)
+    MutantLineSpans(path="src/module.py", span_by_function_name={"x_mutate_me__mutmut_1": LineSpan(5, 6)}).save()
     monkeypatch.setattr("mutmut.mutation.file_mutation.run_type_checker", lambda command: [error])
 
     assert filter_mutants_with_type_checker() == {}
@@ -220,6 +223,7 @@ def test_filter_mutants_still_raises_for_unowned_errors_in_mutated_files(tmp_pat
     )
 
     monkeypatch.chdir(project)
+    MutantLineSpans(path="src/module.py", span_by_function_name={"x_mutate_me__mutmut_1": LineSpan(6, 7)}).save()
     monkeypatch.setattr("mutmut.mutation.file_mutation.run_type_checker", lambda command: [error])
 
     with pytest.raises(Exception, match="Could not find mutant for type error"):

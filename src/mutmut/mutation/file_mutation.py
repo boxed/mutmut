@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from itertools import islice
 from pathlib import Path
 from typing import Union
 from typing import cast
@@ -24,6 +25,7 @@ from libcst.metadata import PositionProvider
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import LineSpan
+from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.mutators import OPERATORS_TYPE
 from mutmut.mutation.mutators import code_removing_operators
@@ -790,31 +792,6 @@ class FailedTypeCheckMutant:
     error: TypeCheckingError
 
 
-class MutatedMethodsCollector(cst.CSTVisitor):
-    METADATA_DEPENDENCIES = (cst.metadata.PositionProvider,)
-
-    def __init__(self, file: Path):
-        self.file = file
-        self.found_mutants: list[MutatedMethodLocation] = []
-
-    def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
-        name = node.name.value
-        if is_mutated_method_name(name):
-            range = self.get_metadata(cst.metadata.PositionProvider, node)
-            self.found_mutants.append(
-                MutatedMethodLocation(
-                    file=self.file,
-                    function_name=name,
-                    line_number_start=range.start.line,
-                    line_number_end=range.end.line,
-                )
-            )
-
-        # do not continue visting children of this function
-        # mutated methods are not nested within other methods
-        return False
-
-
 def group_by_path(errors: list[TypeCheckingError]) -> dict[Path, list[TypeCheckingError]]:
     grouped: dict[Path, list[TypeCheckingError]] = defaultdict(list)
 
@@ -824,45 +801,68 @@ def group_by_path(errors: list[TypeCheckingError]) -> dict[Path, list[TypeChecki
     return grouped
 
 
+def mutated_method_locations(path: Path, relative_path: Path) -> list[MutatedMethodLocation]:
+    """Return the line range of every mutated method in the mutated file at `path`.
+
+    The ranges come from the line span index written when the mutants were generated, so the
+    (often huge) mutated file is not parsed. Files that were only copied to the mutants directory
+    have no index, and no mutated methods.
+
+    :param relative_path: `path` relative to the mutants directory."""
+    line_spans = MutantLineSpans.load(relative_path)
+    if line_spans is None:
+        return []
+
+    return [
+        MutatedMethodLocation(
+            file=path,
+            function_name=name,
+            line_number_start=span.start,
+            line_number_end=span.end,
+        )
+        for name, span in line_spans.span_by_function_name.items()
+    ]
+
+
+def read_line(path: Path, line_number: int) -> str:
+    with open(path, encoding="utf-8") as file:
+        return next(islice(file, line_number - 1, None), "")
+
+
 def filter_mutants_with_type_checker() -> dict[str, FailedTypeCheckMutant]:
     with change_cwd(get_mutants_dir()):
         errors = run_type_checker(config().type_check_command)
-        errors_by_path = group_by_path(errors)
+        mutants_dir = Path(".").absolute()
 
-        mutants_to_skip: dict[str, FailedTypeCheckMutant] = {}
+    mutants_to_skip: dict[str, FailedTypeCheckMutant] = {}
 
-        for path, errors_of_file in errors_by_path.items():
-            with open(path, encoding="utf-8") as file:
-                source = file.read()
-            wrapper = cst.MetadataWrapper(cst.parse_module(source))
-            visitor = MutatedMethodsCollector(path)
-            wrapper.visit(visitor)
-            mutated_methods = visitor.found_mutants
+    for path, errors_of_file in group_by_path(errors).items():
+        relative_path = path.relative_to(mutants_dir)
+        mutated_methods = mutated_method_locations(path, relative_path)
 
-            if not mutated_methods:
-                continue
+        if not mutated_methods:
+            continue
 
-            for error in errors_of_file:
-                assert error.file_path == visitor.file
-                mutant = next(
-                    (m for m in mutated_methods if m.line_number_start <= error.line_number <= m.line_number_end), None
-                )
-                if mutant is None:
-                    line = source.splitlines()[error.line_number - 1]
-                    if GENERATED_MARKER in line:
-                        continue
-                    raise Exception(
-                        f"Could not find mutant for type error {error.file_path}:{error.line_number} ({error.error_description}). \n"
-                        "Probably, a code mutation influenced types in unexpected locations. \n"
-                        "If your project normally has no type errors and uses mypy/pyrefly, please file an issue with steps to reproduce on github.\n"
-                    )
-
-                mutant_name = get_mutant_name(path.relative_to(Path(".").absolute()), mutant.function_name)
-
-                mutants_to_skip[mutant_name] = FailedTypeCheckMutant(
-                    method_location=mutant,
-                    name=mutant_name,
-                    error=error,
+        for error in errors_of_file:
+            assert error.file_path == path
+            mutant = next(
+                (m for m in mutated_methods if m.line_number_start <= error.line_number <= m.line_number_end), None
+            )
+            if mutant is None:
+                if GENERATED_MARKER in read_line(path, error.line_number):
+                    continue
+                raise Exception(
+                    f"Could not find mutant for type error {error.file_path}:{error.line_number} ({error.error_description}). \n"
+                    "Probably, a code mutation influenced types in unexpected locations. \n"
+                    "If your project normally has no type errors and uses mypy/pyrefly, please file an issue with steps to reproduce on github.\n"
                 )
 
-        return mutants_to_skip
+            mutant_name = get_mutant_name(relative_path, mutant.function_name)
+
+            mutants_to_skip[mutant_name] = FailedTypeCheckMutant(
+                method_location=mutant,
+                name=mutant_name,
+                error=error,
+            )
+
+    return mutants_to_skip
