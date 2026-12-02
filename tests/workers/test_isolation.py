@@ -8,6 +8,7 @@ from types import ModuleType
 
 import pytest
 
+from mutmut.__main__ import CatchOutput
 from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.configuration import reset_config
@@ -106,6 +107,18 @@ class TestRunInForkWithResult:
         # No pickle files should exist
         assert not list(tmp_path.glob("**/*.pickle"))
 
+    def test_returns_captured_child_output(self):
+        """The output written under CatchOutput is returned with the result."""
+
+        def emit():
+            print("from the child")
+            return 42
+
+        with CatchOutput():
+            result = run_in_fork_with_result(emit, capture_output=True)
+
+        assert result == (42, "from the child\n")
+
 
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
 class TestRunInFork:
@@ -141,6 +154,18 @@ class TestRunInFork:
         run_in_fork(create_marker)
 
         assert marker.read_text() == "created"
+
+    def test_returns_captured_child_output(self):
+        """The output written under CatchOutput is returned with the exit code."""
+
+        def emit():
+            print("from the child")
+            return 3
+
+        with CatchOutput():
+            result = run_in_fork(emit, capture_output=True)
+
+        assert result == (3, "from the child\n")
 
 
 class TestForkServerCrashError:
@@ -521,6 +546,18 @@ class TestAnExceptionFromTheTestRun:
         assert status_by_exit_code[result.exit_code] == "suspicious"
 
 
+class _PrintingTestRunner:
+    """A TestRunner that prints while running in its child."""
+
+    def run_stats(self, tests):
+        print("stats output from the child")
+        return 0
+
+    def run_clean_tests(self, *, tests):
+        print("clean output from the child")
+        return 1
+
+
 class _RecordingTestRunner:
     """A TestRunner that records its pid to disk and dirties its own sys.modules.
 
@@ -604,6 +641,18 @@ class TestForkServerRunnerNeverRunsTestsInTheMainProcess:
     def test_list_all_tests_runs_in_a_child(self):
         assert self._runner().list_all_tests().ids == {"test_from_the_child"}
         self._assert_ran_in_a_child()
+
+    def test_collect_stats_forwards_child_output(self) -> None:
+        runner = ForkServerRunner(max_workers=1, test_runner_class=_PrintingTestRunner, test_runner_args={})
+        with CatchOutput() as catcher:
+            assert runner.collect_stats(tests=None) == 0
+        assert "stats output from the child" in "".join(catcher.strings)
+
+    def test_clean_tests_forwards_child_output(self) -> None:
+        runner = ForkServerRunner(max_workers=1, test_runner_class=_PrintingTestRunner, test_runner_args={})
+        with CatchOutput() as catcher:
+            assert runner.run_clean_tests(tests=["test_a"]) == 1
+        assert "clean output from the child" in "".join(catcher.strings)
 
     def test_the_parent_never_holds_a_test_runner_instance(self):
         """The parent keeps the class, so it cannot run tests even by mistake."""

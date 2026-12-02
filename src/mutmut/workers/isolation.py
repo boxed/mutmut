@@ -40,6 +40,7 @@ from time import process_time
 from typing import Any
 from typing import NamedTuple
 from typing import TypeVar
+from typing import cast
 
 from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
@@ -67,6 +68,14 @@ _TIMEOUT_EXIT_CODE = 36
 _FIRST_NTSTATUS_ERROR = 0xC0000000
 
 
+def _captured_output() -> str:
+    """Return the text collected by the active CatchOutput redirect, if any."""
+    strings = getattr(sys.stdout, "strings", None)
+    if strings is None:
+        strings = getattr(getattr(sys.stdout, "catcher", None), "strings", None)
+    return "".join(strings) if strings else ""
+
+
 def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
     """Append the child's traceback to *message* when the child sent one"""
     child_traceback = (data or {}).get("traceback")
@@ -75,7 +84,12 @@ def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
     return f"{message}\n\nTraceback from the child process:\n{child_traceback}"
 
 
-def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def run_in_fork_with_result(
+    fn: Callable[..., Any],
+    *args: Any,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> Any:
     """Fork a child to run a function, return its result via pipe.
 
     The parent process stays clean - child's imports don't affect parent.
@@ -100,13 +114,24 @@ def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
         os.close(read_fd)
         try:
             result = fn(*args, **kwargs)
+            payload: dict[str, Any] = {"ok": True, "value": result}
+            if capture_output:
+                payload["output"] = _captured_output()
             with os.fdopen(write_fd, "wb") as f:
-                pickle.dump({"ok": True, "value": result}, f)
+                pickle.dump(payload, f)
             os._exit(0)
         except Exception as e:
             try:
                 with os.fdopen(write_fd, "wb") as f:
-                    pickle.dump({"ok": False, "error": str(e), "traceback": traceback.format_exc()}, f)
+                    pickle.dump(
+                        {
+                            "ok": False,
+                            "error": str(e),
+                            "traceback": traceback.format_exc(),
+                            "output": _captured_output(),
+                        },
+                        f,
+                    )
             except Exception:
                 pass
             os._exit(1)
@@ -135,10 +160,17 @@ def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
     if not data.get("ok"):
         raise ChildProcessError(_with_child_traceback(f"Child failed: {data.get('error', 'unknown')}", data))
 
+    if capture_output:
+        return data["value"], data.get("output", "")
     return data["value"]
 
 
-def run_in_fork(fn: Callable[..., int], *args: Any, **kwargs: Any) -> int:
+def run_in_fork(
+    fn: Callable[..., int],
+    *args: Any,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> Any:
     """Fork a child to run a function, return its exit code.
 
     Use for operations that only need pass/fail result (clean test, forced fail).
@@ -151,18 +183,40 @@ def run_in_fork(fn: Callable[..., int], *args: Any, **kwargs: Any) -> int:
     Returns:
         Exit code from the child process.
     """
+    output_read_fd: int | None = None
+    output_write_fd: int | None = None
+    if capture_output:
+        output_read_fd, output_write_fd = os.pipe()
+
     pid = os.fork()
     if pid == 0:
         # Child: run function and exit with its return code
+        if output_read_fd is not None:
+            os.close(output_read_fd)
         try:
             exit_code = fn(*args, **kwargs)
-            os._exit(exit_code if isinstance(exit_code, int) else 0)
         except Exception:
-            os._exit(1)
+            exit_code = 1
+        if output_write_fd is not None:
+            try:
+                os.write(output_write_fd, _captured_output().encode())
+            finally:
+                os.close(output_write_fd)
+        os._exit(exit_code if isinstance(exit_code, int) else 0)
 
-    # Parent waits for child
+    # Parent reads the output before waiting, so a large output cannot deadlock
+    # the child on the pipe buffer.
+    if output_write_fd is not None:
+        os.close(output_write_fd)
+    output = ""
+    if output_read_fd is not None:
+        with os.fdopen(output_read_fd, "rb") as output_file:
+            output = output_file.read().decode()
     _, status = os.waitpid(pid, 0)
-    return os.waitstatus_to_exitcode(status)
+    exit_code = os.waitstatus_to_exitcode(status)
+    if capture_output:
+        return exit_code, output
+    return exit_code
 
 
 # Pipe messaging. Length-prefixed frames read with raw os.read() rather than a
@@ -789,7 +843,10 @@ class ForkServerRunner(MutantRunner):
         def in_child() -> T:
             return operation(self.test_runner_class(**self.test_runner_args))
 
-        result: T = run_in_fork_with_result(in_child)
+        result: T
+        result, output = run_in_fork_with_result(in_child, capture_output=True)
+        if output:
+            sys.stdout.write(output)
         return result
 
     def _exit_code_from_child(self, operation: Callable[[TestRunner], int]) -> int:
@@ -798,7 +855,10 @@ class ForkServerRunner(MutantRunner):
         def in_child() -> int:
             return operation(self.test_runner_class(**self.test_runner_args))
 
-        return run_in_fork(in_child)
+        exit_code, output = cast(tuple[int, str], run_in_fork(in_child, capture_output=True))
+        if output:
+            sys.stdout.write(output)
+        return exit_code
 
     def collect_stats(self, tests: Iterable[str] | None) -> int:
         """Collect stats in a child, then merge what it measured back into state()."""
