@@ -8,6 +8,7 @@ from inline_snapshot import snapshot
 from mutmut.mutation.data import LineSpan
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
+from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.trampoline_templates import GENERATED_MARKER
 from mutmut.type_checking import TypeCheckingError
 from mutmut.type_checking import parse_mypy_report
@@ -228,6 +229,50 @@ def test_filter_mutants_still_raises_for_unowned_errors_in_mutated_files(tmp_pat
 
     with pytest.raises(Exception, match="Could not find mutant for type error"):
         filter_mutants_with_type_checker()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            "from typing import overload\n\n\n"
+            "@overload\n"
+            "def twice(value: int) -> int: ...\n"
+            "@overload\n"
+            "def twice(value: str) -> str: ...\n"
+            "def twice(value: int | str) -> int | str:\n"
+            "    return value * 2\n"
+        ),
+        (
+            "import sys\n"
+            "from typing import overload\n\n\n"
+            "if sys.version_info >= (3, 11):\n"
+            "    @overload\n"
+            "    def twice(value: int) -> int: ...\n"
+            "else:\n"
+            "    @overload\n"
+            "    def twice(value: bytes) -> bytes: ...\n\n"
+            "@overload\n"
+            "def twice(value: str) -> str: ...\n"
+            "def twice(value: int | bytes | str) -> int | bytes | str:\n"
+            "    return value * 2\n"
+        ),
+    ],
+    ids=["simple_overload", "version_dependent_overload"],
+)
+def test_filter_mutants_with_mypy_on_module_level_overload(tmp_path, monkeypatch, patch_config, source):
+    mutated = mutate_file_contents("src/pkg/mod.py", source)
+    mutated_file = tmp_path / "mutants" / "src" / "pkg" / "mod.py"
+    mutated_file.parent.mkdir(parents=True)
+    mutated_file.write_text(mutated.code)
+
+    monkeypatch.chdir(tmp_path)
+    MutantLineSpans(path="src/pkg/mod.py", span_by_function_name=dict(mutated.line_span_by_function_name)).save()
+    patch_config("type_check_command", MYPY_COMMAND)
+
+    failed = filter_mutants_with_type_checker()
+
+    assert set(failed) == {"pkg.mod.x_twice__mutmut_1"}
 
 
 def _make_pahts_relative(errors: list[TypeCheckingError]):

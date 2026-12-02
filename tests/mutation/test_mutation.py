@@ -1299,6 +1299,130 @@ def foo():
     assert mutated_source.count("from __future__") == 1
 
 
+def test_overload_keeps_definitions_contiguous():
+    source = """
+from typing import overload
+
+
+@overload
+def twice(value: int) -> int: ...
+@overload
+def twice(value: str) -> str: ...
+def twice(value: int | str) -> int | str:
+    return value * 2
+""".strip()
+    mutated_source = mutated_module(source)
+
+    expected_adjacent = (
+        "@overload\n"
+        "def twice(value: int) -> int: ...\n"
+        "@overload\n"
+        "def twice(value: str) -> str: ...\n"
+        "@_mutmut_mutated(mutants_x_twice__mutmut)\n"
+        "def twice(value: int | str) -> int | str:"
+    )
+    assert expected_adjacent in mutated_source
+    assert mutated_source.index("mutants_x_twice__mutmut: MutantDict = {}") < mutated_source.index(expected_adjacent)
+
+
+def test_multiple_overloaded_functions():
+    source = """
+from typing import overload
+
+
+@overload
+def foo(value: int) -> int: ...
+@overload
+def foo(value: str) -> str: ...
+def foo(value: int | str) -> int | str:
+    return value * 2
+
+
+@overload
+def bar(value: int) -> int: ...
+@overload
+def bar(value: str) -> str: ...
+def bar(value: int | str) -> int | str:
+    return value + value
+""".strip()
+    mutated_source = mutated_module(source)
+
+    foo_adjacent = (
+        "@overload\n"
+        "def foo(value: int) -> int: ...\n"
+        "@overload\n"
+        "def foo(value: str) -> str: ...\n"
+        "@_mutmut_mutated(mutants_x_foo__mutmut)\n"
+        "def foo(value: int | str) -> int | str:"
+    )
+    bar_adjacent = (
+        "@overload\n"
+        "def bar(value: int) -> int: ...\n"
+        "@overload\n"
+        "def bar(value: str) -> str: ...\n"
+        "@_mutmut_mutated(mutants_x_bar__mutmut)\n"
+        "def bar(value: int | str) -> int | str:"
+    )
+    assert foo_adjacent in mutated_source
+    assert bar_adjacent in mutated_source
+    assert mutated_source.index("mutants_x_foo__mutmut: MutantDict = {}") < mutated_source.index(foo_adjacent)
+    assert mutated_source.index("mutants_x_bar__mutmut: MutantDict = {}") < mutated_source.index(bar_adjacent)
+
+
+def test_version_dependent_overloads_stay_contiguous():
+    source = """
+import sys
+from typing import overload
+
+if sys.version_info >= (3, 11):
+    @overload
+    def twice(value: int) -> int: ...
+else:
+    @overload
+    def twice(value: bytes) -> bytes: ...
+
+@overload
+def twice(value: str) -> str: ...
+def twice(value: int | bytes | str) -> int | bytes | str:
+    return value * 2
+""".strip()
+    mutated_source = mutated_module(source)
+
+    dict_idx = mutated_source.index("mutants_x_twice__mutmut: MutantDict = {}")
+    if_idx = mutated_source.index("if sys.version_info >= (3, 11):")
+    trampoline_import_idx = mutated_source.index("from mutmut.mutation.trampoline import wrap_in_trampoline")
+    trampoline_idx = mutated_source.index("@_mutmut_mutated(mutants_x_twice__mutmut)\ndef twice")
+    assert trampoline_import_idx < dict_idx < if_idx < trampoline_idx
+
+
+def test_overload_trailing_if_block_stays_contiguous():
+    source = """
+import sys
+from typing import overload
+
+
+@overload
+def twice(value: str) -> str: ...
+
+if sys.version_info >= (3, 9):
+    @overload
+    def twice(value: int) -> int: ...
+else:
+    @overload
+    def twice(value: bytes) -> bytes: ...
+
+def twice(value: int | bytes | str) -> int | bytes | str:
+    return value * 2
+""".strip()
+    mutated_source = mutated_module(source)
+
+    dict_idx = mutated_source.index("mutants_x_twice__mutmut: MutantDict = {}")
+    first_overload_idx = mutated_source.index("@overload\ndef twice(value: str)")
+    if_idx = mutated_source.index("if sys.version_info >= (3, 9):")
+    trampoline_idx = mutated_source.index("@_mutmut_mutated(mutants_x_twice__mutmut)\ndef twice")
+    assert dict_idx < first_overload_idx < if_idx < trampoline_idx
+
+
 # Negate the effects of CatchOutput because it does not play nicely with capfd in GitHub Actions
 @patch.object(CatchOutput, "dump_output")
 @patch.object(CatchOutput, "stop")

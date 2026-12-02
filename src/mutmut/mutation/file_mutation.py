@@ -573,7 +573,12 @@ def combine_mutations_to_source(
             empty_dict_nodes, nodes, mutant_dict_assignment_nodes, mutant_names = function_trampoline_arrangement(
                 func, func_mutants, class_name=None
             )
-            result.extend(empty_dict_nodes)
+            # Place the mutant dict before any contiguous @overload definitions (including
+            # version-dependent if/try blocks) so type checkers still see them with the trampoline.
+            overloads_start = len(result)
+            while overloads_start > 0 and _is_overload_prefix(result[overloads_start - 1], func.name.value):
+                overloads_start -= 1
+            result[overloads_start:overloads_start] = empty_dict_nodes
             result.extend(nodes)
             result.extend(mutant_dict_assignment_nodes)
             add_mutant_names(mutant_names, func_mutants)
@@ -730,12 +735,41 @@ def function_trampoline_arrangement(
     return mutant_dict_declaration_nodes, method_nodes, mutant_dict_assignment_nodes, mutant_names
 
 
+def _iter_block_statements(node: cst.CSTNode) -> Iterator[cst.CSTNode]:
+    """Yield nodes at module/control-flow level without descending into functions or classes."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        if not isinstance(current, cst.FunctionDef | cst.ClassDef):
+            stack.extend(current.children)
+
+
+def _defines_function_or_class(statement: MODULE_STATEMENT) -> bool:
+    if isinstance(statement, cst.FunctionDef | cst.ClassDef):
+        return True
+    if isinstance(statement, cst.BaseCompoundStatement):
+        return any(isinstance(node, cst.FunctionDef | cst.ClassDef) for node in _iter_block_statements(statement))
+    return False
+
+
+def _is_overload_prefix(statement: MODULE_STATEMENT, func_name: str) -> bool:
+    if isinstance(statement, cst.FunctionDef):
+        return statement.name.value == func_name
+    if isinstance(statement, cst.BaseCompoundStatement) and not isinstance(statement, cst.ClassDef):
+        return any(
+            isinstance(node, cst.FunctionDef) and node.name.value == func_name
+            for node in _iter_block_statements(statement)
+        )
+    return False
+
+
 def get_statements_until_func_or_class(statements: Sequence[MODULE_STATEMENT]) -> list[MODULE_STATEMENT]:
     """Get all statements until we encounter the first function or class definition"""
     result: list[MODULE_STATEMENT] = []
 
     for stmt in statements:
-        if m.matches(stmt, m.FunctionDef() | m.ClassDef()):
+        if _defines_function_or_class(stmt):
             return result
         result.append(stmt)
 
