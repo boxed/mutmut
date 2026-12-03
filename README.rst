@@ -593,7 +593,9 @@ You can add and override pytest arguments:
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Between runs, mutmut only re-tests mutants in functions whose source changed.
+Between runs, mutmut only re-tests mutants in functions whose source changed,
+and the mutants of every function that shares a test with a changed or
+deleted function, since that test can now pass or fail differently.
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.

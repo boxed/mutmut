@@ -28,6 +28,7 @@ from mutmut.__main__ import _refresh_test_file_baseline
 from mutmut.__main__ import _register_mutant_result
 from mutmut.__main__ import _report_watched_file_changes
 from mutmut.__main__ import _reset_mutant_results
+from mutmut.__main__ import _reset_results_for_function_changes
 from mutmut.__main__ import _reset_results_for_test_changes
 from mutmut.__main__ import compute_test_file_hashes
 from mutmut.__main__ import compute_watched_file_hashes
@@ -2282,6 +2283,54 @@ def test_test_changes_reset_only_affected_verdicts(tmp_path, monkeypatch):
         "mymod.x_newly_covered__mutmut_3": 1,
         "mymod.x_unrelated__mutmut_1": 0,
     }
+    reset_state()
+
+
+def test_function_changes_reset_mutants_sharing_a_test(tmp_path, monkeypatch):
+    """A test like ``y = g(x); assert f(y) == ...`` kills g's mutants through f, which g never calls."""
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
+    state().tests_by_mangled_function_name["mymod.x_f"] = {"tests/test_a.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_g"] = {"tests/test_a.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_h"] = {"tests/test_b.py::t"}
+    state().old_function_hashes.update({"mymod.x_f": "old", "mymod.x_g": "same", "mymod.x_h": "same"})
+    state().current_function_hashes.update({"mymod.x_f": "new", "mymod.x_g": "same", "mymod.x_h": "same"})
+    _write_meta({"mymod.x_g__mutmut_1": 1, "mymod.x_g__mutmut_2": 0, "mymod.x_h__mutmut_1": 1})
+
+    _reset_results_for_function_changes()
+
+    assert _load_results() == {"mymod.x_g__mutmut_1": None, "mymod.x_g__mutmut_2": None, "mymod.x_h__mutmut_1": 1}
+    reset_state()
+
+
+def test_function_changes_count_deleted_functions(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
+    state().tests_by_mangled_function_name["mymod.x_gone"] = {"tests/test_a.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_g"] = {"tests/test_a.py::t"}
+    state().old_function_hashes.update({"mymod.x_gone": "old", "mymod.x_g": "same"})
+    state().current_function_hashes.update({"mymod.x_g": "same"})
+    _write_meta({"mymod.x_g__mutmut_1": 1})
+
+    _reset_results_for_function_changes()
+
+    assert _load_results() == {"mymod.x_g__mutmut_1": None}
+    reset_state()
+
+
+def test_function_changes_reset_nothing_on_first_run(tmp_path, monkeypatch):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
+    state().tests_by_mangled_function_name["mymod.x_g"] = {"tests/test_a.py::t"}
+    state().current_function_hashes.update({"mymod.x_g": "new"})
+    _write_meta({"mymod.x_g__mutmut_1": 1})
+
+    _reset_results_for_function_changes()
+
+    assert _load_results() == {"mymod.x_g__mutmut_1": 1}
     reset_state()
 
 

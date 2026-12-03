@@ -627,6 +627,31 @@ def _reset_results_for_test_changes(edited_functions: set[str], recollected_test
         print(f"    Re-testing {count} mutant(s) affected by the test changes")
 
 
+def _reset_results_for_function_changes() -> None:
+    """Reset verdicts that changed functions may have changed through the tests they share.
+
+    A mutant's verdict is decided by the tests that cover its function. A test that also
+    reaches a changed or deleted function can now behave differently, whether that
+    function is a callee of the mutated one or only feeds the test's assertion, so every
+    mutant covered by such a test is re-tested. The changed functions' own mutants are
+    already reset when their file is mutated again.
+    """
+    old_hashes = state().old_function_hashes
+    if not old_hashes:
+        return
+    new_hashes = state().current_function_hashes
+    changed = {f for f in old_hashes.keys() | new_hashes.keys() if old_hashes.get(f) != new_hashes.get(f)}
+    tests_by_function = state().tests_by_mangled_function_name
+    affected_tests = set().union(*(tests_by_function.get(f, set()) for f in changed))
+    if not affected_tests:
+        return
+    affected_functions = {f for f, tests in tests_by_function.items() if tests & affected_tests}
+
+    count = _reset_mutant_results(lambda key, exit_code: mangled_name_from_mutant_name(key) in affected_functions)
+    if count:
+        print(f"    Re-testing {count} mutant(s) whose tests reach changed functions")
+
+
 def _refresh_test_file_baseline(*, full_run: bool) -> None:
     """Save test file hashes for the next run.
 
@@ -883,6 +908,8 @@ def collect_or_load_stats(
         # Run full stats
         run_stats_collection(runner)
     else:
+        # before the cleanup, which forgets the tests of deleted modules' functions
+        _reset_results_for_function_changes()
         _cleanup_stale_stats()
         if config().track_dependencies and invalidate_stale_callers:
             _invalidate_stale_dependency_edges()
