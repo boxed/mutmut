@@ -11,7 +11,8 @@ module is imported.
 A trampoline records its hit in the process that runs the test, so in the stats run the
 hits land in the workers, where the controller's stats collector never sees them. This
 module credits them to each test as that collector would, and returns them in
-``workeroutput``, which the controller merges in ``pytest_testnodedown``.
+``workeroutput``, which the controller merges in ``pytest_testnodedown``. The same goes
+for the lines of the mutated functions that each test runs (see ``mutmut.reachability``).
 """
 
 import os
@@ -23,7 +24,12 @@ from typing import Any
 import pytest
 
 from mutmut import configuration
+from mutmut.reachability import credit_line_hits
+from mutmut.reachability import discard_line_hits
+from mutmut.reachability import start_line_recorder
+from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
+from mutmut.stats import format_line_ranges
 from mutmut.utils.file_utils import change_cwd
 from mutmut.utils.file_utils import mutated_source_paths
 from mutmut.utils.format_utils import strip_prefix
@@ -32,6 +38,7 @@ PROJECT_ROOT = "mutmut_project_root"
 PREFIX = "mutmut_prefix"
 TESTS_BY_FUNCTION = "mutmut_tests_by_mangled_function_name"
 FUNCTION_DEPENDENCIES = "mutmut_function_dependencies"
+LINES_BY_FUNCTION = "mutmut_lines_by_function_and_test"
 
 
 class WorkerStatsCollector:
@@ -39,17 +46,25 @@ class WorkerStatsCollector:
         self._prefix: str = workerinput[PREFIX]
         self._workeroutput = workeroutput
         self._tests_by_function: defaultdict[str, set[str]] = defaultdict(set)
+        self._lines_by_function_and_test: dict[str, dict[str, set[int]]] = {}
+
+    def pytest_sessionstart(self, session: Any) -> None:
+        del session
+        start_line_recorder()
 
     def pytest_collection_finish(self, session: Any) -> None:
         # Importing test and source modules calls trampolined functions, which is no evidence a test calls them.
         del session
         state()._stats.clear()
+        discard_line_hits()
 
     def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
         del nextitem
+        test_name = strip_prefix(item.nodeid, prefix=self._prefix)
         for function in state()._stats:
-            self._tests_by_function[function].add(strip_prefix(item.nodeid, prefix=self._prefix))
+            self._tests_by_function[function].add(test_name)
         state()._stats.clear()
+        credit_line_hits(test_name, self._lines_by_function_and_test)
 
     def pytest_sessionfinish(self, session: Any) -> None:
         del session
@@ -59,6 +74,11 @@ class WorkerStatsCollector:
         self._workeroutput[FUNCTION_DEPENDENCIES] = {
             function: sorted(callers) for function, callers in state().function_dependencies.items()
         }
+        self._workeroutput[LINES_BY_FUNCTION] = {
+            function: {test: format_line_ranges(lines) for test, lines in lines_by_test.items()}
+            for function, lines_by_test in self._lines_by_function_and_test.items()
+        }
+        stop_line_recorder()
 
 
 @pytest.hookimpl(tryfirst=True)

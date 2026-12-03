@@ -46,6 +46,7 @@ from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.models.results import StatsResult
 from mutmut.mutation.trampoline import set_mutant_under_test
+from mutmut.reachability import merge_line_data
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import TestRunner
@@ -872,6 +873,7 @@ class ForkServerRunner(MutantRunner):
                 duration_by_test=dict(state().duration_by_test),
                 stats_time=state().stats_time or 0.0,
                 function_dependencies=dict(state().function_dependencies),
+                lines_by_function_and_test=state().lines_by_function_and_test,
             ).to_dict()
 
         result = StatsResult.from_dict(self._run_in_child(run_stats))
@@ -882,6 +884,7 @@ class ForkServerRunner(MutantRunner):
         state().stats_time = result.stats_time
         for k, v in result.function_dependencies.items():
             state().function_dependencies[k] = v
+        merge_line_data(state().lines_by_function_and_test, result.lines_by_function_and_test)
 
         return result.exit_code
 
