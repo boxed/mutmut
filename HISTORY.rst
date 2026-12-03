@@ -1,12 +1,24 @@
 Changelog
 ---------
 
-Unreleased
-~~~~~~~~~~
+3.10.0
+~~~~~~
 
 * Add a ``pytest_add_cli_args_clean_run`` config for pytest arguments of the clean run alone. The stats run and the run of each mutant leave them out, so the clean run of a large suite can spread over pytest-xdist workers with ``["-n", "auto"]``
 
 * Add a ``pytest_add_cli_args_stats_run`` config for pytest arguments of the stats run alone. Under pytest-xdist each worker records which of its tests reach which function and returns them to mutmut, so the stats come out the same as a serial run's. Workers of both runs import the mutated code first, whatever ``sys.path`` pytest-xdist froze for them
+
+* Faster calls of mutated functions in every run: the trampoline reads the active mutant from a module global instead of ``os.environ``, which takes 30 to 40 % off each call. ``MUTANT_UNDER_TEST`` and ``MUTMUT_DEPENDENCY_DEPTH`` are read once, when a process imports mutmut; setting them later in a running process has no effect
+
+* Much faster ``type_check_command`` filtering: type errors are mapped to mutants through the line ranges recorded when the mutants were generated, instead of re-parsing every mutated file with a type error with libcst, which took most of the run time on large codebases (`#660`)
+
+* With ``process_isolation = "forkserver"``, run a mutant's fastest tests first, as the other runners do, so a killed mutant doesn't wait behind slow tests (`#652`)
+
+* Fix ``forkserver`` dropping pytest's output when the stats run or the clean run fails (`#662`, `#664`)
+
+* Fix ``mutmut run`` with a ``name__mutmut_*`` pattern running the whole test suite in the clean-test check, and ``?`` or ``[...]`` patterns crashing (`#592`, `#659`)
+
+* Fix modules failing to import when a class's metaclass overrides ``__getattribute__``, for example pypdf's ``CatalogDictionary`` (`#651`)
 
 3.9.0
 ~~~~~

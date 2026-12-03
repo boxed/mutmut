@@ -5,9 +5,10 @@ via mutate_file_contents and then exec() it to verify runtime behavior.
 """
 
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.trampoline import set_mutant_under_test
 
 
-def test_enum_mutation_runtime_execution(monkeypatch):
+def test_enum_mutation_runtime_execution():
     """Test that mutated enum code can actually be executed and mutants activated."""
     source = """
 from enum import Enum
@@ -24,7 +25,7 @@ class Color(Enum):
     mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
     assert len(mutant_names) > 0, "Should have at least one mutant"
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_code, namespace)
     Color = namespace["Color"]
@@ -35,10 +36,10 @@ class Color(Enum):
     assert Color.RED.describe() == "red"
 
     mutant_name = "test_module." + mutant_names[0]
-    monkeypatch.setenv("MUTANT_UNDER_TEST", mutant_name)
+    set_mutant_under_test(mutant_name)
 
 
-def test_enum_creation_hooks_runtime_execution(monkeypatch):
+def test_enum_creation_hooks_runtime_execution():
     """Test that an enum whose __init__ and _generate_next_value_ run during class creation can be executed."""
     source = """
 from enum import Enum, auto
@@ -61,7 +62,7 @@ class Color(Enum):
     mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
     assert len(mutant_names) > 0, "Should have at least one mutant"
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_code, namespace)
     Color = namespace["Color"]
@@ -94,7 +95,7 @@ class Child(Catalog):
 """.strip()
 
 
-def test_metaclass_getattribute_runtime_execution(monkeypatch):
+def test_metaclass_getattribute_runtime_execution():
     """
     Classes whose metaclass refuses reads of unknown attributes can be imported and run when mutated.
 
@@ -104,7 +105,7 @@ def test_metaclass_getattribute_runtime_execution(monkeypatch):
     mutated_file = mutate_file_contents("test.py", GUARDED_METACLASS_SOURCE)
     assert "xǁCatalogǁcreate__mutmut_1" in mutated_file.mutant_names
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_file.code, namespace)
     Child = namespace["Child"]
@@ -116,7 +117,7 @@ def test_metaclass_getattribute_runtime_execution(monkeypatch):
     assert created.describe() == "child 7"
 
 
-def test_metaclass_getattribute_classmethod_mutant_activation(monkeypatch):
+def test_metaclass_getattribute_classmethod_mutant_activation():
     """
     A mutant of a classmethod can be activated on a class whose metaclass refuses reads of unknown attributes.
 
@@ -124,21 +125,21 @@ def test_metaclass_getattribute_classmethod_mutant_activation(monkeypatch):
     subclass Child), which must not go through the __getattribute__ of the metaclass.
     """
     mutated_file = mutate_file_contents("test.py", GUARDED_METACLASS_SOURCE)
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_file.code, namespace)
     Child = namespace["Child"]
     child = Child(0)
 
     # mutant 2 turns `value * 2` into `value / 2`
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "test_module.xǁCatalogǁcreate__mutmut_2")
+    set_mutant_under_test("test_module.xǁCatalogǁcreate__mutmut_2")
     created = child.create(3)
 
     assert type(created) is Child
     assert created.value == 2.5
 
 
-def test_class_replaced_by_decorator_import(monkeypatch):
+def test_class_replaced_by_decorator_import():
     """
     A mutated module still imports when a class decorator replaces the class with an instance.
 
@@ -158,14 +159,14 @@ class Config:
     mutated_file = mutate_file_contents("test.py", source)
     assert "xǁConfigǁget__mutmut_1" in mutated_file.mutant_names
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_file.code, namespace)
 
     assert type(namespace["Config"]).__name__ == "Config"
 
 
-def test_type_annotation_runtime_execution(monkeypatch):
+def test_type_annotation_runtime_execution():
     """Test that forward and quoted annotations can be executed
 
     We don't really care about any mutations, we just care if the annotations are processed properly.
@@ -197,7 +198,7 @@ class Color(Enum):
     mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
     assert len(mutant_names) > 0, "Should have at least one mutant"
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_code, namespace)
     Color = namespace["Color"]
@@ -208,7 +209,7 @@ class Color(Enum):
     assert Color.from_name("green") == Color.GREEN
 
 
-def test_regular_class_staticmethod_runtime(monkeypatch):
+def test_regular_class_staticmethod_runtime():
     """Test that staticmethod mutation in regular classes works at runtime."""
     source = """
 class Calculator:
@@ -221,7 +222,7 @@ class Calculator:
     mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
     assert len(mutant_names) > 0, "Should have at least one mutant"
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_code, namespace)
     Calculator = namespace["Calculator"]
@@ -229,12 +230,12 @@ class Calculator:
     assert Calculator.add(2, 3) == 5
 
     mutant_name = "test_module." + mutant_names[0]
-    monkeypatch.setenv("MUTANT_UNDER_TEST", mutant_name)
+    set_mutant_under_test(mutant_name)
 
     assert Calculator.add(5, 3) == 2
 
 
-def test_classmethod_subclass_runtime(monkeypatch):
+def test_classmethod_subclass_runtime():
     """Test that a @classmethod works at runtime"""
     source = """
 class Base:
@@ -251,7 +252,7 @@ class SubClass(Base):
     mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
     assert len(mutant_names) > 0, "Should have at least one mutant"
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_code, namespace)
     SubClass = namespace["SubClass"]
@@ -259,12 +260,12 @@ class SubClass(Base):
     assert SubClass.create().value == 1
 
     mutant_name = "test_module." + mutant_names[0]
-    monkeypatch.setenv("MUTANT_UNDER_TEST", mutant_name)
+    set_mutant_under_test(mutant_name)
 
     assert SubClass.create().value is None
 
 
-def test_default_arg_mutation(monkeypatch):
+def test_default_arg_mutation():
     """Test that simple default arguments are mutated"""
     source = """
 def foo(a: int, b: int = 2):
@@ -275,7 +276,7 @@ def foo(a: int, b: int = 2):
     mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
     assert len(mutant_names) > 0, "Should have at least one mutant"
 
-    monkeypatch.setenv("MUTANT_UNDER_TEST", "none")
+    set_mutant_under_test("none")
     namespace = {"__name__": "test_module"}
     exec(mutated_code, namespace)
     foo = namespace["foo"]
@@ -284,7 +285,7 @@ def foo(a: int, b: int = 2):
     assert foo(1, 10) == 11
 
     mutant_name = "test_module." + mutant_names[0]
-    monkeypatch.setenv("MUTANT_UNDER_TEST", mutant_name)
+    set_mutant_under_test(mutant_name)
 
     assert foo(1) == 4
     assert foo(1, 10) == 11

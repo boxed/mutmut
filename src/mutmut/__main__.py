@@ -55,6 +55,7 @@ from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import PytestRunner
@@ -405,8 +406,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
 
     set_mutant_under_test("stats")
     os.environ["PY_IGNORE_IMPORTMISMATCH"] = "1"
-    depth = config().dependency_tracking_depth
-    os.environ["MUTMUT_DEPENDENCY_DEPTH"] = str(depth)
+    set_dependency_tracking_depth(config().dependency_tracking_depth)
     start_cpu_time = process_time()
 
     with CatchOutput(spinner_title="Running stats") as output_catcher:
@@ -1391,11 +1391,12 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
 
 
 def tests_for_mutant_names(mutant_names: tuple[str, ...] | list[str]) -> set[str]:
-    tests = set()
+    tests: set[str] = set()
     for mutant_name in mutant_names:
-        if "*" in mutant_name:
+        if any(ch in mutant_name for ch in "*?["):
+            function_pattern = mutant_name.partition("__mutmut_")[0] if "__mutmut_" in mutant_name else mutant_name
             for name, tests_of_this_name in state().tests_by_mangled_function_name.items():
-                if fnmatch.fnmatch(name, mutant_name):
+                if fnmatch.fnmatch(name, function_pattern):
                     tests |= set(tests_of_this_name)
         else:
             tests |= set(state().tests_by_mangled_function_name[mangled_name_from_mutant_name(mutant_name)])
