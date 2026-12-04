@@ -16,6 +16,7 @@ from mutmut.__main__ import _changed_dependency_files
 from mutmut.__main__ import _run
 from mutmut.__main__ import cli
 from mutmut.stats import load_stats
+from mutmut.utils.file_utils import copy_also_copy_files
 
 
 @contextmanager
@@ -180,3 +181,28 @@ class TestCustomMutantsDir:
             sibling_file.parent.mkdir()
             sibling_file.write_text("{}")
             assert _changed_dependency_files() == {".mutmut-cache-extra/data.json"}
+
+
+def test_also_copy_creates_nested_parent_and_keeps_flat_file_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = tmp_path / "project_also_copy"
+    flat_file = project_dir / "flat.txt"
+    nested_file = project_dir / "data" / "sub" / "value.txt"
+
+    with _sample_project(
+        monkeypatch,
+        project_dir,
+        pkg_name="also_copy_pkg",
+        mutants_dir="external_mutants",
+        extra_config="also_copy = ['flat.txt', 'data/sub/value.txt']\n",
+    ):
+        flat_file.write_text("flat value")
+        nested_file.parent.mkdir(parents=True)
+        nested_file.write_text("nested value")
+        (project_dir / "external_mutants").mkdir()
+
+        copy_also_copy_files()
+
+        assert (project_dir / "external_mutants" / "flat.txt").read_text() == "flat value"
+        assert (project_dir / "external_mutants" / "data" / "sub" / "value.txt").read_text() == "nested value"
