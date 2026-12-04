@@ -75,6 +75,7 @@ def copy_also_copy_files() -> None:
         if not path.exists():
             continue
         if path.is_file():
+            destination.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy2(path, destination)
         else:
             shutil.copytree(path, destination, dirs_exist_ok=True)
