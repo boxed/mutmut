@@ -709,7 +709,7 @@ class ForkServerRunner(MutantRunner):
             exit_code = os.waitstatus_to_exitcode(status)
             duration = time.time() - child.start_time
             forkserver_logger.debug(f"Completed {child.mutant_name}: exit={exit_code} ({duration:.3f}s)")
-            send_message(result_fd, (child.mutant_name, exit_code))
+            send_message(result_fd, (child.mutant_name, exit_code, duration))
 
     def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
         if not tests:
@@ -781,7 +781,7 @@ class ForkServerRunner(MutantRunner):
                 continue
 
             try:
-                mutant_name, exit_code = recv_message(self.result_pipe_read)
+                mutant_name, exit_code, duration = recv_message(self.result_pipe_read)
             except EOFError as err:
                 self._check_forkserver_alive()
                 raise ForkServerCrashError(exit_code=-1, lost_mutants=list(self._pending), crash_log=None) from err
@@ -789,7 +789,7 @@ class ForkServerRunner(MutantRunner):
             self._pending.discard(mutant_name)
             self._pending_work.pop(mutant_name, None)
 
-            return MutantResult(mutant_name=mutant_name, exit_code=exit_code, duration=0.0)
+            return MutantResult(mutant_name=mutant_name, exit_code=exit_code, duration=duration)
 
     def pending_count(self) -> int:
         # Queued no-test results are submitted work nobody has collected yet.
