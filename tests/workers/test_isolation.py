@@ -1,10 +1,12 @@
 """Tests for fork isolation utilities."""
 
 import gc
+import logging
 import os
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -18,9 +20,11 @@ from mutmut.runners.harness import ListAllTestsResult
 from mutmut.state import reset_state
 from mutmut.state import state
 from mutmut.stats import status_by_exit_code
+from mutmut.workers import isolation
 from mutmut.workers.isolation import ForkRunner
 from mutmut.workers.isolation import ForkServerCrashError
 from mutmut.workers.isolation import ForkServerRunner
+from mutmut.workers.isolation import RunningWorker
 from mutmut.workers.isolation import SpawnRunner
 from mutmut.workers.isolation import get_mutant_runner
 from mutmut.workers.isolation import recv_message
@@ -296,6 +300,42 @@ class TestForkRunnerNoTestMutants:
 
         assert drained == ["mod.x_foo__mutmut_1", "mod.x_foo__mutmut_2", "mod.x_foo__mutmut_3"]
         assert runner.pending_count() == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+class TestReapedWorkerTimeouts:
+    """Once a worker is reaped its pid can be reused by any process, so its wall timeout has to go."""
+
+    PID = 1_000_001
+
+    def test_fork_runner_forgets_the_reaped_pid(self, monkeypatch):
+        runner = ForkRunner(max_workers=1, test_runner=object(), debug=False)
+        runner._running[self.PID] = RunningWorker("mod.x_foo__mutmut_1", datetime.now(), 0.0)
+        forgotten = []
+        monkeypatch.setattr(isolation, "forget_timeout", forgotten.append)
+        monkeypatch.setattr(os, "wait", lambda: (self.PID, 0), raising=False)
+
+        result = runner.wait_for_result()
+
+        assert result.mutant_name == "mod.x_foo__mutmut_1"
+        assert forgotten == [self.PID]
+
+    def test_fork_server_forgets_the_reaped_pid(self, monkeypatch):
+        runner = ForkServerRunner(max_workers=1, test_runner_class=object, test_runner_args={})
+        running = {self.PID: ForkServerRunner.RunningChild("mod.x_foo__mutmut_1", time.time(), 60.0)}
+        forgotten = []
+        monkeypatch.setattr(isolation, "forget_timeout", forgotten.append)
+        reaped = iter([(self.PID, 0), (0, 0)])
+        monkeypatch.setattr(os, "waitpid", lambda pid, options: next(reaped))
+        r, w = os.pipe()
+        try:
+            runner._reap_children(running, w, logging.getLogger(__name__), sigchld_pipe_r=-1, block=False)
+            assert recv_message(r)[0] == "mod.x_foo__mutmut_1"
+        finally:
+            os.close(r)
+            os.close(w)
+
+        assert forgotten == [self.PID]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")

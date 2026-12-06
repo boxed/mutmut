@@ -56,6 +56,7 @@ from mutmut.utils.logging_utils import get_log_file_path
 from mutmut.utils.logging_utils import get_logger
 from mutmut.utils.logging_utils import setup_file_logging
 from mutmut.utils.safe_setproctitle import safe_setproctitle as setproctitle
+from mutmut.workers.timeout import forget_timeout
 from mutmut.workers.timeout import register_timeout
 
 if sys.platform != "win32":
@@ -700,6 +701,8 @@ class ForkServerRunner(MutantRunner):
                 return  # No children.
             if pid == 0:
                 return  # No more children ready.
+            # The pid is free for reuse now, so its wall timeout must not fire.
+            forget_timeout(pid)
 
             # Unknown pids (coverage helpers, pytest plugins, ...) are ignored.
             if pid not in running:
@@ -963,6 +966,8 @@ class ForkRunner(MutantRunner):
 
         pid, wait_status = os.wait()
         exit_code = os.waitstatus_to_exitcode(wait_status)
+        # The pid is free for reuse now, so its wall timeout must not fire.
+        forget_timeout(pid)
 
         worker = self._running.pop(pid)
         duration = (datetime.now() - worker.start_time).total_seconds()
