@@ -58,6 +58,8 @@ class WorkerStatsCollector:
         state()._stats.clear()
         discard_line_hits()
 
+    # trylast: credit what fixture teardowns run to this test, not to the next one
+    @pytest.hookimpl(trylast=True)
     def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
         del nextitem
         test_name = strip_prefix(item.nodeid, prefix=self._prefix)

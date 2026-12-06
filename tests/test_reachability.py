@@ -339,6 +339,13 @@ def test_stopped_recorder_frees_its_tool_and_records_nothing(source_file: Path) 
     assert recorder._hits == set()
 
 
+# The ways a stats run can collect stats: in mutmut's process, in the fork server, in xdist workers.
+STATS_RUN_CONFIGS = [
+    pytest.param("", id="fork-runner"),
+    pytest.param('process_isolation = "forkserver"\n', id="forkserver-runner"),
+    pytest.param('pytest_add_cli_args_stats_run = ["-n", "2"]\n', id="stats-in-xdist-workers"),
+]
+
 TWO_BRANCH_TESTS = {
     "test_positive": 'def test_positive() -> None:\n    assert sign(1) == "positive"\n',
     "test_negative": 'def test_negative() -> None:\n    assert sign(-1) == "not positive"\n',
@@ -382,14 +389,7 @@ def create_two_branch_project(
 
 @requires_monitoring
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
-@pytest.mark.parametrize(
-    "extra_config",
-    [
-        pytest.param("", id="fork-runner"),
-        pytest.param('process_isolation = "forkserver"\n', id="forkserver-runner"),
-        pytest.param('pytest_add_cli_args_stats_run = ["-n", "2"]\n', id="stats-in-xdist-workers"),
-    ],
-)
+@pytest.mark.parametrize("extra_config", STATS_RUN_CONFIGS)
 def test_each_branch_is_tested_only_by_the_test_that_runs_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_config: str
 ) -> None:
@@ -435,4 +435,41 @@ def test_unreached_mutant_is_tested_once_a_new_test_reaches_its_line(
         _run([], max_children=2)
 
         mutation_data.load()
+        assert {mutation_data.exit_code_by_key[k] for k in line_4_mutants} == {1}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+@pytest.mark.parametrize("extra_config", STATS_RUN_CONFIGS)
+def test_fixture_teardown_is_credited_to_the_test_that_uses_the_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_config: str
+) -> None:
+    """Code that a fixture runs after its yield counts as run by the test that uses the fixture.
+
+    pytest runs fixture teardowns in its own pytest_runtest_teardown hook. Hits recorded after
+    the stats collector's teardown hook went to the next test, so the mutants on the line only
+    the teardown runs got the wrong test and survived.
+    """
+    project_dir = tmp_path / "project"
+    with create_two_branch_project(monkeypatch, project_dir, extra_config) as pkg_name:
+        (project_dir / "tests" / f"test_{pkg_name}.py").write_text(
+            "import pytest\n"
+            f"from {pkg_name} import sign\n\n"
+            "@pytest.fixture\n"
+            "def negative_checked_on_teardown():\n"
+            "    yield\n"
+            '    assert sign(-1) == "not positive"\n\n'
+            "def test_positive(negative_checked_on_teardown) -> None:\n"
+            '    assert sign(1) == "positive"\n\n'
+            "def test_unrelated() -> None:\n"
+            "    pass\n"
+        )
+        _run([], max_children=2)
+
+        mutation_data = SourceFileMutationData(path=Path("src") / pkg_name / "__init__.py")
+        mutation_data.load()
+        line_4_mutants = {k for k, span in mutation_data.source_span_by_key.items() if span.start_line == 4}
+        assert line_4_mutants
+        assert state().tests_by_mangled_function_name[f"{pkg_name}.x_sign"] == {
+            f"tests/test_{pkg_name}.py::test_positive"
+        }
         assert {mutation_data.exit_code_by_key[k] for k in line_4_mutants} == {1}

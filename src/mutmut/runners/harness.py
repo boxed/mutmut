@@ -185,6 +185,8 @@ class PytestRunner(TestRunner):
                 state().duration_by_test[nodeid] = 0
 
             # noinspection PyMethodMayBeStatic
+            # trylast: credit what fixture teardowns run to this test, not to the next one
+            @pytest.hookimpl(trylast=True)
             def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
                 unused(nextitem)
                 test_name = strip_prefix(item.nodeid, prefix=prefix)
