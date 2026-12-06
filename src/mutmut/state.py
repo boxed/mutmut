@@ -27,6 +27,11 @@ class MutmutState:
     duration_by_test: defaultdict[str, float] = field(default_factory=lambda: defaultdict(float))
     tests_by_mangled_function_name: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     _stats: set[str] = field(default_factory=set)
+    # Lines (relative to the function's first line) of each mutated function that each test ran,
+    # see mutmut.reachability. Empty where Python has no sys.monitoring.
+    lines_by_function_and_test: dict[str, dict[str, set[int]]] = field(default_factory=dict)
+    # Hash of each function's source text when its lines were recorded.
+    line_source_hash_by_function: dict[str, str] = field(default_factory=dict)
     _covered_lines: dict[str, set[int]] | None = None
     _excluded_lines: dict[str, set[int]] | None = None
 

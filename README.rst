@@ -165,6 +165,25 @@ but will also lead to more surviving mutants that would otherwise have been
 caught.
 
 
+Which tests run for a mutant
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The stats run records which tests call each mutated function. On Python 3.12
+and later it also records, with ``sys.monitoring``, which lines of the function
+each test runs. A mutant then only gets the tests that ran the statement it
+changes: a test that never gets to that statement cannot notice the mutant. A
+mutant on a line that no test runs is reported as "no tests" without running
+anything, like a mutant in a function that no test calls.
+
+``mutmut tests-for-mutant <name>`` lists the tests a mutant gets. If a function
+changed since the stats run, its mutants get every test that calls it until the
+stats are collected again. A change elsewhere, say in a helper that decides
+which branch a test takes, is not noticed, just as with the tests per function:
+delete ``mutants/mutmut-stats.json`` to collect the stats again. Mutants in
+default argument values always get every test that calls the function. On
+older Pythons, mutants get every test that calls their function.
+
+
 Exclude files from mutation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

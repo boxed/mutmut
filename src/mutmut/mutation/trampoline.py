@@ -9,6 +9,7 @@ from typing import TypeVar
 
 from mutmut.core import MutmutCallStack
 from mutmut.core import MutmutProgrammaticFailException
+from mutmut.reachability import track_function_lines
 from mutmut.stats import record_trampoline_hit
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
 
@@ -122,6 +123,7 @@ def wrap_in_trampoline(
                 if orig_qual_name is None:
                     orig = mutants_dict["_mutmut_orig"]
                     orig_qual_name = f"{orig.__module__}.{mangled_name_from_mutant_name(orig.__name__)}"
+                track_function_lines(orig_qual_name, mutants_dict["_mutmut_orig"])
                 caller_name, depth = MutmutCallStack.get()
                 max_depth = _dependency_tracking_depth
                 if max_depth == -1 or depth < max_depth:

@@ -54,6 +54,12 @@ from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
+from mutmut.reachability import drop_stale_line_data
+from mutmut.reachability import forget_line_data_of_modules
+from mutmut.reachability import forget_line_data_of_tests
+from mutmut.reachability import get_function_sources_by_key
+from mutmut.reachability import get_tests_for_mutant
+from mutmut.reachability import set_line_source_hashes
 from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import collected_test_names
@@ -436,6 +442,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
         print("failed to collect stats, no active tests found")
         exit(1)
 
+    set_line_source_hashes(get_function_sources_by_key(walk_mutatable_files()))
     save_stats()
 
 
@@ -448,6 +455,7 @@ def _cleanup_stale_stats() -> None:
     stale_keys = [k for k in state().tests_by_mangled_function_name if not _is_valid_key(k)]
     for k in stale_keys:
         del state().tests_by_mangled_function_name[k]
+    forget_line_data_of_modules(valid_modules)
 
     stale_dep_keys = [k for k in state().function_dependencies if not _is_valid_key(k)]
     for k in stale_dep_keys:
@@ -598,6 +606,7 @@ def _forget_tests_in_changed_files() -> set[str]:
         tests_by_function[f] -= stale_tests
     for t in stale_tests:
         state().duration_by_test.pop(t, None)
+    forget_line_data_of_tests(stale_tests)
 
     print(f"    {len(changed_files)} test file(s) changed since the last run: {', '.join(sorted(changed_files))}")
     return covered
@@ -844,6 +853,8 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
         state().duration_by_test.clear()
         state().tests_by_mangled_function_name.clear()
         state().function_dependencies.clear()
+        state().lines_by_function_and_test.clear()
+        state().line_source_hash_by_function.clear()
         return True
 
     # Filtering can shift the numeric IDs of every later mutant in a function.
@@ -884,6 +895,8 @@ def collect_or_load_stats(
         run_stats_collection(runner)
     else:
         _cleanup_stale_stats()
+        if state().lines_by_function_and_test:
+            drop_stale_line_data(get_function_sources_by_key(walk_mutatable_files()))
         if config().track_dependencies and invalidate_stale_callers:
             _invalidate_stale_dependency_edges()
         save_stats()
@@ -1086,8 +1099,13 @@ def _check_test_to_mutant_associations(
     exit(1)
 
 
-def estimated_worst_case_time(mutant_name: str) -> float:
-    tests = state().tests_by_mangled_function_name.get(mangled_name_from_mutant_name(mutant_name), set())
+def get_tests_to_run_for_mutant(mutation_data: SourceFileMutationData, mutant_name: str) -> set[str]:
+    """The tests that reach the mutant: those that call its function and, where lines were recorded, run its line."""
+    return get_tests_for_mutant(mutant_name, mutation_data.path, mutation_data.source_span_by_key.get(mutant_name))
+
+
+def estimated_worst_case_time(mutation_data: SourceFileMutationData, mutant_name: str) -> float:
+    tests = get_tests_to_run_for_mutant(mutation_data, mutant_name)
     return sum(state().duration_by_test[t] for t in tests)
 
 
@@ -1104,7 +1122,7 @@ def print_time_estimates(mutant_names: tuple[str, ...]) -> None:
 
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
-    times_and_keys = [(estimated_worst_case_time(mutant_name), mutant_name) for m, mutant_name, result in mutants]
+    times_and_keys = [(estimated_worst_case_time(m, mutant_name), mutant_name) for m, mutant_name, result in mutants]
 
     for time, key in sorted(times_and_keys):
         if not time:
@@ -1121,8 +1139,22 @@ def tests_for_mutant(mutant_name: str) -> None:
         exit(1)
 
     tests = tests_for_mutant_names([mutant_name])
+    if not any(ch in mutant_name for ch in "*?["):
+        # a single mutant gets only the tests that reach its line, as in `mutmut run`
+        mutation_data = next(
+            (m for path in walk_mutatable_files() if mutant_name in (m := _load_mutation_data(path)).exit_code_by_key),
+            None,
+        )
+        if mutation_data is not None:
+            tests = get_tests_to_run_for_mutant(mutation_data, mutant_name)
     for test in sorted(tests):
         print(test)
+
+
+def _load_mutation_data(path: Path) -> SourceFileMutationData:
+    mutation_data = SourceFileMutationData(path=path)
+    mutation_data.load()
+    return mutation_data
 
 
 def _register_mutant_result(
@@ -1261,7 +1293,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         count_tried += 1
 
     # Run estimated fast mutants first, calculated as the estimated time for a surviving mutant.
-    mutants = sorted(mutants, key=lambda x: estimated_worst_case_time(x[1]))
+    mutants = sorted(mutants, key=lambda x: estimated_worst_case_time(x[0], x[1]))
     start = datetime.now()
     runner.startup()
     try:
@@ -1270,7 +1302,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         # Now do mutation
         for mutation_data, mutant_name, result in mutants:
             mutant_name = mutant_name.replace("__init__.", "")
-            tests = state().tests_by_mangled_function_name.get(mangled_name_from_mutant_name(mutant_name), set())
+            tests = get_tests_to_run_for_mutant(mutation_data, mutant_name)
             estimated_time_of_tests = sum(state().duration_by_test[test_name] for test_name in tests)
             mutation_data.estimated_time_of_tests_by_mutant[mutant_name] = estimated_time_of_tests
             print_stats(source_file_mutation_data_by_path)

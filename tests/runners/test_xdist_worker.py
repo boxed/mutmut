@@ -44,6 +44,7 @@ def test_hits_go_to_the_test_that_made_them():
             "pkg.mod.x_chair": ["tests/test_mod.py::test_second"],
         },
         "mutmut_function_dependencies": {"pkg.mod.x_chair": ["pkg.mod.x_table"]},
+        "mutmut_lines_by_function_and_test": {},
     }
     assert state()._stats == set()
 

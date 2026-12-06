@@ -11,7 +11,14 @@ from typing import Any
 from mutmut.configuration import ForkServerWarmup
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.reachability import credit_line_hits
+from mutmut.reachability import discard_line_hits
+from mutmut.reachability import forget_line_data_of_tests
+from mutmut.reachability import merge_line_data
+from mutmut.reachability import start_line_recorder
+from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
+from mutmut.stats import parse_line_ranges
 from mutmut.stats import save_stats
 from mutmut.utils.file_utils import change_cwd
 from mutmut.utils.format_utils import strip_prefix
@@ -95,6 +102,7 @@ class ListAllTestsResult:
         )
         for test_name in obsolete:
             state().duration_by_test.pop(test_name, None)
+        forget_line_data_of_tests(obsolete)
         print(f"Removed {len(obsolete)} obsolete test names")
         save_stats()
 
@@ -170,17 +178,22 @@ class PytestRunner(TestRunner):
                 # them. Drop those hits instead of crediting the first test.
                 unused(session)
                 state()._stats.clear()
+                discard_line_hits()
 
             # noinspection PyMethodMayBeStatic
             def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
                 state().duration_by_test[nodeid] = 0
 
             # noinspection PyMethodMayBeStatic
+            # trylast: credit what fixture teardowns run to this test, not to the next one
+            @pytest.hookimpl(trylast=True)
             def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
                 unused(nextitem)
+                test_name = strip_prefix(item.nodeid, prefix=prefix)
                 for function in state()._stats:
-                    state().tests_by_mangled_function_name[function].add(strip_prefix(item.nodeid, prefix=prefix))
+                    state().tests_by_mangled_function_name[function].add(test_name)
                 state()._stats.clear()
+                credit_line_hits(test_name, state().lines_by_function_and_test)
 
             # noinspection PyMethodMayBeStatic
             def pytest_runtest_makereport(self, item: Any, call: Any) -> None:
@@ -210,13 +223,24 @@ class PytestRunner(TestRunner):
                     state().tests_by_mangled_function_name[function].update(tests_of_function)
                 for function, callers in output.get(xdist_worker.FUNCTION_DEPENDENCIES, {}).items():
                     state().function_dependencies[function].update(callers)
+                merge_line_data(
+                    state().lines_by_function_and_test,
+                    {
+                        function: {test: parse_line_ranges(lines) for test, lines in lines_by_test.items()}
+                        for function, lines_by_test in output.get(xdist_worker.LINES_BY_FUNCTION, {}).items()
+                    },
+                )
 
         stats_collector = StatsCollector()
         project_root = Path.cwd()
         pytest_args = self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_stats_run)
 
-        with change_cwd(mutants_dir):
-            return int(self.execute_pytest(pytest_args, plugins=[stats_collector]))
+        start_line_recorder()
+        try:
+            with change_cwd(mutants_dir):
+                return int(self.execute_pytest(pytest_args, plugins=[stats_collector]))
+        finally:
+            stop_line_recorder()
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         with change_cwd(get_mutants_dir()):
