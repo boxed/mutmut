@@ -1,8 +1,10 @@
 """Tests for fork isolation utilities."""
 
+import gc
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -310,6 +312,45 @@ def test_forkserver_runner_sends_fast_tests_first(monkeypatch):
     finally:
         os.close(r)
         os.close(runner.work_pipe_write)
+
+
+class _SleepingTestRunner:
+    """Stands in for the pytest runner in the fork server: every mutant's tests take the same time and fail."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str | None, tests: list[str]) -> int:
+        time.sleep(self.seconds)
+        return 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+def test_forkserver_runner_reports_how_long_each_mutant_ran(tmp_path, monkeypatch):
+    """
+    The fork server reports the wall time of each mutant's test run.
+
+    mutmut stores it in durations_by_key of the .meta file, which mutmut browse shows.
+    The fork server measured it but sent only the exit code, so every duration was 0.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_a": 0.1})
+    runner = ForkServerRunner(max_workers=1, test_runner_class=_SleepingTestRunner, test_runner_args={"seconds": 0.5})
+    runner.startup()
+    try:
+        runner.submit("mod.x_foo__mutmut_1", ["test_a"], cpu_time_limit=60, estimated_time=0.1)
+        result = runner.wait_for_result(timeout=30)
+    finally:
+        runner.shutdown()
+        gc.unfreeze()  # startup() freezes the garbage collector of the whole test process.
+
+    assert (result.mutant_name, result.exit_code) == ("mod.x_foo__mutmut_1", 1)
+    assert 0.5 <= result.duration < 30
 
 
 class TestGetMutantRunner:
