@@ -49,6 +49,15 @@ class TestConfigSingleton:
         config2 = config()
         assert config1 is not config2
 
+    def test_patch_config_survives_reset(self, in_tmp_dir: Path, patch_config):
+        (in_tmp_dir / "src").mkdir()
+        command = ["mypy", "src", "--output", "json"]
+        patch_config("type_check_command", command)
+
+        reset_config()
+
+        assert config().type_check_command == command
+
 
 class TestProcessIsolationConfig:
     def _write_pyproject(self, in_tmp_dir: Path, body: str) -> None:
