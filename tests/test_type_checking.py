@@ -58,8 +58,57 @@ def test_run_type_checker_mypy_still_raises_on_non_json_output(monkeypatch):
         stderr="mypy: error: Cannot read file 'src': No such file or directory",
     )
 
-    with pytest.raises(Exception, match="type check command did not return JSON"):
+    with pytest.raises(Exception, match="exit status 2"):
         run_type_checker(MYPY_COMMAND)
+
+
+def test_run_type_checker_mypy_raises_on_fatal_exit_with_empty_stdout(monkeypatch):
+    # an unknown flag or a plugin import error exits 2 with an empty stdout,
+    # so the empty report must not be mistaken for "no type errors"
+    _fake_completed_process(
+        monkeypatch,
+        stdout="",
+        returncode=2,
+        stderr="mypy: error: unrecognized arguments: --bogus-flag",
+    )
+
+    with pytest.raises(Exception) as excinfo:
+        run_type_checker(MYPY_COMMAND)
+
+    assert "exit status 2" in str(excinfo.value)
+    assert "unrecognized arguments: --bogus-flag" in str(excinfo.value)
+
+
+def test_run_type_checker_mypy_raises_on_negative_exit_status(monkeypatch):
+    # a negative status means the process was killed by a signal
+    _fake_completed_process(monkeypatch, stdout="", returncode=-9, stderr="")
+
+    with pytest.raises(Exception, match="exit status -9"):
+        run_type_checker(MYPY_COMMAND)
+
+
+def test_run_type_checker_mypy_raises_on_exit_one_with_empty_stdout(monkeypatch):
+    # status 1 only means "type errors found" when a report was printed
+    _fake_completed_process(monkeypatch, stdout="", returncode=1, stderr="")
+
+    with pytest.raises(Exception, match="exit status 1"):
+        run_type_checker(MYPY_COMMAND)
+
+
+def test_run_type_checker_mypy_allows_note_only_report_with_exit_one(monkeypatch):
+    # mypy exits 1 when its only message is a note; that is not a type error
+    note = {
+        "file": "src/mod.py",
+        "line": 2,
+        "column": 1,
+        "message": "By default the bodies of untyped functions are not checked",
+        "hint": None,
+        "code": "annotation-unchecked",
+        "severity": "note",
+    }
+    _fake_completed_process(monkeypatch, stdout=f"{json.dumps(note)}\n", returncode=1)
+
+    assert run_type_checker(MYPY_COMMAND) == []
 
 
 def test_mypy_parsing():
