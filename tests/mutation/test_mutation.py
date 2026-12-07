@@ -1161,9 +1161,13 @@ def member(
 '''
 
 
-def write_mutants_dir(directory: Path, source: str, *, write_line_spans: bool) -> Sequence[str]:
+def write_mutants_dir(
+    directory: Path, source: str, *, write_line_spans: bool, write_source_spans: bool = True
+) -> Sequence[str]:
     """Set up a project with a mutants directory the way `mutmut run` does, in the current directory.
 
+    :param write_source_spans: Whether to record where each mutant is in the source file. Meta
+        files written by mutmut before 3.9.0 don't have them.
     :return: The names of the mutants that were generated."""
     (directory / "pyproject.toml").write_text('[tool.mutmut]\nsource_paths = ["test.py"]\n')
     (directory / "test.py").write_text(source, encoding="utf-8")
@@ -1178,6 +1182,11 @@ def write_mutants_dir(directory: Path, source: str, *, write_line_spans: bool) -
     source_file_mutation_data = SourceFileMutationData(path="test.py")
     mutant_names = [get_mutant_name(Path("test.py"), name) for name in mutated_file.mutant_names]
     source_file_mutation_data.exit_code_by_key = dict.fromkeys(mutant_names)
+    if write_source_spans:
+        source_file_mutation_data.source_span_by_key = {
+            get_mutant_name(Path("test.py"), name): span
+            for name, span in mutated_file.source_span_by_mutant_name.items()
+        }
     source_file_mutation_data.save()
 
     return mutant_names
@@ -1243,6 +1252,7 @@ def size(n):
 """
 
 
+@pytest.mark.parametrize("write_source_spans", [True, False], ids=["with source spans", "without source spans"])
 @pytest.mark.parametrize("write_line_spans", [True, False], ids=["with index", "without index"])
 @pytest.mark.parametrize(
     ("mutant_name", "original_line", "mutated_line"),
@@ -1258,17 +1268,69 @@ def test_apply_mutant_only_changes_the_function_it_belongs_to(
     original_line: str,
     mutated_line: str,
     write_line_spans: bool,
+    write_source_spans: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """A method and a function, or the methods of two classes, can share a name without being mixed up."""
     monkeypatch.chdir(tmp_path)
-    mutant_names = write_mutants_dir(tmp_path, SAME_NAME_SOURCE, write_line_spans=write_line_spans)
+    mutant_names = write_mutants_dir(
+        tmp_path, SAME_NAME_SOURCE, write_line_spans=write_line_spans, write_source_spans=write_source_spans
+    )
     assert mutant_name in mutant_names
 
     apply_mutant(mutant_name)
 
     assert (tmp_path / "test.py").read_text() == SAME_NAME_SOURCE.replace(original_line, mutated_line)
+
+
+OVERLOAD_SOURCE = """\
+from typing import overload
+
+
+@overload
+def twice(value: int) -> int: ...
+@overload
+def twice(value: str) -> str: ...
+def twice(value: int | str) -> int | str:
+    return value * 2
+
+
+class Doubler:
+    @overload
+    def twice(self, value: int) -> int: ...
+    @overload
+    def twice(self, value: str) -> str: ...
+    def twice(self, value: int | str) -> int | str:
+        return value * 3
+"""
+
+
+@pytest.mark.parametrize("write_line_spans", [True, False], ids=["with index", "without index"])
+@pytest.mark.parametrize(
+    ("mutant_name", "original_line", "mutated_line"),
+    [
+        ("test.x_twice__mutmut_1", "return value * 2", "return value / 2"),
+        ("test.xǁDoublerǁtwice__mutmut_1", "return value * 3", "return value / 3"),
+    ],
+    ids=["top level function", "method"],
+)
+def test_apply_mutant_to_overloaded_function(
+    mutant_name: str,
+    original_line: str,
+    mutated_line: str,
+    write_line_spans: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The mutant replaces the implementation, not the first `@overload` stub with the same name."""
+    monkeypatch.chdir(tmp_path)
+    mutant_names = write_mutants_dir(tmp_path, OVERLOAD_SOURCE, write_line_spans=write_line_spans)
+    assert mutant_name in mutant_names
+
+    apply_mutant(mutant_name)
+
+    assert (tmp_path / "test.py").read_text() == OVERLOAD_SOURCE.replace(original_line, mutated_line)
 
 
 def test_from_future_still_first():
