@@ -137,6 +137,22 @@ def test_function_source_hash_changes_with_a_comment() -> None:
     assert before["xǁShapeǁcreate"].source_hash == after["xǁShapeǁcreate"].source_hash
 
 
+def test_function_source_hash_changes_with_an_edit_after_a_form_feed() -> None:
+    """A form feed line before a function does not shift the text its source hash covers.
+
+    ``str.splitlines`` breaks lines at a form feed, Python's parser does not. Counting lines
+    the first way would leave the last line of the function out of the hash, so an edit there
+    would keep stale line data.
+    """
+    source = "\x0c\n" + SOURCE
+    edited = source.replace("    return default\n", "    return value\n")
+
+    before = get_function_sources(source)
+    after = get_function_sources(edited)
+
+    assert before["x_classify"].source_hash != after["x_classify"].source_hash
+
+
 @pytest.mark.parametrize(
     ("span", "expected"),
     [

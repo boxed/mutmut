@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import sys
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -206,7 +207,7 @@ def get_function_sources(source: str) -> dict[str, FunctionSource]:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
-    lines = source.splitlines(keepends=True)
+    lines = io.StringIO(source, newline=None).readlines()
     function_sources: dict[str, FunctionSource] = {}
 
     def add_function(node: ast.FunctionDef | ast.AsyncFunctionDef, class_name: str | None) -> None:
