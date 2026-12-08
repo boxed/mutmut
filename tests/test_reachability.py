@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import sys
@@ -335,6 +336,50 @@ def test_recorder_records_lines_of_a_reloaded_function(source_file: Path) -> Non
 
     assert hits == {("pkg.mod.x_classify", 2), ("pkg.mod.x_classify", 6)}
     assert sys.monitoring.get_local_events(tool_id, reloaded.classify.__code__) == 0
+
+
+@requires_monitoring
+def test_recorder_records_the_lines_of_a_function_a_decorator_wrapped(source_file: Path) -> None:
+    """A wrapper made with functools.wraps, e.g. by a class decorator, has the lines of the function it wraps recorded.
+
+    A class decorator that wraps every method also wraps the ``__mutmut_orig`` copy, so the
+    recorder is handed the wrapper. Its own lines, relative to the wrapper's first line, would
+    be credited to the function, and a test would be dropped for a mutant on a line it ran.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_wraps")
+
+    @functools.wraps(module.classify)
+    def wrapper(*args: object) -> object:
+        return module.classify(*args)
+
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", wrapper)
+    wrapper("b")
+
+    assert recorder.take_hits() == {("pkg.mod.x_classify", 2), ("pkg.mod.x_classify", 6)}
+
+
+@requires_monitoring
+def test_recorder_records_nothing_for_a_wrapper_that_hides_its_function(source_file: Path) -> None:
+    """A callable whose code is not the function it is named after has no lines recorded, so its mutants get every test.
+
+    A wrapper that copies the name but not ``__wrapped__`` gives no way back to the function.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_hidden_wrapper")
+
+    def wrapper(*args: object) -> object:
+        return module.classify(*args)
+
+    wrapper.__name__ = module.classify.__name__
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", wrapper)
+    wrapper("b")
+
+    assert recorder.take_hits() == set()
 
 
 @requires_monitoring

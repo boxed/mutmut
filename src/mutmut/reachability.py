@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import io
 import sys
 from collections.abc import Callable
@@ -75,12 +76,19 @@ class LineRecorder:
         monitoring.register_callback(tool_id, monitoring.events.LINE, record_line)
 
     def track_function(self, function_key: str, orig_function: Callable[..., Any]) -> None:
-        """Start recording the lines that ``orig_function``, the original of ``function_key``, runs."""
+        """Start recording the lines that ``orig_function``, the original of ``function_key``, runs.
+
+        A decorator, e.g. a class decorator that wraps every method, may have replaced the
+        original with a wrapper: the function it wraps is followed through ``__wrapped__``. If
+        the code found is still not the function the callable is named after, nothing is
+        recorded, so its mutants get every test that calls it.
+        """
         if self._orig_by_function.get(function_key) is orig_function:
             return
         self._orig_by_function[function_key] = orig_function
-        code = getattr(getattr(orig_function, "__func__", orig_function), "__code__", None)
-        if code is None or id(code) in self._owner_by_code_id:
+        function = inspect.unwrap(getattr(orig_function, "__func__", orig_function))
+        code = getattr(function, "__code__", None)
+        if code is None or code.co_name != function.__name__ or id(code) in self._owner_by_code_id:
             return
         monitoring = get_monitoring()
         for nested_code in iterate_code_objects(code):
