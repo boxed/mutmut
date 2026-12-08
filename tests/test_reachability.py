@@ -164,7 +164,7 @@ def test_function_source_hash_changes_with_an_edit_after_a_form_feed() -> None:
     ],
 )
 def test_reach_lines_start_at_the_enclosing_statement(span: SourceSpan, expected: range | None) -> None:
-    """A test reaches a mutant by running any line from the start of the statement around it to its end.
+    """A test reaches a mutant by running any line from the start of the statement around it to the end of the mutant.
 
     Python reports no line event for the later lines of a multi-line constant tuple, so the
     element on line 5 is reached by running line 3. Mutants in the signature are not filtered.
@@ -312,6 +312,29 @@ def test_recorder_records_lines_relative_to_the_first_line(source_file: Path) ->
         ("pkg.mod.xǁShapeǁcreate", 4),
         ("pkg.mod.xǁShapeǁcreate", 5),
     }
+
+
+@requires_monitoring
+def test_recorder_records_lines_of_a_reloaded_function(source_file: Path) -> None:
+    """A function loaded again, e.g. by importlib.reload, has new code under the same key; its lines are recorded too.
+
+    A test that runs the function before and after the reload would otherwise be credited only
+    with the lines it ran before, and be dropped for a mutant it reaches after.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_reload")
+    reloaded = import_module_from_file(source_file, "pkg_mod_for_reload")
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", module.classify)
+    recorder.track_function("pkg.mod.x_classify", reloaded.classify)
+    reloaded.classify("b")
+    hits = recorder.take_hits()
+    tool_id = recorder._tool_id
+    stop_line_recorder()
+
+    assert hits == {("pkg.mod.x_classify", 2), ("pkg.mod.x_classify", 6)}
+    assert sys.monitoring.get_local_events(tool_id, reloaded.classify.__code__) == 0
 
 
 @requires_monitoring

@@ -57,18 +57,18 @@ class LineRecorder:
 
     def __init__(self, tool_id: int) -> None:
         self._tool_id = tool_id
-        self._owner_by_code: dict[CodeType, tuple[str, int]] = {}
-        self._tracked_functions: set[str] = set()
+        self._owner_by_code_id: dict[int, tuple[CodeType, str, int]] = {}
+        self._orig_by_function: dict[str, Callable[..., Any]] = {}
         self._hits: set[tuple[str, int]] = set()
         monitoring = get_monitoring()
         disable = monitoring.DISABLE
-        owner_by_code = self._owner_by_code
+        owner_by_code_id = self._owner_by_code_id
         hits = self._hits
 
         def record_line(code: CodeType, line_number: int) -> Any:
-            owner = owner_by_code.get(code)
+            owner = owner_by_code_id.get(id(code))
             if owner is not None:
-                function, first_line = owner
+                _, function, first_line = owner
                 hits.add((function, line_number - first_line))
             return disable
 
@@ -76,15 +76,15 @@ class LineRecorder:
 
     def track_function(self, function_key: str, orig_function: Callable[..., Any]) -> None:
         """Start recording the lines that ``orig_function``, the original of ``function_key``, runs."""
-        if function_key in self._tracked_functions:
+        if self._orig_by_function.get(function_key) is orig_function:
             return
-        self._tracked_functions.add(function_key)
+        self._orig_by_function[function_key] = orig_function
         code = getattr(getattr(orig_function, "__func__", orig_function), "__code__", None)
-        if code is None:
+        if code is None or id(code) in self._owner_by_code_id:
             return
         monitoring = get_monitoring()
         for nested_code in iterate_code_objects(code):
-            self._owner_by_code[nested_code] = (function_key, code.co_firstlineno)
+            self._owner_by_code_id[id(nested_code)] = (nested_code, function_key, code.co_firstlineno)
             monitoring.set_local_events(self._tool_id, nested_code, monitoring.events.LINE)
 
     def take_hits(self) -> set[tuple[str, int]]:
@@ -97,12 +97,12 @@ class LineRecorder:
     def stop(self) -> None:
         """Switch off every event this recorder switched on and give its tool id back."""
         monitoring = get_monitoring()
-        for code in self._owner_by_code:
+        for code, _, _ in self._owner_by_code_id.values():
             monitoring.set_local_events(self._tool_id, code, monitoring.events.NO_EVENTS)
         monitoring.register_callback(self._tool_id, monitoring.events.LINE, None)
         monitoring.free_tool_id(self._tool_id)
-        self._owner_by_code.clear()
-        self._tracked_functions.clear()
+        self._owner_by_code_id.clear()
+        self._orig_by_function.clear()
         self._hits.clear()
 
 
@@ -128,7 +128,7 @@ def start_line_recorder() -> LineRecorder | None:
     global _line_recorder
     # a recorder left over from an earlier stats run would hold on to its tool id
     stop_line_recorder()
-    monitoring = getattr(sys, "monitoring", None)
+    monitoring = get_monitoring()
     if monitoring is None:
         return None
     free_ids = [i for i in range(6) if i not in _RESERVED_TOOL_IDS and monitoring.get_tool(i) is None]
@@ -275,7 +275,9 @@ def drop_stale_line_data(function_sources: dict[str, FunctionSource]) -> None:
 
 
 def set_line_source_hashes(function_sources: dict[str, FunctionSource]) -> None:
-    """Mark the lines recorded for functions without a source hash as recorded for their current source."""
+    """Mark the lines recorded for functions without a source hash as recorded for their current source.
+
+    The lines recorded for such functions that are not in ``function_sources`` are forgotten."""
     lines_by_function = state().lines_by_function_and_test
     hashes = state().line_source_hash_by_function
     for function in list(lines_by_function):
@@ -306,7 +308,7 @@ def forget_line_data_of_modules(valid_modules: set[str]) -> None:
 def get_reach_lines(function_source: FunctionSource, span: SourceSpan) -> range | None:
     """The relative lines of which a test has to run one to reach the code in ``span``.
 
-    That is the lines from the start of the innermost statement around ``span`` to its end.
+    That is the lines from the start of the innermost statement around ``span`` to the end of ``span``.
     Python reports no line event for some lines, such as the later lines of a multi-line
     constant tuple, so the line of the mutated code alone could look unreached by every test.
     A compound statement contains its body, so for a mutant in, say, an ``if`` condition the
