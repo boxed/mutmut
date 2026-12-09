@@ -383,6 +383,28 @@ def test_recorder_records_nothing_for_a_wrapper_that_hides_its_function(source_f
 
 
 @requires_monitoring
+def test_recorder_records_nothing_for_a_wrapper_whose_wrapped_chain_loops(source_file: Path) -> None:
+    """A callable whose ``__wrapped__`` chain loops has no lines recorded, so its mutants get every test.
+
+    ``inspect.unwrap`` raises on the loop; the error must not escape into the test the stats run is running.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_looped_wrapper")
+
+    @functools.wraps(module.classify)
+    def wrapper(*args: object) -> object:
+        return module.classify(*args)
+
+    wrapper.__wrapped__ = wrapper
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", wrapper)
+    wrapper("b")
+
+    assert recorder.take_hits() == set()
+
+
+@requires_monitoring
 def test_recorded_lines_reach_a_mutant_in_a_constant_tuple(source_file: Path) -> None:
     """A test that runs a multi-line constant tuple reaches a mutant on its last element.
 
