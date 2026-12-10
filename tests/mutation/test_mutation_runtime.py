@@ -209,6 +209,31 @@ class Color(Enum):
     assert Color.from_name("green") == Color.GREEN
 
 
+def test_nested_class_runtime():
+    """Test that a mutant of a method of a nested class is activated at runtime."""
+    source = """
+class Outer:
+    class Inner:
+        def add(self, a, b):
+            return a + b
+""".strip()
+
+    mutated_file = mutate_file_contents("test.py", source)
+    mutated_code, mutant_names = mutated_file.code, mutated_file.mutant_names
+    assert mutant_names == ["xǁOuterǁInnerǁadd__mutmut_1"]
+
+    set_mutant_under_test("none")
+    namespace = {"__name__": "test_module"}
+    exec(mutated_code, namespace)
+    Inner = namespace["Outer"].Inner
+
+    assert Inner().add(5, 3) == 8
+
+    set_mutant_under_test("test_module." + mutant_names[0])
+
+    assert Inner().add(5, 3) == 2
+
+
 def test_regular_class_staticmethod_runtime():
     """Test that staticmethod mutation in regular classes works at runtime."""
     source = """

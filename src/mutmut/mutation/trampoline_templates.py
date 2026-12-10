@@ -15,10 +15,14 @@ def _mark_generated(code: str) -> str:
 
 
 def mangle_function_name(*, name: str, class_name: str | None) -> str:
+    """Mangle the name of a function, or of a method of `class_name`.
+
+    `class_name` of a method of a nested class is dotted (`Outer.Inner`), and the mangled name
+    separates each class with `CLASS_NAME_SEPARATOR` (`xǁOuterǁInnerǁmethod`)."""
     assert CLASS_NAME_SEPARATOR not in name
     if class_name:
         assert CLASS_NAME_SEPARATOR not in class_name
-        prefix = f"x{CLASS_NAME_SEPARATOR}{class_name}{CLASS_NAME_SEPARATOR}"
+        prefix = f"x{CLASS_NAME_SEPARATOR}{class_name.replace('.', CLASS_NAME_SEPARATOR)}{CLASS_NAME_SEPARATOR}"
     else:
         prefix = "x_"
     return f"{prefix}{name}"

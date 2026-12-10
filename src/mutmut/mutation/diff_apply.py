@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from collections.abc import Sequence
 from difflib import unified_diff
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import libcst as cst
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
+from mutmut.mutation.trampoline_templates import CLASS_NAME_SEPARATOR
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
 from mutmut.utils.format_utils import orig_function_and_class_names_from_key
@@ -25,33 +28,37 @@ def read_orig_module(path: Path | str) -> cst.Module:
         return cst.parse_module(f.read())
 
 
+def functions_and_methods(
+    body: Sequence[cst.CSTNode], class_name: str | None = None
+) -> Iterator[tuple[str | None, cst.FunctionDef]]:
+    """Yield each top-level function of `body`, and each method of its classes and of the classes nested in them.
+
+    :return: Tuples of (class name, function), where the class name of a method of a nested class
+        is joined by `CLASS_NAME_SEPARATOR` as in a mutant key (`OuterǁInner`)"""
+    for child in body:
+        if isinstance(child, cst.FunctionDef):
+            yield class_name, child
+        elif isinstance(child, cst.ClassDef) and isinstance(child.body, cst.IndentedBlock):
+            name = child.name.value if class_name is None else f"{class_name}{CLASS_NAME_SEPARATOR}{child.name.value}"
+            yield from functions_and_methods(child.body.body, name)
+
+
 def find_top_level_function_or_method(module: cst.Module, name: str) -> cst.FunctionDef | None:
     name = name.split(".")[-1]
-    for child in module.body:
-        if isinstance(child, cst.FunctionDef) and child.name.value == name:
-            return child
-        if isinstance(child, cst.ClassDef) and isinstance(child.body, cst.IndentedBlock):
-            for method in child.body.body:
-                if isinstance(method, cst.FunctionDef) and method.name.value == name:
-                    return method
+    for _, function in functions_and_methods(module.body):
+        if function.name.value == name:
+            return function
 
     return None
 
 
 def find_function(module: cst.Module, name: str, class_name: str | None) -> cst.FunctionDef | None:
-    """Find the top-level function `name`, or the method `name` of the top-level class `class_name`."""
-    for child in module.body:
-        if class_name is None and isinstance(child, cst.FunctionDef) and child.name.value == name:
-            return child
-        if (
-            class_name is not None
-            and isinstance(child, cst.ClassDef)
-            and child.name.value == class_name
-            and isinstance(child.body, cst.IndentedBlock)
-        ):
-            for method in child.body.body:
-                if isinstance(method, cst.FunctionDef) and method.name.value == name:
-                    return method
+    """Find the top-level function `name`, or the method `name` of the class `class_name`.
+
+    `class_name` of a nested class is joined by `CLASS_NAME_SEPARATOR` as in a mutant key (`OuterǁInner`)."""
+    for function_class_name, function in functions_and_methods(module.body):
+        if function_class_name == class_name and function.name.value == name:
+            return function
 
     return None
 
