@@ -186,12 +186,20 @@ class OuterFunctionProvider(cst.BatchableMetadataProvider[cst.CSTNode | None]):
                 # mark all nodes inside the function to belong to this function
                 child.visit(OuterFunctionVisitor(self, child))
             elif isinstance(child, cst.ClassDef) and isinstance(child.body, cst.IndentedBlock):
-                for method in child.body.body:
-                    # mark all nodes inside the class method to belong to this method
-                    method.visit(OuterFunctionVisitor(self, method))
+                self._visit_class(child)
 
         # no need to recurse, we already visited all function and class method children
         return False
+
+    def _visit_class(self, node: cst.ClassDef) -> None:
+        assert isinstance(node.body, cst.IndentedBlock)
+        for method in node.body.body:
+            if isinstance(method, cst.ClassDef) and isinstance(method.body, cst.IndentedBlock):
+                # the methods of a nested class are top-level functions of their own
+                self._visit_class(method)
+            else:
+                # mark all nodes inside the class method to belong to this method
+                method.visit(OuterFunctionVisitor(self, method))
 
 
 class OuterFunctionVisitor(cst.CSTVisitor):
@@ -560,6 +568,47 @@ def combine_mutations_to_source(
 
     mutations_within_function = group_by_top_level_node(mutations)
 
+    def mutate_class(
+        cls: cst.ClassDef, class_name: str
+    ) -> tuple[list[MODULE_STATEMENT], cst.ClassDef, list[MODULE_STATEMENT]]:
+        """Add trampolines to the methods of `cls` and of the classes nested in it.
+
+        The mutant dicts are module globals, so the top-level class is preceded by their declarations
+        and followed by their assignments, where `class_name` (dotted for a nested class) resolves.
+
+        :return: A tuple of (mutant_dict_declaration_nodes, mutated class, mutant_dict_assignment_nodes)"""
+        if not isinstance(cls.body, cst.IndentedBlock):
+            # we don't mutate single-line classes, e.g. `class A: a = 1; b = 2`
+            return [], cls, []
+
+        pre_class_nodes: list[MODULE_STATEMENT] = []
+        post_class_nodes: list[MODULE_STATEMENT] = []
+        mutated_body: list[cst.BaseStatement] = []
+        for method in cls.body.body:
+            if isinstance(method, cst.ClassDef):
+                nested_pre_class_nodes, nested_class, nested_post_class_nodes = mutate_class(
+                    method, f"{class_name}.{method.name.value}"
+                )
+                pre_class_nodes.extend(nested_pre_class_nodes)
+                mutated_body.append(nested_class)
+                post_class_nodes.extend(nested_post_class_nodes)
+                continue
+
+            method_mutants = mutations_within_function.get(method)
+            if not isinstance(method, cst.FunctionDef) or not method_mutants:
+                mutated_body.append(method)
+                continue
+
+            empty_dict_nodes, nodes, mutant_dict_assignment_nodes, mutant_names = function_trampoline_arrangement(
+                method, method_mutants, class_name=class_name
+            )
+            pre_class_nodes.extend(empty_dict_nodes)
+            mutated_body.extend(nodes)
+            post_class_nodes.extend(mutant_dict_assignment_nodes)
+            add_mutant_names(mutant_names, method_mutants)
+
+        return pre_class_nodes, cls.with_changes(body=cls.body.with_changes(body=mutated_body)), post_class_nodes
+
     # We now iterate through all top-level nodes.
     # If they are a function or class method, we mutate and add trampolines.
     # Else we keep the original node without modifications.
@@ -578,31 +627,10 @@ def combine_mutations_to_source(
             result.extend(mutant_dict_assignment_nodes)
             add_mutant_names(mutant_names, func_mutants)
         elif isinstance(statement, cst.ClassDef):
-            cls = statement
-            if not isinstance(cls.body, cst.IndentedBlock):
-                # we don't mutate single-line classes, e.g. `class A: a = 1; b = 2`
-                result.append(cls)
-            else:
-                pre_class_nodes: list[MODULE_STATEMENT] = []
-                post_class_nodes: list[MODULE_STATEMENT] = []
-                mutated_body = []
-                for method in cls.body.body:
-                    method_mutants = mutations_within_function.get(method)
-                    if not isinstance(method, cst.FunctionDef) or not method_mutants:
-                        mutated_body.append(method)
-                        continue
-
-                    empty_dict_nodes, nodes, mutant_dict_assignment_nodes, mutant_names = (
-                        function_trampoline_arrangement(method, method_mutants, class_name=cls.name.value)
-                    )
-                    pre_class_nodes.extend(empty_dict_nodes)
-                    mutated_body.extend(nodes)
-                    post_class_nodes.extend(mutant_dict_assignment_nodes)
-                    add_mutant_names(mutant_names, method_mutants)
-
-                result.extend(pre_class_nodes)
-                result.append(cls.with_changes(body=cls.body.with_changes(body=mutated_body)))
-                result.extend(post_class_nodes)
+            pre_class_nodes, mutated_class, post_class_nodes = mutate_class(statement, statement.name.value)
+            result.extend(pre_class_nodes)
+            result.append(mutated_class)
+            result.extend(post_class_nodes)
         else:
             result.append(statement)
 
@@ -647,7 +675,7 @@ def render_and_collect_line_spans(module: cst.Module) -> tuple[str, dict[str, Li
 
 def collect_line_spans(
     module: cst.Module,
-    statement: MODULE_STATEMENT,
+    statement: cst.BaseStatement,
     part: str,
     *,
     start_line: int,
@@ -665,7 +693,7 @@ def collect_line_spans(
         return
 
     body = statement.body
-    if not any(isinstance(child, cst.FunctionDef) and is_mutated_method_name(child.name.value) for child in body.body):
+    if not has_mutated_method(statement):
         # nothing was mutated in this class, so there is no need to render its methods
         return
 
@@ -675,9 +703,18 @@ def collect_line_spans(
 
     line = start_line + header_line_count
     for child, child_part in zip(body.body, child_parts, strict=True):
-        if isinstance(child, cst.FunctionDef) and is_mutated_method_name(child.name.value):
-            line_spans[child.name.value] = LineSpan(line, line + child_part.count("\n") - 1)
+        # a method, or a nested class with methods of its own
+        collect_line_spans(module, child, child_part, start_line=line, line_spans=line_spans)
         line += child_part.count("\n")
+
+
+def has_mutated_method(cls: cst.ClassDef) -> bool:
+    """Does `cls`, or a class nested in it, have a method generated for a mutant?"""
+    return isinstance(cls.body, cst.IndentedBlock) and any(
+        (isinstance(child, cst.FunctionDef) and is_mutated_method_name(child.name.value))
+        or (isinstance(child, cst.ClassDef) and has_mutated_method(child))
+        for child in cls.body.body
+    )
 
 
 def function_trampoline_arrangement(
