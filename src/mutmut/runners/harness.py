@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from coverage import Coverage
 
     from mutmut.configuration import Config
+    from mutmut.runners.import_failure import ImportFailureCollector
 
 
 class CollectTestsFailedException(Exception):
@@ -243,8 +244,24 @@ class PytestRunner(TestRunner):
             stop_line_recorder()
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
+        import_failure: ImportFailureCollector | None = None
+        plugins = []
+        if mutant_name is not None:
+            from mutmut.runners.import_failure import ImportFailureCollector
+
+            import_failure = ImportFailureCollector()
+            plugins = [import_failure]
+
         with change_cwd(get_mutants_dir()):
-            return int(self.execute_pytest(self._pytest_args_regular_run(tests)))
+            try:
+                exit_code = int(self.execute_pytest(self._pytest_args_regular_run(tests), plugins=plugins))
+            except BadTestExecutionCommandsException:
+                if import_failure is not None and import_failure.import_failed:
+                    return 1
+                raise
+        if import_failure is not None and import_failure.import_failed:
+            return 1
+        return exit_code
 
     def run_clean_tests(self, *, tests: Iterable[str]) -> int:
         with change_cwd(get_mutants_dir()):
