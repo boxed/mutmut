@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
+from collections.abc import Sequence
 from difflib import unified_diff
 from pathlib import Path
 
@@ -106,19 +109,33 @@ def read_functions_from_index(mutant_name: str, path: Path | str) -> tuple[cst.F
     if line_spans is None:
         return None
 
-    orig_name, generated_mutant_name = generated_function_names(mutant_name)
     try:
-        sources = line_spans.read_function_sources([orig_name, generated_mutant_name])
+        sources = line_spans.read_function_sources(generated_function_names(mutant_name))
     except (KeyError, ValueError):
         # the index is incomplete or malformed, so fall back to parsing the file
         return None
 
+    return function_pair_from_sources(mutant_name, *sources)
+
+
+def function_pair_from_sources(
+    mutant_name: str,
+    orig_source: str,
+    mutant_source: str,
+    *,
+    parse: Callable[..., cst.FunctionDef | None] | None = None,
+) -> tuple[cst.FunctionDef, cst.FunctionDef] | None:
+    """Parse the unmutated copy and the mutant of a function, read out of a mutated file with the line span index.
+
+    :param parse: Used instead of `parse_generated_function`, e.g. to cache the parse of an unmutated
+        copy that many mutants share.
+    :return: A tuple of (unmutated function, mutated function), both named after the function they
+        were generated from, or None if the sources are not the functions the index promised."""
+    parse = parse or parse_generated_function
+    orig_name, generated_mutant_name = generated_function_names(mutant_name)
     orig_function_name, class_name = orig_function_and_class_names_from_key(mutant_name)
-    orig_source, mutant_source = sources
-    orig_function = parse_generated_function(orig_source, name=orig_name, is_method=class_name is not None)
-    mutant_function = parse_generated_function(
-        mutant_source, name=generated_mutant_name, is_method=class_name is not None
-    )
+    orig_function = parse(orig_source, name=orig_name, is_method=class_name is not None)
+    mutant_function = parse(mutant_source, name=generated_mutant_name, is_method=class_name is not None)
     if orig_function is None or mutant_function is None:
         # the index does not match the mutated file, so fall back to parsing the file
         return None
@@ -167,7 +184,11 @@ def get_diff_for_mutant(
         module = read_mutants_module(path) if source is None else cst.parse_module(source)
         functions = (read_original_function(module, mutant_name), read_mutant_function(module, mutant_name))
 
-    orig_code, mutant_code = (cst.Module([function]).code.strip() for function in functions)
+    return diff_functions(*functions, path=path)
+
+
+def diff_functions(orig: cst.FunctionDef, mutant: cst.FunctionDef, *, path: Path | str) -> str:
+    orig_code, mutant_code = (cst.Module([function]).code.strip() for function in (orig, mutant))
 
     path_str = str(path)
     return "\n".join(
@@ -178,6 +199,60 @@ def get_diff_for_mutant(
             )
         ]
     )
+
+
+def get_diffs_for_mutants(mutant_names: Sequence[str], path: Path | str) -> dict[str, str | Exception]:
+    """Get the diffs of many mutants of one source file, reading the mutated file only once.
+
+    Calling `get_diff_for_mutant` for each mutant loads the line span index and reads the
+    mutated file again for every mutant, which is slow for a file with many mutants.
+
+    :return: The diff of each mutant, or the error that kept it from being read."""
+    result: dict[str, str | Exception] = {}
+    remaining = list(dict.fromkeys(mutant_names))
+
+    line_spans = MutantLineSpans.load(path)
+    if line_spans is not None:
+        names_by_mutant = {name: generated_function_names(name) for name in remaining}
+        # functions missing from an incomplete index fall back to parsing the file, the others don't
+        function_names = [
+            name
+            for name in dict.fromkeys(n for names in names_by_mutant.values() for n in names)
+            if name in line_spans.span_by_function_name
+        ]
+        try:
+            sources = dict(zip(function_names, line_spans.read_function_sources(function_names), strict=True))
+        except (ValueError, OSError):
+            # the index is malformed, or the mutated file can't be read: the fallback below says which
+            sources = {}
+
+        # mutants of the same function share its unmutated copy, so parse that only once
+        parse = functools.cache(parse_generated_function)
+        for mutant_name, (orig_name, generated_mutant_name) in names_by_mutant.items():
+            if orig_name not in sources or generated_mutant_name not in sources:
+                continue
+            functions = function_pair_from_sources(
+                mutant_name, sources[orig_name], sources[generated_mutant_name], parse=parse
+            )
+            if functions is not None:
+                result[mutant_name] = diff_functions(*functions, path=path)
+        remaining = [name for name in remaining if name not in result]
+
+    if remaining:
+        try:
+            module = read_mutants_module(path)
+        except (OSError, UnicodeDecodeError, cst.ParserSyntaxError) as e:
+            result.update(dict.fromkeys(remaining, e))
+            return result
+        for mutant_name in remaining:
+            try:
+                result[mutant_name] = diff_functions(
+                    read_original_function(module, mutant_name), read_mutant_function(module, mutant_name), path=path
+                )
+            except FileNotFoundError as e:
+                result[mutant_name] = e
+
+    return result
 
 
 def apply_mutant(mutant_name: str) -> None:

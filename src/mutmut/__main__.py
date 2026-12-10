@@ -71,6 +71,7 @@ from mutmut.stats import print_stats
 from mutmut.stats import save_stats
 from mutmut.stats import status_by_exit_code
 from mutmut.ui.browse import run_result_browser
+from mutmut.ui.html_report import write_html_report
 from mutmut.ui.terminal import print_status
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
@@ -1392,6 +1393,30 @@ def results(all: bool) -> None:
             if status == "killed" and not all:
                 continue
             print(f"    {k}: {status}")
+
+
+@cli.command()
+@click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--output",
+    default="html",
+    show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory to write the report to.",
+)
+@click.option("--show-killed", is_flag=True, default=False, help="Include mutants killed by tests and type checker.")
+def export_html(paths: tuple[Path, ...], output: Path, show_killed: bool) -> None:
+    """Write a static HTML report of the results of the last run, with one page per source file.
+
+    PATHS are the source files, or directories of source files, to report on. The default is all of them."""
+    reports = write_html_report(output, show_killed=show_killed, selected=paths)
+    if not reports and paths:
+        raise click.ClickException(f"No mutation results for {', '.join(str(p) for p in paths)}")
+    if not reports:
+        print('No previous mutation data found. Run "mutmut run" first.')
+        return
+    files = "file" if len(reports) == 1 else "files"
+    print(f"Saved HTML report for {len(reports)} {files} to {output / 'index.html'}")
 
 
 @cli.command()
