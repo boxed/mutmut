@@ -883,6 +883,14 @@ def collect_or_load_stats(
 ) -> None:
     did_load = load_stats()
 
+    # Only `run` generates mutants, so only `run` knows the hashes of the functions on
+    # disk. For a command that just reads the cache the stored hashes are still the truth:
+    # without this, every function looks like it belongs to a module that no longer exists
+    # and `_cleanup_stale_stats` deletes the whole test-to-function map, which `save_stats`
+    # below then persists.
+    if not state().current_function_hashes:
+        state().current_function_hashes = dict(state().old_function_hashes)
+
     force_full = False
     if did_load and apply_config_invalidation:
         force_full = _apply_config_change_invalidation(mutants_caught_by_type_checker or {})
