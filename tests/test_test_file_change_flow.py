@@ -1,4 +1,5 @@
-"""collect_or_load_stats end to end: an edited test file between two runs (#635)."""
+"""collect_or_load_stats end to end: an edited test file between two runs (#635), and a
+reporting command that loads the cache without generating mutants."""
 
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,6 +12,7 @@ from mutmut.mutation.data import SourceFileMutationData
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.state import reset_state
 from mutmut.state import state
+from mutmut.stats import load_stats
 from mutmut.stats import save_stats
 from mutmut.workers.isolation import MutantRunner
 
@@ -71,6 +73,15 @@ def _incremental_run() -> Mock:
     return runner
 
 
+def _reporting_run() -> Mock:
+    """Load the cache the way `print-time-estimates` does: no mutant generation, so no hashes."""
+    reset_state()
+    runner = Mock(spec=MutantRunner)
+    runner.list_all_tests.return_value = ListAllTestsResult(ids={TEST_FOO, TEST_BAR})
+    collect_or_load_stats(runner)
+    return runner
+
+
 def _results() -> dict[str, int | None]:
     data = SourceFileMutationData(path=Path("src/mymod.py"))
     data.load()
@@ -99,3 +110,18 @@ def test_edited_test_file_is_recollected_and_its_verdicts_reset():
     runner = _incremental_run()
 
     runner.collect_stats.assert_not_called()
+
+
+@pytest.mark.usefixtures("project")
+def test_reporting_command_keeps_the_cache_it_reads():
+    runner = _reporting_run()
+
+    runner.collect_stats.assert_not_called()
+    assert state().tests_by_mangled_function_name[FOO] == {TEST_FOO}
+    assert state().tests_by_mangled_function_name[BAR] == {TEST_BAR}
+
+    # and the file it wrote still has them, so the next `mutmut run` sees the mapping
+    reset_state()
+    assert load_stats()
+    assert state().tests_by_mangled_function_name[FOO] == {TEST_FOO}
+    assert state().old_function_hashes == FUNCTION_HASHES
