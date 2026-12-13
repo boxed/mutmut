@@ -315,7 +315,12 @@ def mutated_module(source: str) -> str:
         ("1j", "2j"),
         ("1.0j", "2j"),
         ("0o1", "2"),
-        ("1.0e10", "10000000001.0"),
+        ("1.0e10", "20000000000.0"),
+        # one is not a visible step for these, so adding it would make a mutant
+        # identical to the original, which no test can kill (#238)
+        ("1e16", "2e+16"),
+        ("1.1e-16", "2.2e-16"),
+        ("1e16j", "2e+16j"),
         # too large for a float, so they evaluate to inf, which has no literal form
         ("1e999", []),
         ("1e999j", []),
