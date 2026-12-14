@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -84,7 +85,7 @@ def get_lines_ignored_by_pattern(source: str) -> set[int]:
     matching_lines = set()
     for pattern in config().do_not_mutate_patterns:
         compiled_pattern = re.compile(pattern)
-        for i, line in enumerate(source.splitlines()):
+        for i, line in enumerate(io.StringIO(source, newline=None).read().split("\n")):
             if compiled_pattern.search(line):
                 matching_lines.add(i + 1)
 
