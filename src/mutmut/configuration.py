@@ -18,14 +18,18 @@ from os.path import isfile
 from pathlib import Path
 from typing import Any
 
-from mutmut.mutation.mutators import mutation_type_names
-
 
 def _mutation_type_matches(configured_type: str, mutation_type: str) -> bool:
     return mutation_type == configured_type or mutation_type.startswith(f"{configured_type}.")
 
 
 def _validate_mutation_types(configured_types: list[str]) -> None:
+    if not configured_types:
+        return
+    # Imported here: mutators imports libcst, and every process that runs a mutant loads
+    # this module. Under process_isolation = "spawn" each of them would pay for libcst.
+    from mutmut.mutation.mutators import mutation_type_names
+
     invalid_types = [
         configured_type
         for configured_type in configured_types

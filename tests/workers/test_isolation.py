@@ -3,6 +3,7 @@
 import gc
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -496,6 +497,26 @@ def test_crashes_the_interpreter():
     def test_waiting_with_nothing_running_raises(self, runner):
         with pytest.raises(ChildProcessError):
             runner.wait_for_result()
+
+    def test_submit_does_not_wait_for_the_worker_to_read_its_job(self, runner, monkeypatch):
+        """A job larger than the pipe buffer must not block the coordinator until the worker reads it."""
+        monkeypatch.setattr(
+            runner,
+            "_start_worker",
+            lambda: subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE, encoding="utf-8"
+            ),
+        )
+        tests = [f"tests/test_sample.py::test_{i}" for i in range(5000)]  # About 150 KB of JSON.
+        start = time.monotonic()
+        runner.submit("mod.x_foo__mutmut_1", tests, cpu_time_limit=1, estimated_time=0.0)
+        assert time.monotonic() - start < 10
+
+    def test_a_job_larger_than_the_pipe_buffer_reaches_the_worker(self, runner):
+        runner.submit(
+            "mod.x_foo__mutmut_1", ["tests/test_sample.py::test_passes"] * 5000, cpu_time_limit=1, estimated_time=0.0
+        )
+        assert runner.wait_for_result().exit_code == 0
 
     def test_runs_no_more_than_max_workers_at_once(self, runner):
         for i in (1, 2):

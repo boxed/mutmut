@@ -325,13 +325,25 @@ def write_all_mutants_to_file(*, out: TextIOBase, source: str, filename: Path) -
     return mutated_file
 
 
+PYTEST_EXIT_INTERNAL_ERROR = 3
+PYTEST_EXIT_NO_TESTS_COLLECTED = 5
+
+
 def run_forced_fail_test(runner: MutantRunner) -> None:
     set_mutant_under_test("fail")
     with CatchOutput(spinner_title="Running forced fail test") as catcher:
         try:
-            if runner.run_forced_fail() == 0:
+            exit_code = runner.run_forced_fail()
+            if exit_code == 0:
                 catcher.dump_output()
                 print("FAILED: Unable to force test failures")
+                raise SystemExit(1)
+            if exit_code in (PYTEST_EXIT_INTERNAL_ERROR, PYTEST_EXIT_NO_TESTS_COLLECTED):
+                # No test could run, so the control proves nothing. Exit codes 1 (tests failed) and
+                # 2 (interrupted) are accepted: with the forced fail enabled, a test module that calls
+                # mutated code while it is imported fails collection, which pytest reports as code 2.
+                catcher.dump_output()
+                print(f"FAILED: Forced fail test could not run the tests (exit code {exit_code})")
                 raise SystemExit(1)
         except MutmutProgrammaticFailException:
             pass
@@ -882,6 +894,14 @@ def collect_or_load_stats(
     invalidate_stale_callers: bool = True,
 ) -> None:
     did_load = load_stats()
+
+    # Only `run` generates mutants, so only `run` knows the hashes of the functions on
+    # disk. For a command that just reads the cache the stored hashes are still the truth:
+    # without this, every function looks like it belongs to a module that no longer exists
+    # and `_cleanup_stale_stats` deletes the whole test-to-function map, which `save_stats`
+    # below then persists.
+    if not state().current_function_hashes:
+        state().current_function_hashes = dict(state().old_function_hashes)
 
     force_full = False
     if did_load and apply_config_invalidation:
