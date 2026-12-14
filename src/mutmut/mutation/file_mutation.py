@@ -341,9 +341,10 @@ class MutationVisitor(cst.CSTVisitor):
         # mutated (decorator nodes are skipped below).
         # Still skipped: decorators that define SEVERAL functions under one name, whose copies would collide,
         # and caching decorators -- a cache on the trampoline answers every mutant from what the parent
-        # process computed before forking, so the mutants would never run (false survivors).
+        # process computed before forking, so the mutants would never run (false survivors), and
+        # compiling decorators (numba, torch.jit), which would compile the trampoline.
         if isinstance(node, cst.FunctionDef) and any(
-            _defines_a_namesake(d.decorator) or _decorator_name(d.decorator) in _CACHING_DECORATORS
+            _defines_a_namesake(d.decorator) or _decorator_name(d.decorator) in _SKIPPED_DECORATORS
             for d in node.decorators
         ):
             return True
@@ -364,6 +365,12 @@ _NAMESAKE_ATTRIBUTES = frozenset({"setter", "getter", "deleter", "register"})
 
 #: Decorators that memoise the decorated function's results.
 _CACHING_DECORATORS = frozenset({"cache", "lru_cache", "cached_property"})
+
+#: Decorators that compile the decorated function (numba, torch.jit), so they would compile the
+#: trampoline: its dispatch through the mutant dict can't be compiled.
+_COMPILING_DECORATORS = frozenset({"jit", "njit", "vectorize", "guvectorize", "cfunc", "stencil", "script"})
+
+_SKIPPED_DECORATORS = _CACHING_DECORATORS | _COMPILING_DECORATORS
 
 #: Decorators that decide how a function binds in its class; the copies need them to be called alike.
 BINDING_DECORATORS = frozenset({"staticmethod", "classmethod"})

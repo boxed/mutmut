@@ -5,6 +5,7 @@ via mutate_file_contents and then exec() it to verify runtime behavior.
 """
 
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.trampoline import set_mutant_under_test
 
 
 def test_enum_mutation_runtime_execution(monkeypatch):
@@ -202,7 +203,7 @@ def _load(source, monkeypatch, mutant_of=None):
     of_it = [m for m in mutated_file.mutant_names if mutant_of is not None and f"{mutant_of}__mutmut_" in m]
     name = "test_module." + of_it[0] if of_it else "none"
     assert (mutant_of is None) or of_it, f"no mutant of {mutant_of}"
-    monkeypatch.setenv("MUTANT_UNDER_TEST", name)
+    set_mutant_under_test(name)
     namespace = {"__name__": "test_module"}
     exec(mutated_file.code, namespace)
     return namespace, mutated_file.mutant_names

@@ -1290,6 +1290,20 @@ class A:
     assert mutants_for_source(source) == []
 
 
+@pytest.mark.parametrize(
+    "decorator", ["@njit", "@numba.jit(nopython=True)", "@vectorize(['float64(float64)'])", "@torch.jit.script"]
+)
+def test_a_compiling_decorator_is_not_mutated(decorator):
+    # It would compile the trampoline, whose dispatch through the mutant dict can't be compiled
+    source = f"""
+{decorator}
+def x(value):
+    return value + 1
+""".strip()
+
+    assert mutants_for_source(source) == []
+
+
 @pytest.mark.parametrize("decorator", ["@cache", "@functools.cache", "@lru_cache(maxsize=2)", "@cached_property"])
 def test_a_caching_decorator_is_not_mutated(decorator):
     # A cache on the trampoline answers every mutant from what the parent process computed
