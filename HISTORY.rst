@@ -6,21 +6,26 @@ Unreleased
 
 * Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
 * Add ``mutmut export-html``, which writes a static HTML report of the last run with one page per source file: the source with the lines that have mutants highlighted, and the diff of each mutant under the line it changes. Pass files or directories to report on only those (`#193`)
-* Fix a mutant that makes a test module or a ``conftest.py`` fail to import reported as suspicious under ``spawn`` or ``forkserver`` without collection warmup, instead of killed (`#679`)
-
 * Faster start of each mutant's process with ``process_isolation = "spawn"``, the default on Windows: mutated code and the worker no longer import libcst, which only generating mutants needs. That takes about 0.3 s off every worker start (`#694`)
 * Run only the tests that reach the line a mutant changes. On Python 3.12 and later the stats run records with ``sys.monitoring`` which lines of each mutated function every test runs. A mutant then gets only the tests that ran the statement it changes, and a mutant on a line that no test runs is reported as "no tests" without running anything. The line data of a function is only used while its source is the same as in the stats run; older Pythons keep the mapping per function
-
+* Faster ``process_isolation = "spawn"``, the default on Windows: each worker gets its job from a background thread. A job larger than the pipe buffer (4 KiB on Windows) blocked mutmut until the new worker had imported pytest, so few workers ran at once (`#693`)
+* Also mutate the methods of nested classes (`#682`)
+* Mutate decorated functions. The decorators stay on the trampoline only, so they run once as without mutmut, and their arguments are not mutated. Still skipped: ``@overload``, ``.setter``/``.getter``/``.deleter`` and ``.register``, which define several functions under one name, caching decorators (``cache``, ``lru_cache``, ``cached_property``), and decorators that compile the function (numba's ``jit``/``njit``/``vectorize``, ``torch.jit.script``) (`#387`, `#623`)
+* Mutate floats below 1e-5 or above 1e5 by doubling them instead of adding one, which gave a mutant identical to the original for literals like ``1e16`` (`#238`, `#690`)
+* Stop with an error when the forced fail check can't run any test (a pytest internal error, or no tests collected) instead of going on as if it had passed (`#647`, `#649`)
+* Stop with an error when the type checker fails to run (an unknown flag, a crash) instead of reading its empty output as no type errors (`#669`)
+* Fix a mutant that makes a test module or a ``conftest.py`` fail to import reported as suspicious under ``spawn`` or ``forkserver`` without collection warmup, instead of killed (`#679`)
 * Fix the line data of a function being reused after its source changed when a form feed, or another character that ``str.splitlines`` treats as a line break and Python does not, stands above it, which could leave out the test that kills a mutant. ``do_not_mutate_patterns`` also matched the wrong lines after such a character
 * Fix a function whose module a test reloads having no lines recorded after the reload, so the test could be left out for a mutant on a line it ran only after the reload
 * Fix the lines of a method recorded from a wrapper when a class decorator wraps the methods with ``functools.wraps``, so the test that kills a mutant could be left out and a test that never reaches its line kept. A wrapper that takes the name of the function it wraps but not its ``__wrapped__``, or whose ``__wrapped__`` chain loops, has no lines recorded, and its mutants get every test that calls it
 * Fix ``process_isolation = "forkserver"`` storing a duration of 0 for every mutant, so ``mutmut browse`` showed no times
 * Fix the wall-clock timeout sending ``SIGXCPU`` to a pid after its worker had exited, when the OS may have given that pid to another process. One refused signal (``PermissionError``) also stopped every later wall-clock timeout of the run (`#670`)
-* Faster ``process_isolation = "spawn"``, the default on Windows: each worker gets its job from a background thread. A job larger than the pipe buffer (4 KiB on Windows) blocked mutmut until the new worker had imported pytest, so few workers ran at once (`#693`)
 * Fix ``__defaults__`` and ``__kwdefaults__`` of mutated functions being ``None`` since 3.6.0 (`#691`)
 * Fix test files deleted from the project still running from the mutants directory (`#636`)
-
-* Also mutate the methods of nested classes (`#682`)
+* Fix ``mutmut print-time-estimates`` deleting the map of which tests cover which functions from the stats cache (`#689`)
+* Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
+* Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
+* Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)
 
 3.10.0
 ~~~~~~
