@@ -9,6 +9,7 @@ Unreleased
 * Fix ``process_isolation = "forkserver"`` storing a duration of 0 for every mutant, so ``mutmut browse`` showed no times
 * Faster ``process_isolation = "spawn"``, the default on Windows: each worker gets its job from a background thread. A job larger than the pipe buffer (4 KiB on Windows) blocked mutmut until the new worker had imported pytest, so few workers ran at once (`#693`)
 * Fix ``__defaults__`` and ``__kwdefaults__`` of mutated functions being ``None`` since 3.6.0 (`#691`)
+* Fix test files deleted from the project still running from the mutants directory (`#636`)
 
 3.10.0
 ~~~~~~

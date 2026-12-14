@@ -79,7 +79,10 @@ def copy_also_copy_files() -> None:
             shutil.copy2(path, destination)
         else:
             shutil.copytree(path, destination, dirs_exist_ok=True)
-            remove_files_missing_from_source(path, destination)
+            # An entry like `../shared` is copied to `mutants/../shared`, which is in the project, not
+            # in mutants_dir: the files there that are not in the source are the project's own.
+            if destination.resolve().is_relative_to(mutants_dir.resolve()):
+                remove_files_missing_from_source(path, destination)
 
 
 def _overlaps_source_paths(path: Path) -> bool:

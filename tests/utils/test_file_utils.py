@@ -67,3 +67,25 @@ def test_also_copy_overlapping_a_source_path_is_not_pruned(project):
     copy_also_copy_files()
 
     assert generated.exists()
+
+
+def test_copy_outside_mutants_dir_is_not_pruned(tmp_path, monkeypatch):
+    """`../shared` is copied to `mutants/../shared`, which is in the project, not in mutants/.
+
+    The files there that are not in `../shared` are the project's own, so none may be removed."""
+    project_dir = tmp_path / "project"
+    (project_dir / "mutants").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "helper.py").write_text("x = 1\n")
+    (project_dir / "shared").mkdir()
+    own_file = project_dir / "shared" / "own.py"
+    own_file.write_text("y = 2\n")
+    monkeypatch.chdir(project_dir)
+    cfg = SimpleNamespace(also_copy=[Path("../shared")], source_paths=[Path("src")])
+    monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
+    monkeypatch.setattr(mutmut.utils.file_utils, "get_mutants_dir", lambda: Path("mutants"))
+
+    copy_also_copy_files()
+
+    assert own_file.read_text() == "y = 2\n"
+    assert (project_dir / "shared" / "helper.py").exists()
