@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from pathlib import Path
 
@@ -417,6 +418,16 @@ disable_mutation_types = ["string.typo"]
 
         with pytest.raises(ValueError, match=r"Unknown mutation type\(s\): string\.typo"):
             _load_config()
+
+    def test_mutant_processes_do_not_import_libcst(self, in_tmp_dir: Path):
+        """Under process_isolation = "spawn" every mutant starts a new process, which imports these modules."""
+        (in_tmp_dir / "src").mkdir()
+        code = (
+            "import sys, mutmut.mutation.trampoline, mutmut.workers.spawn_worker, mutmut.configuration as c;"
+            " c.config(); print(sorted(m for m in sys.modules if m.split('.')[0] == 'libcst'))"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "[]"
 
     def test_also_copy_includes_defaults(self, in_tmp_dir: Path):
         (in_tmp_dir / "src").mkdir()
