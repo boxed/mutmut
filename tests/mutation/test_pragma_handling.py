@@ -624,6 +624,13 @@ def foo():
         ignored_code = _parse_ignored_code("test.py", source)
         assert ignored_code.ignore_pattern_lines == {3}
 
+    def test_do_not_mutate_pattern_after_a_form_feed(self, patch_config):
+        """A form feed line does not shift the line a pattern matches; libcst does not count it as a break."""
+        source = "\x0c\nlogger.info('Hello world')\n"
+        patch_config("do_not_mutate_patterns", [r"logger\.\w+\("])
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.ignore_pattern_lines == {2}
+
 
 class TestCoverageExcludedLines:
     """Tests for folding coverage.py's excluded lines into the ignored ones."""

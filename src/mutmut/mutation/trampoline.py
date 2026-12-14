@@ -204,6 +204,12 @@ def wrap_in_trampoline(
             def _trampoline_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
                 return trampoline(*args, **kwargs)
 
+        # ``wraps`` copies neither of these, and code that reads a function's defaults from the
+        # function, not from ``inspect.signature``, would get None for every mutated function.
+        # The wrapper takes ``*args, **kwargs``, so the defaults do not change how it is called.
+        _trampoline_wrapper.__defaults__ = decorated_func.__defaults__  # type: ignore
+        _trampoline_wrapper.__kwdefaults__ = decorated_func.__kwdefaults__  # type: ignore
+
         return _trampoline_wrapper  # type: ignore
 
     return mutmut_mutated

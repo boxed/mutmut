@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import sys
@@ -137,6 +138,22 @@ def test_function_source_hash_changes_with_a_comment() -> None:
     assert before["xǁShapeǁcreate"].source_hash == after["xǁShapeǁcreate"].source_hash
 
 
+def test_function_source_hash_changes_with_an_edit_after_a_form_feed() -> None:
+    """A form feed line before a function does not shift the text its source hash covers.
+
+    ``str.splitlines`` breaks lines at a form feed, Python's parser does not. Counting lines
+    the first way would leave the last line of the function out of the hash, so an edit there
+    would keep stale line data.
+    """
+    source = "\x0c\n" + SOURCE
+    edited = source.replace("    return default\n", "    return value\n")
+
+    before = get_function_sources(source)
+    after = get_function_sources(edited)
+
+    assert before["x_classify"].source_hash != after["x_classify"].source_hash
+
+
 @pytest.mark.parametrize(
     ("span", "expected"),
     [
@@ -148,7 +165,7 @@ def test_function_source_hash_changes_with_a_comment() -> None:
     ],
 )
 def test_reach_lines_start_at_the_enclosing_statement(span: SourceSpan, expected: range | None) -> None:
-    """A test reaches a mutant by running any line from the start of the statement around it to its end.
+    """A test reaches a mutant by running any line from the start of the statement around it to the end of the mutant.
 
     Python reports no line event for the later lines of a multi-line constant tuple, so the
     element on line 5 is reached by running line 3. Mutants in the signature are not filtered.
@@ -296,6 +313,95 @@ def test_recorder_records_lines_relative_to_the_first_line(source_file: Path) ->
         ("pkg.mod.xǁShapeǁcreate", 4),
         ("pkg.mod.xǁShapeǁcreate", 5),
     }
+
+
+@requires_monitoring
+def test_recorder_records_lines_of_a_reloaded_function(source_file: Path) -> None:
+    """A function loaded again, e.g. by importlib.reload, has new code under the same key; its lines are recorded too.
+
+    A test that runs the function before and after the reload would otherwise be credited only
+    with the lines it ran before, and be dropped for a mutant it reaches after.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_reload")
+    reloaded = import_module_from_file(source_file, "pkg_mod_for_reload")
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", module.classify)
+    recorder.track_function("pkg.mod.x_classify", reloaded.classify)
+    reloaded.classify("b")
+    hits = recorder.take_hits()
+    tool_id = recorder._tool_id
+    stop_line_recorder()
+
+    assert hits == {("pkg.mod.x_classify", 2), ("pkg.mod.x_classify", 6)}
+    assert sys.monitoring.get_local_events(tool_id, reloaded.classify.__code__) == 0
+
+
+@requires_monitoring
+def test_recorder_records_the_lines_of_a_function_a_decorator_wrapped(source_file: Path) -> None:
+    """A wrapper made with functools.wraps, e.g. by a class decorator, has the lines of the function it wraps recorded.
+
+    A class decorator that wraps every method also wraps the ``__mutmut_orig`` copy, so the
+    recorder is handed the wrapper. Its own lines, relative to the wrapper's first line, would
+    be credited to the function, and a test would be dropped for a mutant on a line it ran.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_wraps")
+
+    @functools.wraps(module.classify)
+    def wrapper(*args: object) -> object:
+        return module.classify(*args)
+
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", wrapper)
+    wrapper("b")
+
+    assert recorder.take_hits() == {("pkg.mod.x_classify", 2), ("pkg.mod.x_classify", 6)}
+
+
+@requires_monitoring
+def test_recorder_records_nothing_for_a_wrapper_that_hides_its_function(source_file: Path) -> None:
+    """A callable whose code is not the function it is named after has no lines recorded, so its mutants get every test.
+
+    A wrapper that copies the name but not ``__wrapped__`` gives no way back to the function.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_hidden_wrapper")
+
+    def wrapper(*args: object) -> object:
+        return module.classify(*args)
+
+    wrapper.__name__ = module.classify.__name__
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", wrapper)
+    wrapper("b")
+
+    assert recorder.take_hits() == set()
+
+
+@requires_monitoring
+def test_recorder_records_nothing_for_a_wrapper_whose_wrapped_chain_loops(source_file: Path) -> None:
+    """A callable whose ``__wrapped__`` chain loops has no lines recorded, so its mutants get every test.
+
+    ``inspect.unwrap`` raises on the loop; the error must not escape into the test the stats run is running.
+    """
+    module = import_module_from_file(source_file, "pkg_mod_for_looped_wrapper")
+
+    @functools.wraps(module.classify)
+    def wrapper(*args: object) -> object:
+        return module.classify(*args)
+
+    wrapper.__wrapped__ = wrapper
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_classify", wrapper)
+    wrapper("b")
+
+    assert recorder.take_hits() == set()
 
 
 @requires_monitoring

@@ -56,6 +56,7 @@ from mutmut.utils.logging_utils import get_log_file_path
 from mutmut.utils.logging_utils import get_logger
 from mutmut.utils.logging_utils import setup_file_logging
 from mutmut.utils.safe_setproctitle import safe_setproctitle as setproctitle
+from mutmut.workers.timeout import forget_timeout
 from mutmut.workers.timeout import register_timeout
 
 if sys.platform != "win32":
@@ -700,6 +701,8 @@ class ForkServerRunner(MutantRunner):
                 return  # No children.
             if pid == 0:
                 return  # No more children ready.
+            # The pid is free for reuse now, so its wall timeout must not fire.
+            forget_timeout(pid)
 
             # Unknown pids (coverage helpers, pytest plugins, ...) are ignored.
             if pid not in running:
@@ -963,6 +966,8 @@ class ForkRunner(MutantRunner):
 
         pid, wait_status = os.wait()
         exit_code = os.waitstatus_to_exitcode(wait_status)
+        # The pid is free for reuse now, so its wall timeout must not fire.
+        forget_timeout(pid)
 
         worker = self._running.pop(pid)
         duration = (datetime.now() - worker.start_time).total_seconds()
@@ -1050,6 +1055,15 @@ class SpawnRunner(MutantRunner):
             encoding="utf-8",
         )
 
+    @staticmethod
+    def _send_job(process: subprocess.Popen[str], job: str) -> None:
+        assert process.stdin is not None
+        try:
+            process.stdin.write(job)
+            process.stdin.close()
+        except OSError:
+            pass  # The worker died while idle, or was killed. Its exit code is reported like any other result.
+
     def _report_exit(self, process: subprocess.Popen[str]) -> None:
         process.wait()
         self._exited_pids.put(process.pid)
@@ -1062,13 +1076,12 @@ class SpawnRunner(MutantRunner):
         process = self._idle.pop() if self._idle else self._start_worker()
         # Run fast tests first.
         tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
-        assert process.stdin is not None
-        try:
-            # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
-            process.stdin.write(json.dumps({"mutant_name": mutant_name, "tests": tests_sorted}) + "\n")
-            process.stdin.close()
-        except OSError:
-            pass  # The worker died while idle. Its exit code is reported like any other result.
+        # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
+        job = json.dumps({"mutant_name": mutant_name, "tests": tests_sorted}) + "\n"
+        # A worker reads its job only once it has imported pytest. A job larger than the pipe
+        # buffer (4 KiB on Windows) would block this thread until then, and no other worker
+        # would get a job meanwhile.
+        Thread(target=self._send_job, args=(process, job), daemon=True).start()
 
         cfg = config()
         wall_time_limit_s = (estimated_time + cfg.timeout_constant) * cfg.timeout_multiplier
