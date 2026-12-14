@@ -1,10 +1,28 @@
+import sys
+from typing import Any
+
 from inline_snapshot import snapshot
 
 from tests.e2e.e2e_utils import run_mutmut_on_project
 
+# No test calls Color.to_index with Color.BLUE, so no test runs the line of this mutant.
+UNREACHED_MUTANT = "type_checking.xǁColorǁto_index__mutmut_6"
+
+
+def run_type_checking_project() -> dict[str, dict[str, Any]]:
+    """Run mutmut on the type_checking project, with the verdicts sys.monitoring gives on any Python."""
+    result = run_mutmut_on_project("type_checking")
+    if sys.version_info < (3, 12):
+        # Without sys.monitoring, the stats run records no lines, so this mutant gets every test
+        # of its function and survives instead of having no test that reaches it.
+        mutants = result["mutants/src/type_checking/__init__.py.meta"]
+        assert mutants[UNREACHED_MUTANT] == 0
+        mutants[UNREACHED_MUTANT] = 33
+    return result
+
 
 def test_type_checking_pyrefly_result_snapshot():
-    assert run_mutmut_on_project("type_checking") == snapshot(
+    assert run_type_checking_project() == snapshot(
         {
             "mutants/src/type_checking/__init__.py.meta": {
                 "type_checking.x_hello__mutmut_1": 37,
@@ -39,7 +57,7 @@ def test_type_checking_pyrefly_result_snapshot():
                 "type_checking.xǁColorǁto_index__mutmut_3": 37,
                 "type_checking.xǁColorǁto_index__mutmut_4": 0,
                 "type_checking.xǁColorǁto_index__mutmut_5": 0,
-                "type_checking.xǁColorǁto_index__mutmut_6": 0,
+                "type_checking.xǁColorǁto_index__mutmut_6": 33,
                 "type_checking.xǁColorǁfrom_index__mutmut_1": 0,
                 "type_checking.xǁColorǁfrom_index__mutmut_2": 0,
                 "type_checking.xǁColorǁcreate__mutmut_1": 1,
@@ -58,7 +76,7 @@ def test_type_checking_mypy_result_snapshot(patch_config):
     mypy_command = ["mypy", "src", "--output", "json", "--disable-error-code", "unused-ignore"]
     patch_config("type_check_command", mypy_command)
 
-    assert run_mutmut_on_project("type_checking") == snapshot(
+    assert run_type_checking_project() == snapshot(
         {
             "mutants/src/type_checking/__init__.py.meta": {
                 "type_checking.x_hello__mutmut_1": 37,
@@ -93,7 +111,7 @@ def test_type_checking_mypy_result_snapshot(patch_config):
                 "type_checking.xǁColorǁto_index__mutmut_3": 37,
                 "type_checking.xǁColorǁto_index__mutmut_4": 0,
                 "type_checking.xǁColorǁto_index__mutmut_5": 0,
-                "type_checking.xǁColorǁto_index__mutmut_6": 0,
+                "type_checking.xǁColorǁto_index__mutmut_6": 33,
                 "type_checking.xǁColorǁfrom_index__mutmut_1": 0,
                 "type_checking.xǁColorǁfrom_index__mutmut_2": 0,
                 "type_checking.xǁColorǁcreate__mutmut_1": 1,

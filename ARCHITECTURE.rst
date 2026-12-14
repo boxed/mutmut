@@ -26,7 +26,7 @@ do not survive.
 Collecting tests and stats
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-We collect a list of all tests and execute them. In this test run, we track which tests would execute which mutants, and how long they take. We use both stats for performance optimizations later on. The results are stored in ``mutants/mutmut-stats.json`` and global variables.
+We collect a list of all tests and execute them. In this test run, we track which tests would execute which mutants, and how long they take. We use both stats for performance optimizations later on. The results are stored in ``mutants/mutmut-stats.json`` and global variables. On Python 3.12 and later, ``mutmut.reachability`` also records with ``sys.monitoring`` which lines of each mutated function every test runs, so that a mutant only gets the tests that run the statement it changes.
 
 
 Collecting mutation results

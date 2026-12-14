@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path
@@ -110,6 +111,28 @@ def print_stats(
     )
 
 
+def format_line_ranges(lines: Iterable[int]) -> str:
+    """Write line numbers compactly, like ``"1-3,7"`` for 1, 2, 3 and 7."""
+    ranges: list[str] = []
+    sorted_lines = sorted(set(lines))
+    start = 0
+    for i in range(1, len(sorted_lines) + 1):
+        if i == len(sorted_lines) or sorted_lines[i] != sorted_lines[i - 1] + 1:
+            first, last = sorted_lines[start], sorted_lines[i - 1]
+            ranges.append(str(first) if first == last else f"{first}-{last}")
+            start = i
+    return ",".join(ranges)
+
+
+def parse_line_ranges(text: str) -> set[int]:
+    """Read line numbers written by ``format_line_ranges``."""
+    lines: set[int] = set()
+    for part in filter(None, text.split(",")):
+        first, _, last = part.partition("-")
+        lines.update(range(int(first), int(last or first) + 1))
+    return lines
+
+
 def load_stats() -> bool:
     did_load = False
     try:
@@ -126,6 +149,11 @@ def load_stats() -> bool:
             state().old_watched_file_hashes = data.pop("watched_file_hashes", {})
             state().old_git_commit = data.pop("git_commit", None)
             state().old_test_file_hashes = data.pop("test_file_hashes", {})
+            state().lines_by_function_and_test = {
+                function: {test: parse_line_ranges(lines) for test, lines in lines_by_test.items()}
+                for function, lines_by_test in data.pop("lines_by_function_and_test", {}).items()
+            }
+            state().line_source_hash_by_function = data.pop("line_source_hash_by_function", {})
             state().test_file_hashes = state().old_test_file_hashes
             # Preserve the loaded baseline; only a full run refreshes it.
             state().watched_file_hashes = state().old_watched_file_hashes
@@ -150,6 +178,11 @@ def save_stats() -> None:
                 watched_file_hashes=state().watched_file_hashes,
                 git_commit=state().git_commit,
                 test_file_hashes=state().test_file_hashes,
+                lines_by_function_and_test={
+                    function: {test: format_line_ranges(lines) for test, lines in lines_by_test.items()}
+                    for function, lines_by_test in state().lines_by_function_and_test.items()
+                },
+                line_source_hash_by_function=state().line_source_hash_by_function,
             ),
             f,
             indent=4,

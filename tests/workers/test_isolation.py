@@ -1,13 +1,19 @@
 """Tests for fork isolation utilities."""
 
+import gc
+import logging
 import os
+import subprocess
 import sys
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
+from mutmut.__main__ import CatchOutput
 from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.configuration import reset_config
@@ -15,9 +21,11 @@ from mutmut.runners.harness import ListAllTestsResult
 from mutmut.state import reset_state
 from mutmut.state import state
 from mutmut.stats import status_by_exit_code
+from mutmut.workers import isolation
 from mutmut.workers.isolation import ForkRunner
 from mutmut.workers.isolation import ForkServerCrashError
 from mutmut.workers.isolation import ForkServerRunner
+from mutmut.workers.isolation import RunningWorker
 from mutmut.workers.isolation import SpawnRunner
 from mutmut.workers.isolation import get_mutant_runner
 from mutmut.workers.isolation import recv_message
@@ -106,6 +114,18 @@ class TestRunInForkWithResult:
         # No pickle files should exist
         assert not list(tmp_path.glob("**/*.pickle"))
 
+    def test_returns_captured_child_output(self):
+        """The output written under CatchOutput is returned with the result."""
+
+        def emit():
+            print("from the child")
+            return 42
+
+        with CatchOutput():
+            result = run_in_fork_with_result(emit, capture_output=True)
+
+        assert result == (42, "from the child\n")
+
 
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
 class TestRunInFork:
@@ -141,6 +161,18 @@ class TestRunInFork:
         run_in_fork(create_marker)
 
         assert marker.read_text() == "created"
+
+    def test_returns_captured_child_output(self):
+        """The output written under CatchOutput is returned with the exit code."""
+
+        def emit():
+            print("from the child")
+            return 3
+
+        with CatchOutput():
+            result = run_in_fork(emit, capture_output=True)
+
+        assert result == (3, "from the child\n")
 
 
 class TestForkServerCrashError:
@@ -272,6 +304,42 @@ class TestForkRunnerNoTestMutants:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+class TestReapedWorkerTimeouts:
+    """Once a worker is reaped its pid can be reused by any process, so its wall timeout has to go."""
+
+    PID = 1_000_001
+
+    def test_fork_runner_forgets_the_reaped_pid(self, monkeypatch):
+        runner = ForkRunner(max_workers=1, test_runner=object(), debug=False)
+        runner._running[self.PID] = RunningWorker("mod.x_foo__mutmut_1", datetime.now(), 0.0)
+        forgotten = []
+        monkeypatch.setattr(isolation, "forget_timeout", forgotten.append)
+        monkeypatch.setattr(os, "wait", lambda: (self.PID, 0), raising=False)
+
+        result = runner.wait_for_result()
+
+        assert result.mutant_name == "mod.x_foo__mutmut_1"
+        assert forgotten == [self.PID]
+
+    def test_fork_server_forgets_the_reaped_pid(self, monkeypatch):
+        runner = ForkServerRunner(max_workers=1, test_runner_class=object, test_runner_args={})
+        running = {self.PID: ForkServerRunner.RunningChild("mod.x_foo__mutmut_1", time.time(), 60.0)}
+        forgotten = []
+        monkeypatch.setattr(isolation, "forget_timeout", forgotten.append)
+        reaped = iter([(self.PID, 0), (0, 0)])
+        monkeypatch.setattr(os, "waitpid", lambda pid, options: next(reaped))
+        r, w = os.pipe()
+        try:
+            runner._reap_children(running, w, logging.getLogger(__name__), sigchld_pipe_r=-1, block=False)
+            assert recv_message(r)[0] == "mod.x_foo__mutmut_1"
+        finally:
+            os.close(r)
+            os.close(w)
+
+        assert forgotten == [self.PID]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
 def test_forkserver_runner_sends_fast_tests_first(monkeypatch):
     """The test run stops at the first failure, so a mutant is killed soonest if its fastest tests run first."""
     monkeypatch.setattr(state(), "duration_by_test", {"test_slow": 3.0, "test_fast": 0.1, "test_medium": 1.0})
@@ -285,6 +353,45 @@ def test_forkserver_runner_sends_fast_tests_first(monkeypatch):
     finally:
         os.close(r)
         os.close(runner.work_pipe_write)
+
+
+class _SleepingTestRunner:
+    """Stands in for the pytest runner in the fork server: every mutant's tests take the same time and fail."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str | None, tests: list[str]) -> int:
+        time.sleep(self.seconds)
+        return 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+def test_forkserver_runner_reports_how_long_each_mutant_ran(tmp_path, monkeypatch):
+    """
+    The fork server reports the wall time of each mutant's test run.
+
+    mutmut stores it in durations_by_key of the .meta file, which mutmut browse shows.
+    The fork server measured it but sent only the exit code, so every duration was 0.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_a": 0.1})
+    runner = ForkServerRunner(max_workers=1, test_runner_class=_SleepingTestRunner, test_runner_args={"seconds": 0.5})
+    runner.startup()
+    try:
+        runner.submit("mod.x_foo__mutmut_1", ["test_a"], cpu_time_limit=60, estimated_time=0.1)
+        result = runner.wait_for_result(timeout=30)
+    finally:
+        runner.shutdown()
+        gc.unfreeze()  # startup() freezes the garbage collector of the whole test process.
+
+    assert (result.mutant_name, result.exit_code) == ("mod.x_foo__mutmut_1", 1)
+    assert 0.5 <= result.duration < 30
 
 
 class TestGetMutantRunner:
@@ -390,6 +497,26 @@ def test_crashes_the_interpreter():
     def test_waiting_with_nothing_running_raises(self, runner):
         with pytest.raises(ChildProcessError):
             runner.wait_for_result()
+
+    def test_submit_does_not_wait_for_the_worker_to_read_its_job(self, runner, monkeypatch):
+        """A job larger than the pipe buffer must not block the coordinator until the worker reads it."""
+        monkeypatch.setattr(
+            runner,
+            "_start_worker",
+            lambda: subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE, encoding="utf-8"
+            ),
+        )
+        tests = [f"tests/test_sample.py::test_{i}" for i in range(5000)]  # About 150 KB of JSON.
+        start = time.monotonic()
+        runner.submit("mod.x_foo__mutmut_1", tests, cpu_time_limit=1, estimated_time=0.0)
+        assert time.monotonic() - start < 10
+
+    def test_a_job_larger_than_the_pipe_buffer_reaches_the_worker(self, runner):
+        runner.submit(
+            "mod.x_foo__mutmut_1", ["tests/test_sample.py::test_passes"] * 5000, cpu_time_limit=1, estimated_time=0.0
+        )
+        assert runner.wait_for_result().exit_code == 0
 
     def test_runs_no_more_than_max_workers_at_once(self, runner):
         for i in (1, 2):
@@ -521,6 +648,18 @@ class TestAnExceptionFromTheTestRun:
         assert status_by_exit_code[result.exit_code] == "suspicious"
 
 
+class _PrintingTestRunner:
+    """A TestRunner that prints while running in its child."""
+
+    def run_stats(self, tests):
+        print("stats output from the child")
+        return 0
+
+    def run_clean_tests(self, *, tests):
+        print("clean output from the child")
+        return 1
+
+
 class _RecordingTestRunner:
     """A TestRunner that records its pid to disk and dirties its own sys.modules.
 
@@ -542,6 +681,10 @@ class _RecordingTestRunner:
         return 0
 
     def run_tests(self, *, mutant_name, tests):
+        self._record()
+        return 0
+
+    def run_clean_tests(self, *, tests):
         self._record()
         return 0
 
@@ -600,6 +743,18 @@ class TestForkServerRunnerNeverRunsTestsInTheMainProcess:
     def test_list_all_tests_runs_in_a_child(self):
         assert self._runner().list_all_tests().ids == {"test_from_the_child"}
         self._assert_ran_in_a_child()
+
+    def test_collect_stats_forwards_child_output(self) -> None:
+        runner = ForkServerRunner(max_workers=1, test_runner_class=_PrintingTestRunner, test_runner_args={})
+        with CatchOutput() as catcher:
+            assert runner.collect_stats(tests=None) == 0
+        assert "stats output from the child" in "".join(catcher.strings)
+
+    def test_clean_tests_forwards_child_output(self) -> None:
+        runner = ForkServerRunner(max_workers=1, test_runner_class=_PrintingTestRunner, test_runner_args={})
+        with CatchOutput() as catcher:
+            assert runner.run_clean_tests(tests=["test_a"]) == 1
+        assert "clean output from the child" in "".join(catcher.strings)
 
     def test_the_parent_never_holds_a_test_runner_instance(self):
         """The parent keeps the class, so it cannot run tests even by mistake."""

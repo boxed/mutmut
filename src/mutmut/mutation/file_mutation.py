@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from itertools import islice
 from pathlib import Path
 from typing import Union
 from typing import cast
@@ -24,6 +25,7 @@ from libcst.metadata import PositionProvider
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import LineSpan
+from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.mutators import OPERATORS_TYPE
 from mutmut.mutation.mutators import code_removing_operators
@@ -184,12 +186,20 @@ class OuterFunctionProvider(cst.BatchableMetadataProvider[cst.CSTNode | None]):
                 # mark all nodes inside the function to belong to this function
                 child.visit(OuterFunctionVisitor(self, child))
             elif isinstance(child, cst.ClassDef) and isinstance(child.body, cst.IndentedBlock):
-                for method in child.body.body:
-                    # mark all nodes inside the class method to belong to this method
-                    method.visit(OuterFunctionVisitor(self, method))
+                self._visit_class(child)
 
         # no need to recurse, we already visited all function and class method children
         return False
+
+    def _visit_class(self, node: cst.ClassDef) -> None:
+        assert isinstance(node.body, cst.IndentedBlock)
+        for method in node.body.body:
+            if isinstance(method, cst.ClassDef) and isinstance(method.body, cst.IndentedBlock):
+                # the methods of a nested class are top-level functions of their own
+                self._visit_class(method)
+            else:
+                # mark all nodes inside the class method to belong to this method
+                method.visit(OuterFunctionVisitor(self, method))
 
 
 class OuterFunctionVisitor(cst.CSTVisitor):
@@ -418,16 +428,19 @@ class MutationVisitor(cst.CSTVisitor):
         ):
             return True
 
-        # ignore decorated functions, because
-        # 1) copying them for the trampoline setup can cause side effects (e.g. multiple @app.post("/foo") definitions)
-        # 2) decorators are executed when the function is defined, so we don't want to mutate their arguments and cause exceptions
-        # 3) @property decorators break the trampoline signature assignment (which expects it to be a function)
-        # Exception: @staticmethod and @classmethod are allowed because they are predictable and it's easy to set up trampolines for them
-        if isinstance(node, cst.FunctionDef) and len(node.decorators):
-            if len(node.decorators) == 1:
-                decorator = node.decorators[0].decorator
-                if isinstance(decorator, cst.Name) and decorator.value in ("staticmethod", "classmethod"):
-                    return False
+        # A decorated function is mutated: its decorators stay on the trampoline only, and the copies
+        # (original and mutants) carry none but the binding ones (see `function_trampoline_arrangement`).
+        # So a decorator runs once, as it would without mutmut (no second `@app.post("/foo")`), it never
+        # wraps a copy (`@property` sees the trampoline, a plain function), and its arguments are not
+        # mutated (decorator nodes are skipped below).
+        # Still skipped: decorators that define SEVERAL functions under one name, whose copies would collide,
+        # and caching decorators -- a cache on the trampoline answers every mutant from what the parent
+        # process computed before forking, so the mutants would never run (false survivors), and
+        # compiling decorators (numba, torch.jit), which would compile the trampoline.
+        if isinstance(node, cst.FunctionDef) and any(
+            _defines_a_namesake(d.decorator) or _decorator_name(d.decorator) in _SKIPPED_DECORATORS
+            for d in node.decorators
+        ):
             return True
 
         # ignore Protocol classes, because
@@ -494,6 +507,49 @@ class MutationVisitor(cst.CSTVisitor):
 PROTOCOL_MODULES = {"typing", "typing_extensions"}
 
 
+#: Decorators after which another function of the same name follows in the same scope.
+_NAMESAKE_DECORATORS = frozenset({"overload"})
+_NAMESAKE_ATTRIBUTES = frozenset({"setter", "getter", "deleter", "register"})
+
+#: Decorators that memoise the decorated function's results.
+_CACHING_DECORATORS = frozenset({"cache", "lru_cache", "cached_property"})
+
+#: Decorators that compile the decorated function (numba, torch.jit), so they would compile the
+#: trampoline: its dispatch through the mutant dict can't be compiled.
+_COMPILING_DECORATORS = frozenset({"jit", "njit", "vectorize", "guvectorize", "cfunc", "stencil", "script"})
+
+_SKIPPED_DECORATORS = _CACHING_DECORATORS | _COMPILING_DECORATORS
+
+#: Decorators that decide how a function binds in its class; the copies need them to be called alike.
+BINDING_DECORATORS = frozenset({"staticmethod", "classmethod"})
+
+
+def _decorator_name(decorator: cst.BaseExpression) -> str | None:
+    """The last name of `decorator`: `overload`, `typing.overload` and `overload()` all give `overload`."""
+    if isinstance(decorator, cst.Call):
+        decorator = decorator.func
+    if isinstance(decorator, cst.Name):
+        return decorator.value
+    if isinstance(decorator, cst.Attribute):
+        return decorator.attr.value
+    return None
+
+
+def _defines_a_namesake(decorator: cst.BaseExpression) -> bool:
+    """`@overload`, `@x.setter` / `.getter` / `.deleter`, `@f.register`: a sibling shares the name."""
+    target = decorator.func if isinstance(decorator, cst.Call) else decorator
+    if isinstance(target, cst.Attribute) and target.attr.value in _NAMESAKE_ATTRIBUTES:
+        return True
+    return _decorator_name(decorator) in _NAMESAKE_DECORATORS
+
+
+def _binding_decorators(function: cst.FunctionDef) -> list[cst.Decorator]:
+    """The decorators a copy keeps: only those deciding how it binds (`staticmethod`, `classmethod`)."""
+    return [
+        d for d in function.decorators if isinstance(d.decorator, cst.Name) and d.decorator.value in BINDING_DECORATORS
+    ]
+
+
 def _is_enum_class(node: cst.ClassDef) -> bool:
     bases = (base.value.attr if isinstance(base.value, cst.Attribute) else base.value for base in node.bases)
     return any(isinstance(base, cst.Name) and base.value in ENUM_BASE_NAMES for base in bases)
@@ -558,6 +614,47 @@ def combine_mutations_to_source(
 
     mutations_within_function = group_by_top_level_node(mutations)
 
+    def mutate_class(
+        cls: cst.ClassDef, class_name: str
+    ) -> tuple[list[MODULE_STATEMENT], cst.ClassDef, list[MODULE_STATEMENT]]:
+        """Add trampolines to the methods of `cls` and of the classes nested in it.
+
+        The mutant dicts are module globals, so the top-level class is preceded by their declarations
+        and followed by their assignments, where `class_name` (dotted for a nested class) resolves.
+
+        :return: A tuple of (mutant_dict_declaration_nodes, mutated class, mutant_dict_assignment_nodes)"""
+        if not isinstance(cls.body, cst.IndentedBlock):
+            # we don't mutate single-line classes, e.g. `class A: a = 1; b = 2`
+            return [], cls, []
+
+        pre_class_nodes: list[MODULE_STATEMENT] = []
+        post_class_nodes: list[MODULE_STATEMENT] = []
+        mutated_body: list[cst.BaseStatement] = []
+        for method in cls.body.body:
+            if isinstance(method, cst.ClassDef):
+                nested_pre_class_nodes, nested_class, nested_post_class_nodes = mutate_class(
+                    method, f"{class_name}.{method.name.value}"
+                )
+                pre_class_nodes.extend(nested_pre_class_nodes)
+                mutated_body.append(nested_class)
+                post_class_nodes.extend(nested_post_class_nodes)
+                continue
+
+            method_mutants = mutations_within_function.get(method)
+            if not isinstance(method, cst.FunctionDef) or not method_mutants:
+                mutated_body.append(method)
+                continue
+
+            empty_dict_nodes, nodes, mutant_dict_assignment_nodes, mutant_names = function_trampoline_arrangement(
+                method, method_mutants, class_name=class_name
+            )
+            pre_class_nodes.extend(empty_dict_nodes)
+            mutated_body.extend(nodes)
+            post_class_nodes.extend(mutant_dict_assignment_nodes)
+            add_mutant_names(mutant_names, method_mutants)
+
+        return pre_class_nodes, cls.with_changes(body=cls.body.with_changes(body=mutated_body)), post_class_nodes
+
     # We now iterate through all top-level nodes.
     # If they are a function or class method, we mutate and add trampolines.
     # Else we keep the original node without modifications.
@@ -571,36 +668,20 @@ def combine_mutations_to_source(
             empty_dict_nodes, nodes, mutant_dict_assignment_nodes, mutant_names = function_trampoline_arrangement(
                 func, func_mutants, class_name=None
             )
-            result.extend(empty_dict_nodes)
+            # Place the mutant dict before any contiguous @overload definitions (including
+            # version-dependent if/try blocks) so type checkers still see them with the trampoline.
+            overloads_start = len(result)
+            while overloads_start > 0 and _is_overload_prefix(result[overloads_start - 1], func.name.value):
+                overloads_start -= 1
+            result[overloads_start:overloads_start] = empty_dict_nodes
             result.extend(nodes)
             result.extend(mutant_dict_assignment_nodes)
             add_mutant_names(mutant_names, func_mutants)
         elif isinstance(statement, cst.ClassDef):
-            cls = statement
-            if not isinstance(cls.body, cst.IndentedBlock):
-                # we don't mutate single-line classes, e.g. `class A: a = 1; b = 2`
-                result.append(cls)
-            else:
-                pre_class_nodes: list[MODULE_STATEMENT] = []
-                post_class_nodes: list[MODULE_STATEMENT] = []
-                mutated_body = []
-                for method in cls.body.body:
-                    method_mutants = mutations_within_function.get(method)
-                    if not isinstance(method, cst.FunctionDef) or not method_mutants:
-                        mutated_body.append(method)
-                        continue
-
-                    empty_dict_nodes, nodes, mutant_dict_assignment_nodes, mutant_names = (
-                        function_trampoline_arrangement(method, method_mutants, class_name=cls.name.value)
-                    )
-                    pre_class_nodes.extend(empty_dict_nodes)
-                    mutated_body.extend(nodes)
-                    post_class_nodes.extend(mutant_dict_assignment_nodes)
-                    add_mutant_names(mutant_names, method_mutants)
-
-                result.extend(pre_class_nodes)
-                result.append(cls.with_changes(body=cls.body.with_changes(body=mutated_body)))
-                result.extend(post_class_nodes)
+            pre_class_nodes, mutated_class, post_class_nodes = mutate_class(statement, statement.name.value)
+            result.extend(pre_class_nodes)
+            result.append(mutated_class)
+            result.extend(post_class_nodes)
         else:
             result.append(statement)
 
@@ -645,7 +726,7 @@ def render_and_collect_line_spans(module: cst.Module) -> tuple[str, dict[str, Li
 
 def collect_line_spans(
     module: cst.Module,
-    statement: MODULE_STATEMENT,
+    statement: cst.BaseStatement,
     part: str,
     *,
     start_line: int,
@@ -663,7 +744,7 @@ def collect_line_spans(
         return
 
     body = statement.body
-    if not any(isinstance(child, cst.FunctionDef) and is_mutated_method_name(child.name.value) for child in body.body):
+    if not has_mutated_method(statement):
         # nothing was mutated in this class, so there is no need to render its methods
         return
 
@@ -673,9 +754,18 @@ def collect_line_spans(
 
     line = start_line + header_line_count
     for child, child_part in zip(body.body, child_parts, strict=True):
-        if isinstance(child, cst.FunctionDef) and is_mutated_method_name(child.name.value):
-            line_spans[child.name.value] = LineSpan(line, line + child_part.count("\n") - 1)
+        # a method, or a nested class with methods of its own
+        collect_line_spans(module, child, child_part, start_line=line, line_spans=line_spans)
         line += child_part.count("\n")
+
+
+def has_mutated_method(cls: cst.ClassDef) -> bool:
+    """Does `cls`, or a class nested in it, have a method generated for a mutant?"""
+    return isinstance(cls.body, cst.IndentedBlock) and any(
+        (isinstance(child, cst.FunctionDef) and is_mutated_method_name(child.name.value))
+        or (isinstance(child, cst.ClassDef) and has_mutated_method(child))
+        for child in cls.body.body
+    )
 
 
 def function_trampoline_arrangement(
@@ -697,7 +787,7 @@ def function_trampoline_arrangement(
     # trampoline with same signature, that forwards the calls to the activated mutant/original method
     # (put first, s.t. it stays next to @overload definitions of this function. mypy needs this)
     decorator_args = [cst.Arg(cst.Name(mutants_dict_name))]
-    if len(function.decorators) == 1 and m.matches(function.decorators[0].decorator, m.Name("classmethod")):
+    if any(m.matches(d.decorator, m.Name("classmethod")) for d in function.decorators):
         decorator_args.append(cst.Arg(cst.Name("True"), keyword=cst.Name("is_classmethod")))
     trampoline = function.with_changes(
         decorators=[
@@ -707,14 +797,17 @@ def function_trampoline_arrangement(
     )
     method_nodes.append(trampoline)
 
+    # the copies carry only the decorators that decide how they bind; the others act on the trampoline alone
+    copy = function.with_changes(decorators=_binding_decorators(function))
+
     # copy of original function
-    method_nodes.append(function.with_changes(name=cst.Name(mangled_name + "_orig")))
+    method_nodes.append(copy.with_changes(name=cst.Name(mangled_name + "_orig")))
 
     # mutated versions of the function
     for i, mutant in enumerate(mutants):
         mutant_name = f"{mangled_name}_{i + 1}"
         mutant_names.append(mutant_name)
-        mutated_method = function.with_changes(name=cst.Name(mutant_name))
+        mutated_method = copy.with_changes(name=cst.Name(mutant_name))
         mutated_method = cast(cst.FunctionDef, deep_replace(mutated_method, mutant.original_node, mutant.mutated_node))
         method_nodes.append(mutated_method)
 
@@ -728,12 +821,41 @@ def function_trampoline_arrangement(
     return mutant_dict_declaration_nodes, method_nodes, mutant_dict_assignment_nodes, mutant_names
 
 
+def _iter_block_statements(node: cst.CSTNode) -> Iterator[cst.CSTNode]:
+    """Yield nodes at module/control-flow level without descending into functions or classes."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        if not isinstance(current, cst.FunctionDef | cst.ClassDef):
+            stack.extend(current.children)
+
+
+def _defines_function_or_class(statement: MODULE_STATEMENT) -> bool:
+    if isinstance(statement, cst.FunctionDef | cst.ClassDef):
+        return True
+    if isinstance(statement, cst.BaseCompoundStatement):
+        return any(isinstance(node, cst.FunctionDef | cst.ClassDef) for node in _iter_block_statements(statement))
+    return False
+
+
+def _is_overload_prefix(statement: MODULE_STATEMENT, func_name: str) -> bool:
+    if isinstance(statement, cst.FunctionDef):
+        return statement.name.value == func_name
+    if isinstance(statement, cst.BaseCompoundStatement) and not isinstance(statement, cst.ClassDef):
+        return any(
+            isinstance(node, cst.FunctionDef) and node.name.value == func_name
+            for node in _iter_block_statements(statement)
+        )
+    return False
+
+
 def get_statements_until_func_or_class(statements: Sequence[MODULE_STATEMENT]) -> list[MODULE_STATEMENT]:
     """Get all statements until we encounter the first function or class definition"""
     result: list[MODULE_STATEMENT] = []
 
     for stmt in statements:
-        if m.matches(stmt, m.FunctionDef() | m.ClassDef()):
+        if _defines_function_or_class(stmt):
             return result
         result.append(stmt)
 
@@ -790,31 +912,6 @@ class FailedTypeCheckMutant:
     error: TypeCheckingError
 
 
-class MutatedMethodsCollector(cst.CSTVisitor):
-    METADATA_DEPENDENCIES = (cst.metadata.PositionProvider,)
-
-    def __init__(self, file: Path):
-        self.file = file
-        self.found_mutants: list[MutatedMethodLocation] = []
-
-    def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
-        name = node.name.value
-        if is_mutated_method_name(name):
-            range = self.get_metadata(cst.metadata.PositionProvider, node)
-            self.found_mutants.append(
-                MutatedMethodLocation(
-                    file=self.file,
-                    function_name=name,
-                    line_number_start=range.start.line,
-                    line_number_end=range.end.line,
-                )
-            )
-
-        # do not continue visting children of this function
-        # mutated methods are not nested within other methods
-        return False
-
-
 def group_by_path(errors: list[TypeCheckingError]) -> dict[Path, list[TypeCheckingError]]:
     grouped: dict[Path, list[TypeCheckingError]] = defaultdict(list)
 
@@ -824,45 +921,68 @@ def group_by_path(errors: list[TypeCheckingError]) -> dict[Path, list[TypeChecki
     return grouped
 
 
+def mutated_method_locations(path: Path, relative_path: Path) -> list[MutatedMethodLocation]:
+    """Return the line range of every mutated method in the mutated file at `path`.
+
+    The ranges come from the line span index written when the mutants were generated, so the
+    (often huge) mutated file is not parsed. Files that were only copied to the mutants directory
+    have no index, and no mutated methods.
+
+    :param relative_path: `path` relative to the mutants directory."""
+    line_spans = MutantLineSpans.load(relative_path)
+    if line_spans is None:
+        return []
+
+    return [
+        MutatedMethodLocation(
+            file=path,
+            function_name=name,
+            line_number_start=span.start,
+            line_number_end=span.end,
+        )
+        for name, span in line_spans.span_by_function_name.items()
+    ]
+
+
+def read_line(path: Path, line_number: int) -> str:
+    with open(path, encoding="utf-8") as file:
+        return next(islice(file, line_number - 1, None), "")
+
+
 def filter_mutants_with_type_checker() -> dict[str, FailedTypeCheckMutant]:
     with change_cwd(get_mutants_dir()):
         errors = run_type_checker(config().type_check_command)
-        errors_by_path = group_by_path(errors)
+        mutants_dir = Path(".").absolute()
 
-        mutants_to_skip: dict[str, FailedTypeCheckMutant] = {}
+    mutants_to_skip: dict[str, FailedTypeCheckMutant] = {}
 
-        for path, errors_of_file in errors_by_path.items():
-            with open(path, encoding="utf-8") as file:
-                source = file.read()
-            wrapper = cst.MetadataWrapper(cst.parse_module(source))
-            visitor = MutatedMethodsCollector(path)
-            wrapper.visit(visitor)
-            mutated_methods = visitor.found_mutants
+    for path, errors_of_file in group_by_path(errors).items():
+        relative_path = path.relative_to(mutants_dir)
+        mutated_methods = mutated_method_locations(path, relative_path)
 
-            if not mutated_methods:
-                continue
+        if not mutated_methods:
+            continue
 
-            for error in errors_of_file:
-                assert error.file_path == visitor.file
-                mutant = next(
-                    (m for m in mutated_methods if m.line_number_start <= error.line_number <= m.line_number_end), None
-                )
-                if mutant is None:
-                    line = source.splitlines()[error.line_number - 1]
-                    if GENERATED_MARKER in line:
-                        continue
-                    raise Exception(
-                        f"Could not find mutant for type error {error.file_path}:{error.line_number} ({error.error_description}). \n"
-                        "Probably, a code mutation influenced types in unexpected locations. \n"
-                        "If your project normally has no type errors and uses mypy/pyrefly, please file an issue with steps to reproduce on github.\n"
-                    )
-
-                mutant_name = get_mutant_name(path.relative_to(Path(".").absolute()), mutant.function_name)
-
-                mutants_to_skip[mutant_name] = FailedTypeCheckMutant(
-                    method_location=mutant,
-                    name=mutant_name,
-                    error=error,
+        for error in errors_of_file:
+            assert error.file_path == path
+            mutant = next(
+                (m for m in mutated_methods if m.line_number_start <= error.line_number <= m.line_number_end), None
+            )
+            if mutant is None:
+                if GENERATED_MARKER in read_line(path, error.line_number):
+                    continue
+                raise Exception(
+                    f"Could not find mutant for type error {error.file_path}:{error.line_number} ({error.error_description}). \n"
+                    "Probably, a code mutation influenced types in unexpected locations. \n"
+                    "If your project normally has no type errors and uses mypy/pyrefly, please file an issue with steps to reproduce on github.\n"
                 )
 
-        return mutants_to_skip
+            mutant_name = get_mutant_name(relative_path, mutant.function_name)
+
+            mutants_to_skip[mutant_name] = FailedTypeCheckMutant(
+                method_location=mutant,
+                name=mutant_name,
+                error=error,
+            )
+
+    return mutants_to_skip

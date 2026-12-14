@@ -75,22 +75,63 @@ def copy_also_copy_files() -> None:
         if not path.exists():
             continue
         if path.is_file():
+            destination.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy2(path, destination)
         else:
             shutil.copytree(path, destination, dirs_exist_ok=True)
+            # An entry like `../shared` is copied to `mutants/../shared`, which is in the project, not
+            # in mutants_dir: the files there that are not in the source are the project's own.
+            if destination.resolve().is_relative_to(mutants_dir.resolve()):
+                remove_files_missing_from_source(path, destination)
+
+
+def _overlaps_source_paths(path: Path) -> bool:
+    resolved = path.resolve()
+    for source_path in config().source_paths:
+        source = Path(source_path).resolve()
+        if resolved == source or source in resolved.parents or resolved in source.parents:
+            return True
+    return False
+
+
+def remove_files_missing_from_source(source: Path, destination: Path) -> None:
+    """Remove files from the mutants/ copy that were deleted in the project.
+
+    copytree with dirs_exist_ok never deletes anything, so a deleted test module would
+    otherwise keep running from mutants/. __pycache__ is left alone, and source paths
+    are skipped because mutants/ has mutmut's own files there.
+    """
+    if _overlaps_source_paths(source):
+        return
+    for root, dirs, files in walk(destination, topdown=False):
+        root_path = Path(root)
+        if "__pycache__" in root_path.relative_to(destination).parts:
+            continue
+        relative_root = root_path.relative_to(destination)
+        for name in files:
+            if not (source / relative_root / name).exists():
+                (root_path / name).unlink()
+        for name in dirs:
+            copied_dir = root_path / name
+            if name != "__pycache__" and not (source / relative_root / name).exists():
+                shutil.rmtree(copied_dir)
+
+
+SOURCE_CODE_PATHS = [Path("."), Path("src"), Path("source")]
+
+
+def mutated_source_paths(mutants_dir: Path) -> list[Path]:
+    """The directories under ``mutants_dir`` that the mutated source code is imported from."""
+    return [(mutants_dir / path).resolve() for path in SOURCE_CODE_PATHS if (mutants_dir / path).exists()]
 
 
 def setup_source_paths() -> None:
     # ensure that the mutated source code can be imported by the tests
-    mutants_dir = get_mutants_dir()
-    source_code_paths = [Path("."), Path("src"), Path("source")]
-    for path in source_code_paths:
-        mutated_path = mutants_dir / path
-        if mutated_path.exists():
-            sys.path.insert(0, str(mutated_path.resolve()))
+    for mutated_path in mutated_source_paths(get_mutants_dir()):
+        sys.path.insert(0, str(mutated_path))
 
     # ensure that the original code CANNOT be imported by the tests
-    for path in source_code_paths:
+    for path in SOURCE_CODE_PATHS:
         for i in range(len(sys.path)):
             while i < len(sys.path) and Path(sys.path[i]).resolve() == path.resolve():
                 del sys.path[i]

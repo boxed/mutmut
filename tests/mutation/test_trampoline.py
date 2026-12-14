@@ -6,12 +6,17 @@ The functions under test are similar to how file_mutation.py would output the mu
 import asyncio
 import inspect
 import os
+import subprocess
+import sys
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
 from typing_extensions import Self
 
+import mutmut.mutation.trampoline
 from mutmut.mutation.trampoline import get_mutant_under_test
+from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.mutation.trampoline import wrap_in_trampoline
 
@@ -243,47 +248,76 @@ mutants_somenumber_add_zero["SomeNumberǁadd_zero__mutmut_1"] = SomeNumber.SomeN
 
 
 class TestSimpleFunc:
-    def test_trampoline_simple_func_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_trampoline_simple_func_original(self):
+        set_mutant_under_test("")
         assert simple_func(2, 3) == 5, "Should call original function"
 
-    def test_trampoline_simple_func_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.simple_func__mutmut_1")
+    def test_trampoline_simple_func_mutated(self):
+        set_mutant_under_test("test_trampoline.simple_func__mutmut_1")
         assert simple_func(2, 3) == -1, "Should call mutated function"
 
-    def test_trampoline_simple_func_other_module(self, monkeypatch):
+    def test_trampoline_simple_func_other_module(self):
         # if we have the same mutant name in a different module, we should not mutate
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "other_test_trampoline.simple_func__mutmut_1")
+        set_mutant_under_test("other_test_trampoline.simple_func__mutmut_1")
         assert simple_func(2, 3) == 5, "Should call mutated function"
 
     def test_trampoline_survives_cleared_environ(self):
         # Tests that scrub os.environ (patch.dict(..., clear=True)) used to
         # make the trampoline fall back to the original function. See #511.
         set_mutant_under_test("test_trampoline.simple_func__mutmut_1")
-        try:
-            with patch.dict(os.environ, {"IN_DOCKER": "1"}, clear=True):
-                assert "MUTANT_UNDER_TEST" not in os.environ
-                assert simple_func(2, 3) == -1, "Should still call mutated function"
-        finally:
-            set_mutant_under_test(None)
+        with patch.dict(os.environ, {"IN_DOCKER": "1"}, clear=True):
+            assert "MUTANT_UNDER_TEST" not in os.environ
+            assert simple_func(2, 3) == -1, "Should still call mutated function"
 
-    def test_get_mutant_under_test_falls_back_to_env(self, monkeypatch):
-        set_mutant_under_test(None)
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "from-env")
-        assert get_mutant_under_test() == "from-env"
+    def test_trampoline_ignores_env_var_changed_in_process(self):
+        """
+        The active mutant changes only through set_mutant_under_test(), not through MUTANT_UNDER_TEST.
+
+        The trampoline reads a module global on every call instead of os.environ, which costs
+        about ten times as much. The env var is read once, when the module is imported.
+        """
+        set_mutant_under_test("")
+        os.environ["MUTANT_UNDER_TEST"] = "test_trampoline.simple_func__mutmut_1"
+        assert simple_func(2, 3) == 5, "Should call original function"
+        assert get_mutant_under_test() == ""
+
+
+@pytest.mark.parametrize(
+    ("env_var", "value", "getter"),
+    [
+        pytest.param("MUTANT_UNDER_TEST", "pkg.func__mutmut_1", "get_mutant_under_test", id="mutant-under-test"),
+        pytest.param("MUTMUT_DEPENDENCY_DEPTH", "1", "get_dependency_tracking_depth", id="dependency-tracking-depth"),
+    ],
+)
+def test_new_process_reads_env_var_on_import(env_var, value, getter):
+    """
+    A process that mutmut did not set up takes the active mutant and the dependency tracking depth from its environment.
+
+    pytest-xdist workers of the stats run and subprocesses that tests start import the
+    trampoline module fresh and only inherit MUTANT_UNDER_TEST and MUTMUT_DEPENDENCY_DEPTH.
+    """
+    code = f"from mutmut.mutation.trampoline import {getter}; print({getter}())"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, env_var: value},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == value
 
 
 class TestAsyncAndGeneratorFunc:
-    def test_generator_func_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_generator_func_original(self):
+        set_mutant_under_test("")
         assert list(generator_func([1, 2, 3])) == [2, 4, 6], "Should call original func"
 
-    def test_generator_func_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.generator_func__mutmut_1")
+    def test_generator_func_mutated(self):
+        set_mutant_under_test("test_trampoline.generator_func__mutmut_1")
         assert list(generator_func([1, 2, 3])) == [3, 6, 9], "Should call mutated func"
 
-    def test_generator_func_return_value_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_generator_func_return_value_original(self):
+        set_mutant_under_test("")
 
         def consume():
             result = yield from returning_generator_func([1, 2, 3])
@@ -291,8 +325,8 @@ class TestAsyncAndGeneratorFunc:
 
         assert list(consume()) == [2, 4, 6, "done"], "Should forward the return value"
 
-    def test_generator_func_return_value_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.returning_generator_func__mutmut_1")
+    def test_generator_func_return_value_mutated(self):
+        set_mutant_under_test("test_trampoline.returning_generator_func__mutmut_1")
 
         def consume():
             result = yield from returning_generator_func([1, 2, 3])
@@ -301,26 +335,26 @@ class TestAsyncAndGeneratorFunc:
         assert list(consume()) == [3, 6, 9, "done"], "Should forward the return value"
 
     @pytest.mark.asyncio
-    async def test_async_func_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    async def test_async_func_original(self):
+        set_mutant_under_test("")
         assert await async_func(2, 3) == 5, "Should call original func"
 
     @pytest.mark.asyncio
-    async def test_async_func_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.async_func__mutmut_1")
+    async def test_async_func_mutated(self):
+        set_mutant_under_test("test_trampoline.async_func__mutmut_1")
         assert await async_func(2, 3) == -1, "Should call mutated func"
 
     @pytest.mark.asyncio
-    async def test_async_generator_func_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    async def test_async_generator_func_original(self):
+        set_mutant_under_test("")
         result = []
         async for n in async_generator_func([1, 2, 3]):
             result.append(n)
         assert result == [2, 4, 6], "Should call original func"
 
     @pytest.mark.asyncio
-    async def test_async_generator_func_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.async_generator_func__mutmut_1")
+    async def test_async_generator_func_mutated(self):
+        set_mutant_under_test("test_trampoline.async_generator_func__mutmut_1")
         result = []
         async for n in async_generator_func([1, 2, 3]):
             result.append(n)
@@ -345,6 +379,104 @@ class TestAsyncAndGeneratorFunc:
         assert inspect.isasyncgenfunction(async_generator_func)
 
 
+mutants_func_with_defaults = {}
+mutants_async_func_with_defaults = {}
+mutants_generator_func_with_defaults = {}
+mutants_async_generator_func_with_defaults = {}
+mutants_holder_make = {}
+
+
+@wrap_in_trampoline(mutants_func_with_defaults)
+def func_with_defaults(name: str, greeting: str = "hello", *, punct: str = "!") -> str:
+    return greeting + " " + name + punct
+
+
+def func_with_defaults__mutmut_orig(name: str, greeting: str = "hello", *, punct: str = "!") -> str:
+    return greeting + " " + name + punct
+
+
+mutants_func_with_defaults["_mutmut_orig"] = func_with_defaults__mutmut_orig
+
+
+@wrap_in_trampoline(mutants_async_func_with_defaults)
+async def async_func_with_defaults(a: int, b: int = 2, *, c: int = 3) -> int:
+    return a + b + c
+
+
+@wrap_in_trampoline(mutants_generator_func_with_defaults)
+def generator_func_with_defaults(a: int, b: int = 2, *, c: int = 3):
+    yield a + b + c
+
+
+@wrap_in_trampoline(mutants_async_generator_func_with_defaults)
+async def async_generator_func_with_defaults(a: int, b: int = 2, *, c: int = 3):
+    yield a + b + c
+
+
+class DefaultsHolder:
+    @classmethod
+    @wrap_in_trampoline(mutants_holder_make, is_classmethod=True)
+    def make(cls, size: int = 4, *, fill: str = "x") -> str:
+        return fill * size
+
+    @classmethod
+    def make__mutmut_orig(cls, size: int = 4, *, fill: str = "x") -> str:
+        return fill * size
+
+
+mutants_holder_make["_mutmut_orig"] = DefaultsHolder.make__mutmut_orig
+
+
+class TestDefaultsArePreserved:
+    """Code that reads ``__defaults__`` or ``__kwdefaults__`` gets the function's own values."""
+
+    def test_function_defaults(self):
+        assert func_with_defaults.__defaults__ == ("hello",)
+        assert func_with_defaults.__kwdefaults__ == {"punct": "!"}
+
+    @pytest.mark.parametrize(
+        "func",
+        [async_func_with_defaults, generator_func_with_defaults, async_generator_func_with_defaults],
+    )
+    def test_defaults_of_async_and_generator_functions(self, func):
+        assert func.__defaults__ == (2,)
+        assert func.__kwdefaults__ == {"c": 3}
+
+    def test_function_without_defaults(self):
+        assert simple_func.__defaults__ is None
+        assert simple_func.__kwdefaults__ is None
+
+    def test_classmethod_defaults(self):
+        assert DefaultsHolder.make.__func__.__defaults__ == (4,)
+        assert DefaultsHolder.make.__func__.__kwdefaults__ == {"fill": "x"}
+
+    def test_calls_still_use_the_defaults_of_the_called_function(self):
+        set_mutant_under_test("")
+        assert func_with_defaults("ada") == "hello ada!"
+        assert func_with_defaults("ada", "hi", punct="?") == "hi ada?"
+        assert DefaultsHolder.make() == "xxxx"
+        assert DefaultsHolder.make(2, fill="y") == "yy"
+
+    def test_defaults_are_the_originals_while_a_mutant_is_active(self):
+        """Like ``inspect.signature``, the attributes describe the function as written."""
+        mutants_func_with_defaults["func_with_defaults__mutmut_1"] = lambda name, greeting="XX", *, punct="!": "mutated"
+        try:
+            set_mutant_under_test("test_trampoline.func_with_defaults__mutmut_1")
+            assert func_with_defaults("ada") == "mutated"
+            assert func_with_defaults.__defaults__ == ("hello",)
+        finally:
+            del mutants_func_with_defaults["func_with_defaults__mutmut_1"]
+            set_mutant_under_test("")
+
+    def test_signature_is_unchanged(self):
+        assert (
+            str(inspect.signature(func_with_defaults))
+            == "(name: str, greeting: str = 'hello', *, punct: str = '!') -> str"
+        )
+        # the wrapper's own signature can still be read
+        assert str(inspect.signature(func_with_defaults, follow_wrapped=False)) == "(*args, **kwargs) -> str"
+
+
 class TestAsyncGeneratorProtocolForwarding:
     """The async-generator wrapper must transparently forward aclose/athrow/asend.
 
@@ -354,8 +486,8 @@ class TestAsyncGeneratorProtocolForwarding:
     """
 
     @pytest.mark.asyncio
-    async def test_aclose_runs_cleanup_synchronously(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    async def test_aclose_runs_cleanup_synchronously(self):
+        set_mutant_under_test("")
         log: list = []
         agen = cleanup_async_gen(log)
         assert await agen.__anext__() == 1
@@ -366,8 +498,8 @@ class TestAsyncGeneratorProtocolForwarding:
         assert log == ["cleaned-up"]
 
     @pytest.mark.asyncio
-    async def test_athrow_is_forwarded_into_generator(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    async def test_athrow_is_forwarded_into_generator(self):
+        set_mutant_under_test("")
         agen = recovering_async_gen()
         assert await agen.__anext__() == 1
 
@@ -377,8 +509,8 @@ class TestAsyncGeneratorProtocolForwarding:
         await agen.aclose()
 
     @pytest.mark.asyncio
-    async def test_unhandled_athrow_propagates(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    async def test_unhandled_athrow_propagates(self):
+        set_mutant_under_test("")
         agen = recovering_async_gen()
         assert await agen.__anext__() == 1
 
@@ -386,8 +518,8 @@ class TestAsyncGeneratorProtocolForwarding:
             await agen.athrow(KeyError("nope"))
 
     @pytest.mark.asyncio
-    async def test_asend_is_forwarded_into_generator(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    async def test_asend_is_forwarded_into_generator(self):
+        set_mutant_under_test("")
         received: list = []
         agen = echo_async_gen(received)
         await agen.asend(None)  # prime
@@ -399,21 +531,21 @@ class TestAsyncGeneratorProtocolForwarding:
 
 
 class TestSimpleClassMethods:
-    def test_trampoline_simple_methods_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_trampoline_simple_methods_original(self):
+        set_mutant_under_test("")
         n = SomeNumber(123)
         assert n.number == 123, "Should call original __init__"
 
         n.add(1)
         assert n.number == 124, "Should call original add"
 
-    def test_trampoline_simple_methods_init_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.SomeNumberǁ__init___mutmut_1")
+    def test_trampoline_simple_methods_init_mutated(self):
+        set_mutant_under_test("test_trampoline.SomeNumberǁ__init___mutmut_1")
         n = SomeNumber(123)
         assert n.number is None, "Should call mutated __init__"
 
-    def test_trampoline_sipmle_methods_add_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.SomeNumberǁadd__mutmut_1")
+    def test_trampoline_sipmle_methods_add_mutated(self):
+        set_mutant_under_test("test_trampoline.SomeNumberǁadd__mutmut_1")
         n = SomeNumber(123)
         assert n.number == 123, "Should call original __init__"
 
@@ -422,20 +554,20 @@ class TestSimpleClassMethods:
 
 
 class TestStaticMethods:
-    def test_trampoline_staticmethod_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_trampoline_staticmethod_original(self):
+        set_mutant_under_test("")
         assert SomeNumber.negate(123) == -123, "Should call original negate on class"
         assert SomeNumber(1).negate(123) == -123, "Should call original negate on instance"
 
-    def test_trampoline_staticmethod_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.SomeNumberǁnegate__mutmut_1")
+    def test_trampoline_staticmethod_mutated(self):
+        set_mutant_under_test("test_trampoline.SomeNumberǁnegate__mutmut_1")
         assert SomeNumber.negate(123) == 123, "Should call mutated negate on class"
         assert SomeNumber(1).negate(123) == 123, "Should call mutated negate on instance"
 
 
 class TestClassMethods:
-    def test_trampoline_classmethod_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_trampoline_classmethod_original(self):
+        set_mutant_under_test("")
         # on class
         assert type(SomeNumber.add_zero(123)) is SomeNumber, "Should use the class"
         assert SomeNumber.add_zero(123).number == 123, "Should use the original method"
@@ -443,8 +575,8 @@ class TestClassMethods:
         assert type(SomeNumber(1).add_zero(123)) is SomeNumber, "Should use the class"
         assert SomeNumber(1).add_zero(123).number == 123, "Should use the original method"
 
-    def test_trampoline_classmethod_mutated(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "test_trampoline.SomeNumberǁadd_zero__mutmut_1")
+    def test_trampoline_classmethod_mutated(self):
+        set_mutant_under_test("test_trampoline.SomeNumberǁadd_zero__mutmut_1")
         # on class
         assert type(SomeNumber.add_zero(123)) is SomeNumber, "Should use the class"
         assert SomeNumber.add_zero(123).number == 124, "Should use the mutated method"
@@ -452,8 +584,89 @@ class TestClassMethods:
         assert type(SomeNumber(1).add_zero(123)) is SomeNumber, "Should use the class"
         assert SomeNumber(1).add_zero(123).number == 124, "Should use the mutated method"
 
-    def test_trampoline_classmethod_baseclass_original(self, monkeypatch):
-        monkeypatch.setenv("MUTANT_UNDER_TEST", "")
+    def test_trampoline_classmethod_baseclass_original(self):
+        set_mutant_under_test("")
         assert type(SomeNumberChild.add_zero(123)) is SomeNumberChild, "Should use the subclass"
         # assert type(SomeNumberChild(1).add_zero(123)) is SomeNumberChild, 'Should use the subclass'
         # assert SomeNumberChild.add_zero(123).number == 123, 'Should use the subclass'
+
+
+mutants_return_value = {}
+mutants_call_return_value = {}
+
+
+@wrap_in_trampoline(mutants_return_value)
+def return_value(a: int) -> int:
+    return a
+
+
+def x_return_value__mutmut_orig(a: int) -> int:
+    return a
+
+
+@wrap_in_trampoline(mutants_call_return_value)
+def call_return_value(a: int) -> int:
+    return return_value(a)
+
+
+def x_call_return_value__mutmut_orig(a: int) -> int:
+    return return_value(a)
+
+
+mutants_return_value["_mutmut_orig"] = x_return_value__mutmut_orig
+mutants_call_return_value["_mutmut_orig"] = x_call_return_value__mutmut_orig
+
+
+class TestStatsRun:
+    @pytest.fixture
+    def recorded_hits(self, monkeypatch):
+        """Run the trampolines in stats mode and collect the hits they record."""
+        hits = []
+        monkeypatch.setattr(
+            mutmut.mutation.trampoline,
+            "record_trampoline_hit",
+            lambda name, caller=None: hits.append(name),
+        )
+        set_mutant_under_test("stats")
+        set_dependency_tracking_depth(-1)
+        return hits
+
+    def test_dependency_tracking_depth_set_in_process_limits_hits(self, recorded_hits):
+        """
+        The stats run records only calls up to the dependency tracking depth given to set_dependency_tracking_depth().
+
+        A call at depth 1 (return_value called by call_return_value) is not recorded with depth 1.
+        """
+        set_dependency_tracking_depth(1)
+        assert call_return_value(2) == 2
+        assert recorded_hits == [f"{__name__}.x_call_return_value"]
+
+        recorded_hits.clear()
+        set_dependency_tracking_depth(-1)
+        assert call_return_value(2) == 2
+        assert recorded_hits == [f"{__name__}.x_call_return_value", f"{__name__}.x_return_value"]
+
+    def test_qualified_name_is_built_once_per_trampoline(self, recorded_hits, monkeypatch):
+        """
+        The stats run builds the qualified name of a trampolined function on its first call only.
+
+        A function in an inner loop runs millions of times in one test.
+        """
+        mutants = {}
+
+        @wrap_in_trampoline(mutants)
+        def return_value_once(a: int) -> int:
+            return a
+
+        def x_return_value_once__mutmut_orig(a: int) -> int:
+            return a
+
+        mutants["_mutmut_orig"] = x_return_value_once__mutmut_orig
+        mangle = Mock(wraps=mutmut.mutation.trampoline.mangled_name_from_mutant_name)
+        monkeypatch.setattr(mutmut.mutation.trampoline, "mangled_name_from_mutant_name", mangle)
+
+        for _ in range(3):
+            assert return_value_once(2) == 2
+
+        assert recorded_hits == [f"{__name__}.x_return_value_once"] * 3
+        assert mangle.call_count == 1

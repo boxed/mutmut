@@ -40,11 +40,13 @@ from time import process_time
 from typing import Any
 from typing import NamedTuple
 from typing import TypeVar
+from typing import cast
 
 from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.models.results import StatsResult
 from mutmut.mutation.trampoline import set_mutant_under_test
+from mutmut.reachability import merge_line_data
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import TestRunner
@@ -54,6 +56,7 @@ from mutmut.utils.logging_utils import get_log_file_path
 from mutmut.utils.logging_utils import get_logger
 from mutmut.utils.logging_utils import setup_file_logging
 from mutmut.utils.safe_setproctitle import safe_setproctitle as setproctitle
+from mutmut.workers.timeout import forget_timeout
 from mutmut.workers.timeout import register_timeout
 
 if sys.platform != "win32":
@@ -67,6 +70,14 @@ _TIMEOUT_EXIT_CODE = 36
 _FIRST_NTSTATUS_ERROR = 0xC0000000
 
 
+def _captured_output() -> str:
+    """Return the text collected by the active CatchOutput redirect, if any."""
+    strings = getattr(sys.stdout, "strings", None)
+    if strings is None:
+        strings = getattr(getattr(sys.stdout, "catcher", None), "strings", None)
+    return "".join(strings) if strings else ""
+
+
 def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
     """Append the child's traceback to *message* when the child sent one"""
     child_traceback = (data or {}).get("traceback")
@@ -75,7 +86,12 @@ def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
     return f"{message}\n\nTraceback from the child process:\n{child_traceback}"
 
 
-def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def run_in_fork_with_result(
+    fn: Callable[..., Any],
+    *args: Any,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> Any:
     """Fork a child to run a function, return its result via pipe.
 
     The parent process stays clean - child's imports don't affect parent.
@@ -100,13 +116,24 @@ def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
         os.close(read_fd)
         try:
             result = fn(*args, **kwargs)
+            payload: dict[str, Any] = {"ok": True, "value": result}
+            if capture_output:
+                payload["output"] = _captured_output()
             with os.fdopen(write_fd, "wb") as f:
-                pickle.dump({"ok": True, "value": result}, f)
+                pickle.dump(payload, f)
             os._exit(0)
         except Exception as e:
             try:
                 with os.fdopen(write_fd, "wb") as f:
-                    pickle.dump({"ok": False, "error": str(e), "traceback": traceback.format_exc()}, f)
+                    pickle.dump(
+                        {
+                            "ok": False,
+                            "error": str(e),
+                            "traceback": traceback.format_exc(),
+                            "output": _captured_output(),
+                        },
+                        f,
+                    )
             except Exception:
                 pass
             os._exit(1)
@@ -135,10 +162,17 @@ def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
     if not data.get("ok"):
         raise ChildProcessError(_with_child_traceback(f"Child failed: {data.get('error', 'unknown')}", data))
 
+    if capture_output:
+        return data["value"], data.get("output", "")
     return data["value"]
 
 
-def run_in_fork(fn: Callable[..., int], *args: Any, **kwargs: Any) -> int:
+def run_in_fork(
+    fn: Callable[..., int],
+    *args: Any,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> Any:
     """Fork a child to run a function, return its exit code.
 
     Use for operations that only need pass/fail result (clean test, forced fail).
@@ -151,18 +185,40 @@ def run_in_fork(fn: Callable[..., int], *args: Any, **kwargs: Any) -> int:
     Returns:
         Exit code from the child process.
     """
+    output_read_fd: int | None = None
+    output_write_fd: int | None = None
+    if capture_output:
+        output_read_fd, output_write_fd = os.pipe()
+
     pid = os.fork()
     if pid == 0:
         # Child: run function and exit with its return code
+        if output_read_fd is not None:
+            os.close(output_read_fd)
         try:
             exit_code = fn(*args, **kwargs)
-            os._exit(exit_code if isinstance(exit_code, int) else 0)
         except Exception:
-            os._exit(1)
+            exit_code = 1
+        if output_write_fd is not None:
+            try:
+                os.write(output_write_fd, _captured_output().encode())
+            finally:
+                os.close(output_write_fd)
+        os._exit(exit_code if isinstance(exit_code, int) else 0)
 
-    # Parent waits for child
+    # Parent reads the output before waiting, so a large output cannot deadlock
+    # the child on the pipe buffer.
+    if output_write_fd is not None:
+        os.close(output_write_fd)
+    output = ""
+    if output_read_fd is not None:
+        with os.fdopen(output_read_fd, "rb") as output_file:
+            output = output_file.read().decode()
     _, status = os.waitpid(pid, 0)
-    return os.waitstatus_to_exitcode(status)
+    exit_code = os.waitstatus_to_exitcode(status)
+    if capture_output:
+        return exit_code, output
+    return exit_code
 
 
 # Pipe messaging. Length-prefixed frames read with raw os.read() rather than a
@@ -645,6 +701,8 @@ class ForkServerRunner(MutantRunner):
                 return  # No children.
             if pid == 0:
                 return  # No more children ready.
+            # The pid is free for reuse now, so its wall timeout must not fire.
+            forget_timeout(pid)
 
             # Unknown pids (coverage helpers, pytest plugins, ...) are ignored.
             if pid not in running:
@@ -654,7 +712,7 @@ class ForkServerRunner(MutantRunner):
             exit_code = os.waitstatus_to_exitcode(status)
             duration = time.time() - child.start_time
             forkserver_logger.debug(f"Completed {child.mutant_name}: exit={exit_code} ({duration:.3f}s)")
-            send_message(result_fd, (child.mutant_name, exit_code))
+            send_message(result_fd, (child.mutant_name, exit_code, duration))
 
     def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
         if not tests:
@@ -726,7 +784,7 @@ class ForkServerRunner(MutantRunner):
                 continue
 
             try:
-                mutant_name, exit_code = recv_message(self.result_pipe_read)
+                mutant_name, exit_code, duration = recv_message(self.result_pipe_read)
             except EOFError as err:
                 self._check_forkserver_alive()
                 raise ForkServerCrashError(exit_code=-1, lost_mutants=list(self._pending), crash_log=None) from err
@@ -734,7 +792,7 @@ class ForkServerRunner(MutantRunner):
             self._pending.discard(mutant_name)
             self._pending_work.pop(mutant_name, None)
 
-            return MutantResult(mutant_name=mutant_name, exit_code=exit_code, duration=0.0)
+            return MutantResult(mutant_name=mutant_name, exit_code=exit_code, duration=duration)
 
     def pending_count(self) -> int:
         # Queued no-test results are submitted work nobody has collected yet.
@@ -789,7 +847,10 @@ class ForkServerRunner(MutantRunner):
         def in_child() -> T:
             return operation(self.test_runner_class(**self.test_runner_args))
 
-        result: T = run_in_fork_with_result(in_child)
+        result: T
+        result, output = run_in_fork_with_result(in_child, capture_output=True)
+        if output:
+            sys.stdout.write(output)
         return result
 
     def _exit_code_from_child(self, operation: Callable[[TestRunner], int]) -> int:
@@ -798,7 +859,10 @@ class ForkServerRunner(MutantRunner):
         def in_child() -> int:
             return operation(self.test_runner_class(**self.test_runner_args))
 
-        return run_in_fork(in_child)
+        exit_code, output = cast(tuple[int, str], run_in_fork(in_child, capture_output=True))
+        if output:
+            sys.stdout.write(output)
+        return exit_code
 
     def collect_stats(self, tests: Iterable[str] | None) -> int:
         """Collect stats in a child, then merge what it measured back into state()."""
@@ -812,6 +876,7 @@ class ForkServerRunner(MutantRunner):
                 duration_by_test=dict(state().duration_by_test),
                 stats_time=state().stats_time or 0.0,
                 function_dependencies=dict(state().function_dependencies),
+                lines_by_function_and_test=state().lines_by_function_and_test,
             ).to_dict()
 
         result = StatsResult.from_dict(self._run_in_child(run_stats))
@@ -822,14 +887,13 @@ class ForkServerRunner(MutantRunner):
         state().stats_time = result.stats_time
         for k, v in result.function_dependencies.items():
             state().function_dependencies[k] = v
+        merge_line_data(state().lines_by_function_and_test, result.lines_by_function_and_test)
 
         return result.exit_code
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
         tests_list = list(tests)
-        return self._exit_code_from_child(
-            lambda child_runner: child_runner.run_tests(mutant_name=None, tests=tests_list)
-        )
+        return self._exit_code_from_child(lambda child_runner: child_runner.run_clean_tests(tests=tests_list))
 
     def run_forced_fail(self) -> int:
         return self._exit_code_from_child(lambda child_runner: child_runner.run_forced_fail())
@@ -902,6 +966,8 @@ class ForkRunner(MutantRunner):
 
         pid, wait_status = os.wait()
         exit_code = os.waitstatus_to_exitcode(wait_status)
+        # The pid is free for reuse now, so its wall timeout must not fire.
+        forget_timeout(pid)
 
         worker = self._running.pop(pid)
         duration = (datetime.now() - worker.start_time).total_seconds()
@@ -935,7 +1001,7 @@ class ForkRunner(MutantRunner):
         return self.test_runner.run_stats(tests=tests or [])
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_tests(mutant_name=None, tests=tests)
+        return self.test_runner.run_clean_tests(tests=tests)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()
@@ -989,6 +1055,15 @@ class SpawnRunner(MutantRunner):
             encoding="utf-8",
         )
 
+    @staticmethod
+    def _send_job(process: subprocess.Popen[str], job: str) -> None:
+        assert process.stdin is not None
+        try:
+            process.stdin.write(job)
+            process.stdin.close()
+        except OSError:
+            pass  # The worker died while idle, or was killed. Its exit code is reported like any other result.
+
     def _report_exit(self, process: subprocess.Popen[str]) -> None:
         process.wait()
         self._exited_pids.put(process.pid)
@@ -1001,13 +1076,12 @@ class SpawnRunner(MutantRunner):
         process = self._idle.pop() if self._idle else self._start_worker()
         # Run fast tests first.
         tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
-        assert process.stdin is not None
-        try:
-            # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
-            process.stdin.write(json.dumps({"mutant_name": mutant_name, "tests": tests_sorted}) + "\n")
-            process.stdin.close()
-        except OSError:
-            pass  # The worker died while idle. Its exit code is reported like any other result.
+        # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
+        job = json.dumps({"mutant_name": mutant_name, "tests": tests_sorted}) + "\n"
+        # A worker reads its job only once it has imported pytest. A job larger than the pipe
+        # buffer (4 KiB on Windows) would block this thread until then, and no other worker
+        # would get a job meanwhile.
+        Thread(target=self._send_job, args=(process, job), daemon=True).start()
 
         cfg = config()
         wall_time_limit_s = (estimated_time + cfg.timeout_constant) * cfg.timeout_multiplier
@@ -1084,7 +1158,7 @@ class SpawnRunner(MutantRunner):
         return self.test_runner.run_stats(tests=tests or [])
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_tests(mutant_name=None, tests=tests)
+        return self.test_runner.run_clean_tests(tests=tests)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()

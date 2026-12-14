@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from pathlib import Path
 
@@ -361,6 +362,7 @@ do_not_mutate = ["**/test_*.py"]
 do_not_mutate_patterns = ['logger\.\w+\(']
 pytest_add_cli_args = ["-x", "--tb=short"]
 pytest_add_cli_args_test_selection = ["--no-header"]
+pytest_add_cli_args_clean_run = ["-n", "auto"]
 also_copy = ["fixtures"]
 mutate_only_covered_lines = true
 type_check_command = ["mypy", "--strict"]
@@ -380,6 +382,7 @@ timeout_constant = 0.5
         assert config.do_not_mutate_patterns == [r"logger\.\w+\("]
         assert config.pytest_add_cli_args == ["-x", "--tb=short"]
         assert config.pytest_add_cli_args_test_selection == ["--no-header"]
+        assert config.pytest_add_cli_args_clean_run == ["-n", "auto"]
         assert Path("fixtures") in config.also_copy
         assert config.mutate_only_covered_lines is True
         assert config.type_check_command == ["mypy", "--strict"]
@@ -415,6 +418,16 @@ disable_mutation_types = ["string.typo"]
 
         with pytest.raises(ValueError, match=r"Unknown mutation type\(s\): string\.typo"):
             _load_config()
+
+    def test_mutant_processes_do_not_import_libcst(self, in_tmp_dir: Path):
+        """Under process_isolation = "spawn" every mutant starts a new process, which imports these modules."""
+        (in_tmp_dir / "src").mkdir()
+        code = (
+            "import sys, mutmut.mutation.trampoline, mutmut.workers.spawn_worker, mutmut.configuration as c;"
+            " c.config(); print(sorted(m for m in sys.modules if m.split('.')[0] == 'libcst'))"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "[]"
 
     def test_also_copy_includes_defaults(self, in_tmp_dir: Path):
         (in_tmp_dir / "src").mkdir()

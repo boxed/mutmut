@@ -18,14 +18,18 @@ from os.path import isfile
 from pathlib import Path
 from typing import Any
 
-from mutmut.mutation.mutators import mutation_type_names
-
 
 def _mutation_type_matches(configured_type: str, mutation_type: str) -> bool:
     return mutation_type == configured_type or mutation_type.startswith(f"{configured_type}.")
 
 
 def _validate_mutation_types(configured_types: list[str]) -> None:
+    if not configured_types:
+        return
+    # Imported here: mutators imports libcst, and every process that runs a mutant loads
+    # this module. Under process_isolation = "spawn" each of them would pay for libcst.
+    from mutmut.mutation.mutators import mutation_type_names
+
     invalid_types = [
         configured_type
         for configured_type in configured_types
@@ -262,6 +266,8 @@ def _load_config() -> Config:
         resolved_mutated_source_paths=resolved_mutated_source_paths,
         pytest_add_cli_args=s("pytest_add_cli_args", []),
         pytest_add_cli_args_test_selection=pytest_add_cli_args_test_selection,
+        pytest_add_cli_args_clean_run=s("pytest_add_cli_args_clean_run", []),
+        pytest_add_cli_args_stats_run=s("pytest_add_cli_args_stats_run", []),
         timeout_multiplier=s("timeout_multiplier", 15.0),
         timeout_constant=s("timeout_constant", 1.0),
         type_check_command=s("type_check_command", []),
@@ -322,6 +328,11 @@ class Config:
     disable_mutation_types: list[str] = field(default_factory=list)
     record_all_killers: bool = False
     preload_modules: list[str] = field(default_factory=list)
+    # Only the clean run gets these, which decides whether the run goes on, so no verdict depends on them.
+    pytest_add_cli_args_clean_run: list[str] = field(default_factory=list)
+    # Only the stats run gets these, for running it under pytest-xdist; selecting tests is
+    # pytest_add_cli_args_test_selection's job, so these stay out of the fingerprint.
+    pytest_add_cli_args_stats_run: list[str] = field(default_factory=list)
 
     def config_fingerprint(self) -> dict[str, str]:
         """Hash the config fields that can change cached mutant *results*, grouped so the

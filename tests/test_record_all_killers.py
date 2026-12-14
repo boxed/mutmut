@@ -10,6 +10,7 @@ import pytest
 import mutmut
 from mutmut.__main__ import PytestRunner
 from mutmut.__main__ import _run
+from mutmut.runners.harness import BadTestExecutionCommandsException
 from mutmut.runners.harness import read_killers
 
 
@@ -31,7 +32,7 @@ def test_every_failing_test_is_recorded_and_x_is_dropped(tmp_path, monkeypatch):
 
     def fake_execute_pytest(self, params, **kwargs):
         calls.append(params)
-        (collector,) = kwargs["plugins"]
+        (collector,) = [p for p in kwargs["plugins"] if hasattr(p, "killers")]
         collector.pytest_runtest_logreport(_report("tests/test_a.py::test_one", failed=True))
         collector.pytest_runtest_logreport(_report("tests/test_a.py::test_two", failed=False))
         collector.pytest_runtest_logreport(_report("tests/test_b.py::test_three", failed=True))
@@ -74,7 +75,7 @@ def test_default_run_stops_at_first_failure_and_records_nothing(tmp_path, monkey
         PytestRunner().run_tests(mutant_name="pkg.x_f__mutmut_3", tests=[])
 
         assert "-x" in calls[0][0]
-        assert "plugins" not in calls[0][1]
+        assert not any(hasattr(p, "killers") for p in calls[0][1].get("plugins", []))
         assert read_killers("pkg.x_f__mutmut_3") is None
     finally:
         mutmut._reset_globals()
@@ -138,5 +139,22 @@ def test_run_records_killers_and_forgets_stale_ones(tmp_path, monkeypatch, proce
 
         run(record_all_killers=False)
         assert read_killers("calc.x_add__mutmut_1") is None
+    finally:
+        mutmut._reset_globals()
+
+
+def test_an_import_failure_is_still_a_kill_when_recording_killers(tmp_path, monkeypatch):
+    """The import failure collector runs alongside the killer collector."""
+
+    def fake_execute_pytest(self, params, **kwargs):
+        (import_failure,) = [p for p in kwargs["plugins"] if hasattr(p, "import_failed")]
+        import_failure.import_failed = True
+        raise BadTestExecutionCommandsException(params)
+
+    monkeypatch.setattr(PytestRunner, "execute_pytest", fake_execute_pytest)
+    _setup(tmp_path, monkeypatch, record_all_killers=True)
+    try:
+        assert PytestRunner().run_tests(mutant_name="pkg.x_f__mutmut_3", tests=[]) == 1
+        assert read_killers("pkg.x_f__mutmut_3") == []
     finally:
         mutmut._reset_globals()

@@ -12,7 +12,14 @@ from typing import Any
 from mutmut.configuration import ForkServerWarmup
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.reachability import credit_line_hits
+from mutmut.reachability import discard_line_hits
+from mutmut.reachability import forget_line_data_of_tests
+from mutmut.reachability import merge_line_data
+from mutmut.reachability import start_line_recorder
+from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
+from mutmut.stats import parse_line_ranges
 from mutmut.stats import save_stats
 from mutmut.utils.file_utils import change_cwd
 from mutmut.utils.format_utils import strip_prefix
@@ -21,6 +28,7 @@ if TYPE_CHECKING:
     from coverage import Coverage
 
     from mutmut.configuration import Config
+    from mutmut.runners.import_failure import ImportFailureCollector
 
 
 class CollectTestsFailedException(Exception):
@@ -37,6 +45,11 @@ def unused(*_: object) -> None:
     pass
 
 
+def _with_xdist_worker(pytest_args: list[str]) -> list[str]:
+    """Load mutmut's pytest-xdist worker plugin along with run-specific pytest arguments."""
+    return ["-p", "mutmut.runners.xdist_worker", *pytest_args] if pytest_args else []
+
+
 class TestRunner(ABC):
     def run_stats(self, *, tests: Iterable[str]) -> int:
         raise NotImplementedError()
@@ -49,6 +62,10 @@ class TestRunner(ABC):
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         raise NotImplementedError()
+
+    def run_clean_tests(self, *, tests: Iterable[str]) -> int:
+        """Run the tests against the unmutated code, which only gates the run."""
+        return self.run_tests(mutant_name=None, tests=tests)
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         raise NotImplementedError()
@@ -87,6 +104,7 @@ class ListAllTestsResult:
         )
         for test_name in obsolete:
             state().duration_by_test.pop(test_name, None)
+        forget_line_data_of_tests(obsolete)
         print(f"Removed {len(obsolete)} obsolete test names")
         save_stats()
 
@@ -111,10 +129,32 @@ def read_killers(mutant_name: str) -> list[str] | None:
     return [line for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
+class _KillerCollector:
+    """Records every test that fails against a mutant, for ``record_all_killers``."""
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+        self.killers: set[str] = set()
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        # Failing in setup or teardown kills the mutant too, as it does without this option.
+        if report.failed:
+            self.killers.add(strip_prefix(report.nodeid, prefix=self.prefix))
+
+    def save(self, path: Path) -> None:
+        # Write to a temporary file and rename it, so a reader never sees a partial list.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = path.with_name(f"{path.name}.tmp")
+        temporary_path.write_text("".join(f"{nodeid}\n" for nodeid in sorted(self.killers)), encoding="utf-8")
+        os.replace(temporary_path, path)
+
+
 class PytestRunner(TestRunner):
     def __init__(self) -> None:
         self._pytest_add_cli_args: list[str] = config().pytest_add_cli_args
         self._pytest_add_cli_args_test_selection: list[str] = config().pytest_add_cli_args_test_selection
+        self._pytest_add_cli_args_clean_run: list[str] = config().pytest_add_cli_args_clean_run
+        self._pytest_add_cli_args_stats_run: list[str] = config().pytest_add_cli_args_stats_run
 
     def warm_up(self) -> None:
         """Pre-load test infrastructure per the ``forkserver_warmup`` config.
@@ -162,6 +202,10 @@ class PytestRunner(TestRunner):
         return pytest_args
 
     def run_stats(self, *, tests: Iterable[str]) -> int:
+        import pytest
+
+        from mutmut.runners import xdist_worker
+
         mutants_dir = get_mutants_dir()
         prefix = f"{mutants_dir.as_posix().rstrip('/')}/"
 
@@ -173,17 +217,22 @@ class PytestRunner(TestRunner):
                 # them. Drop those hits instead of crediting the first test.
                 unused(session)
                 state()._stats.clear()
+                discard_line_hits()
 
             # noinspection PyMethodMayBeStatic
             def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
                 state().duration_by_test[nodeid] = 0
 
             # noinspection PyMethodMayBeStatic
+            # trylast: credit what fixture teardowns run to this test, not to the next one
+            @pytest.hookimpl(trylast=True)
             def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
                 unused(nextitem)
+                test_name = strip_prefix(item.nodeid, prefix=prefix)
                 for function in state()._stats:
-                    state().tests_by_mangled_function_name[function].add(strip_prefix(item.nodeid, prefix=prefix))
+                    state().tests_by_mangled_function_name[function].add(test_name)
                 state()._stats.clear()
+                credit_line_hits(test_name, state().lines_by_function_and_test)
 
             # noinspection PyMethodMayBeStatic
             def pytest_runtest_makereport(self, item: Any, call: Any) -> None:
@@ -191,42 +240,85 @@ class PytestRunner(TestRunner):
                     return
                 state().duration_by_test[item.nodeid] += call.duration
 
-        stats_collector = StatsCollector()
+            # Under pytest-xdist the tests run in workers: the controller sees each report,
+            # which xdist gives a ``node``, and the workers return the hits (xdist_worker).
+            # noinspection PyMethodMayBeStatic
+            def pytest_runtest_logreport(self, report: Any) -> None:
+                if getattr(report, "node", None) is not None and report.when == "call":
+                    state().duration_by_test[report.nodeid] += report.duration
 
-        with change_cwd(mutants_dir):
-            return int(self.execute_pytest(self._pytest_args_regular_run(tests), plugins=[stats_collector]))
+            # noinspection PyMethodMayBeStatic
+            @pytest.hookimpl(optionalhook=True)
+            def pytest_configure_node(self, node: Any) -> None:
+                node.workerinput[xdist_worker.PROJECT_ROOT] = str(project_root)
+                node.workerinput[xdist_worker.PREFIX] = prefix
+
+            # noinspection PyMethodMayBeStatic
+            @pytest.hookimpl(optionalhook=True)
+            def pytest_testnodedown(self, node: Any, error: Any) -> None:
+                unused(error)
+                output = getattr(node, "workeroutput", {})
+                for function, tests_of_function in output.get(xdist_worker.TESTS_BY_FUNCTION, {}).items():
+                    state().tests_by_mangled_function_name[function].update(tests_of_function)
+                for function, callers in output.get(xdist_worker.FUNCTION_DEPENDENCIES, {}).items():
+                    state().function_dependencies[function].update(callers)
+                merge_line_data(
+                    state().lines_by_function_and_test,
+                    {
+                        function: {test: parse_line_ranges(lines) for test, lines in lines_by_test.items()}
+                        for function, lines_by_test in output.get(xdist_worker.LINES_BY_FUNCTION, {}).items()
+                    },
+                )
+
+        stats_collector = StatsCollector()
+        project_root = Path.cwd()
+        pytest_args = self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_stats_run)
+
+        start_line_recorder()
+        try:
+            with change_cwd(mutants_dir):
+                return int(self.execute_pytest(pytest_args, plugins=[stats_collector]))
+        finally:
+            stop_line_recorder()
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
-        if mutant_name is not None and config().record_all_killers:
-            return self._run_tests_recording_killers(mutant_name, tests)
+        import_failure: ImportFailureCollector | None = None
+        killer_collector: _KillerCollector | None = None
+        plugins: list[object] = []
+        pytest_args = self._pytest_args_regular_run(tests)
+        if mutant_name is not None:
+            from mutmut.runners.import_failure import ImportFailureCollector
+
+            import_failure = ImportFailureCollector()
+            plugins.append(import_failure)
+            if config().record_all_killers:
+                killer_collector = _KillerCollector(prefix=f"{get_mutants_dir().as_posix().rstrip('/')}/")
+                plugins.append(killer_collector)
+                # --maxfail=0 (no limit) replaces -x, and also overrides an -x in the project's addopts.
+                pytest_args = ["--maxfail=0" if arg == "-x" else arg for arg in pytest_args]
+
         with change_cwd(get_mutants_dir()):
-            return int(self.execute_pytest(self._pytest_args_regular_run(tests)))
-
-    def _run_tests_recording_killers(self, mutant_name: str, tests: Iterable[str]) -> int:
-        """Run every selected test against the mutant (no ``-x``) and record each one that fails."""
-        killers_path = killers_file(mutant_name)
-        prefix = f"{get_mutants_dir().as_posix().rstrip('/')}/"
-
-        class KillerCollector:
-            def __init__(self) -> None:
-                self.killers: set[str] = set()
-
-            def pytest_runtest_logreport(self, report: Any) -> None:
-                # Failing in setup or teardown kills the mutant too, as it does without this option.
-                if report.failed:
-                    self.killers.add(strip_prefix(report.nodeid, prefix=prefix))
-
-        collector = KillerCollector()
-        # --maxfail=0 (no limit) replaces -x, and also overrides an -x in the project's addopts.
-        pytest_args = ["--maxfail=0" if arg == "-x" else arg for arg in self._pytest_args_regular_run(tests)]
-        with change_cwd(get_mutants_dir()):
-            exit_code = int(self.execute_pytest(pytest_args, plugins=[collector]))
-        # Write to a temporary file and rename it, so a reader never sees a partial list.
-        killers_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = killers_path.with_name(f"{killers_path.name}.tmp")
-        temporary_path.write_text("".join(f"{nodeid}\n" for nodeid in sorted(collector.killers)), encoding="utf-8")
-        os.replace(temporary_path, killers_path)
+            try:
+                exit_code = int(self.execute_pytest(pytest_args, plugins=plugins))
+            except BadTestExecutionCommandsException:
+                if import_failure is not None and import_failure.import_failed:
+                    exit_code = 1
+                else:
+                    raise
+        if killer_collector is not None:
+            assert mutant_name is not None
+            killer_collector.save(killers_file(mutant_name))
+        if import_failure is not None and import_failure.import_failed:
+            return 1
         return exit_code
+
+    def run_clean_tests(self, *, tests: Iterable[str]) -> int:
+        with change_cwd(get_mutants_dir()):
+            return int(
+                self.execute_pytest(
+                    self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_clean_run)
+                )
+            )
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         with change_cwd(get_mutants_dir()), cov.collect():

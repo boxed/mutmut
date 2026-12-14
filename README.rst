@@ -67,6 +67,16 @@ You can also write a mutant to disk from the `browse` interface, or via
 `mutmut apply <mutant>`. You should **REALLY** have the file you mutate under
 source code control and committed before you apply a mutant!
 
+To read the results in a browser, or share them with someone who doesn't run
+mutmut, `mutmut export-html` writes a static report to `html/` (change it with
+`--output`), with one page per source file. Pass files or directories, like
+`mutmut export-html src/my_lib/`, to report on only those. Each page shows the
+source with the lines that have mutants highlighted, and the diff of each
+mutant under the line it changes. Like `browse`, it hides killed mutants unless
+you pass `--show-killed`, and lists shadowed mutants inside the mutant that
+shadows them. The report only reads the results of the last `mutmut run`; use
+`browse` to retest. You may want to add `html/` to your `.gitignore`.
+
 
 If during the installation you get an error for the `libcst` dependency mentioning the lack of a rust compiler on your system, it is because your architecture does not have a prebuilt binary for `libcst` and it requires both `rustc` and `cargo` from the `rust toolchain <https://www.rust-lang.org/tools/install>`_ to be built. This is known for at least the `x86_64-darwin` architecture.
 
@@ -163,6 +173,25 @@ is counted towards the limit, 3rd party libraries are ignored. In your `setup.cf
 A lower value will increase mutation speed and lead to more localized tests,
 but will also lead to more surviving mutants that would otherwise have been
 caught.
+
+
+Which tests run for a mutant
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The stats run records which tests call each mutated function. On Python 3.12
+and later it also records, with ``sys.monitoring``, which lines of the function
+each test runs. A mutant then only gets the tests that ran the statement it
+changes: a test that never gets to that statement cannot notice the mutant. A
+mutant on a line that no test runs is reported as "no tests" without running
+anything, like a mutant in a function that no test calls.
+
+``mutmut tests-for-mutant <name>`` lists the tests a mutant gets. If a function
+changed since the stats run, its mutants get every test that calls it until the
+stats are collected again. A change elsewhere, say in a helper that decides
+which branch a test takes, is not noticed, just as with the tests per function:
+delete ``mutants/mutmut-stats.json`` to collect the stats again. Mutants in
+default argument values always get every test that calls the function. On
+older Pythons, mutants get every test that calls their function.
 
 
 Exclude files from mutation
@@ -596,6 +625,15 @@ You can add and override pytest arguments:
     # you can specify a diferent pytest ini file to be used
     pytest_add_cli_args = ["-c", "mutmut_pytest.ini"]
     also_copy = ["mutmut_pytest.ini"]
+
+    # for CLI args of the clean run alone, the run of the unmutated code that decides
+    # whether mutation testing starts; the stats run and the run of each mutant leave them
+    # out, so the clean run can spread over pytest-xdist workers
+    pytest_add_cli_args_clean_run = ["-n", "auto"]
+
+    # for CLI args of the stats run alone, the run that records which tests reach which
+    # function; under pytest-xdist each worker records its tests and returns them to mutmut
+    pytest_add_cli_args_stats_run = ["-n", "auto"]
 
 
 Detecting dependency and config changes

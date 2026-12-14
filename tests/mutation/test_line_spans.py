@@ -69,6 +69,7 @@ def spans_from_libcst(code: str) -> dict[str, tuple[int, int]]:
         pytest.param("def f():\n    return 1", id="no trailing newline"),
         pytest.param("# leading comment\n\n\ndef f():\n    return 1\n", id="leading comments"),
         pytest.param("class C:\n    def m(self):\n        return 1\n", id="method"),
+        pytest.param("class C:\n    class D:\n        def m(self):\n            return 1\n", id="nested class"),
         pytest.param("class C:\n\tdef m(self):\n\t\treturn 1\n", id="tabs"),
         pytest.param("def f():\r\n    return 1\r\n", id="crlf"),
         pytest.param("class Klaß:\n    def méthod(self):\n        return 1\n", id="non-ascii names"),
