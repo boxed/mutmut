@@ -54,6 +54,30 @@ emoji_by_status = {
 
 exit_code_to_emoji = {exit_code: emoji_by_status[status] for exit_code, status in status_by_exit_code.items()}
 
+# `mutmut run --exit-code` exits with these OR-ed together, over the mutants of the run. 1, 2, 4 and 8 are the
+# exit codes of mutmut 2.
+run_exit_code_by_status = {
+    "killed": 0,
+    "caught by type check": 0,
+    "skipped": 0,
+    "survived": 2,
+    "no tests": 2,
+    "timeout": 4,
+    "suspicious": 8,
+    "segfault": 16,
+    # the run did not get a result for the mutant
+    "not checked": 1,
+    "check was interrupted by user": 1,
+}
+
+
+def run_exit_code(exit_codes: Iterable[int | None], *, interrupted: bool) -> int:
+    """The exit code of ``mutmut run --exit-code`` for the results of the mutants in the run."""
+    code = 1 if interrupted else 0
+    for exit_code in exit_codes:
+        code |= run_exit_code_by_status[status_by_exit_code[exit_code]]
+    return code
+
 
 @dataclass
 class Stat:
