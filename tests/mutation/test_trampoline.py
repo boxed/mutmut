@@ -379,6 +379,104 @@ class TestAsyncAndGeneratorFunc:
         assert inspect.isasyncgenfunction(async_generator_func)
 
 
+mutants_func_with_defaults = {}
+mutants_async_func_with_defaults = {}
+mutants_generator_func_with_defaults = {}
+mutants_async_generator_func_with_defaults = {}
+mutants_holder_make = {}
+
+
+@wrap_in_trampoline(mutants_func_with_defaults)
+def func_with_defaults(name: str, greeting: str = "hello", *, punct: str = "!") -> str:
+    return greeting + " " + name + punct
+
+
+def func_with_defaults__mutmut_orig(name: str, greeting: str = "hello", *, punct: str = "!") -> str:
+    return greeting + " " + name + punct
+
+
+mutants_func_with_defaults["_mutmut_orig"] = func_with_defaults__mutmut_orig
+
+
+@wrap_in_trampoline(mutants_async_func_with_defaults)
+async def async_func_with_defaults(a: int, b: int = 2, *, c: int = 3) -> int:
+    return a + b + c
+
+
+@wrap_in_trampoline(mutants_generator_func_with_defaults)
+def generator_func_with_defaults(a: int, b: int = 2, *, c: int = 3):
+    yield a + b + c
+
+
+@wrap_in_trampoline(mutants_async_generator_func_with_defaults)
+async def async_generator_func_with_defaults(a: int, b: int = 2, *, c: int = 3):
+    yield a + b + c
+
+
+class DefaultsHolder:
+    @classmethod
+    @wrap_in_trampoline(mutants_holder_make, is_classmethod=True)
+    def make(cls, size: int = 4, *, fill: str = "x") -> str:
+        return fill * size
+
+    @classmethod
+    def make__mutmut_orig(cls, size: int = 4, *, fill: str = "x") -> str:
+        return fill * size
+
+
+mutants_holder_make["_mutmut_orig"] = DefaultsHolder.make__mutmut_orig
+
+
+class TestDefaultsArePreserved:
+    """Code that reads ``__defaults__`` or ``__kwdefaults__`` gets the function's own values."""
+
+    def test_function_defaults(self):
+        assert func_with_defaults.__defaults__ == ("hello",)
+        assert func_with_defaults.__kwdefaults__ == {"punct": "!"}
+
+    @pytest.mark.parametrize(
+        "func",
+        [async_func_with_defaults, generator_func_with_defaults, async_generator_func_with_defaults],
+    )
+    def test_defaults_of_async_and_generator_functions(self, func):
+        assert func.__defaults__ == (2,)
+        assert func.__kwdefaults__ == {"c": 3}
+
+    def test_function_without_defaults(self):
+        assert simple_func.__defaults__ is None
+        assert simple_func.__kwdefaults__ is None
+
+    def test_classmethod_defaults(self):
+        assert DefaultsHolder.make.__func__.__defaults__ == (4,)
+        assert DefaultsHolder.make.__func__.__kwdefaults__ == {"fill": "x"}
+
+    def test_calls_still_use_the_defaults_of_the_called_function(self):
+        set_mutant_under_test("")
+        assert func_with_defaults("ada") == "hello ada!"
+        assert func_with_defaults("ada", "hi", punct="?") == "hi ada?"
+        assert DefaultsHolder.make() == "xxxx"
+        assert DefaultsHolder.make(2, fill="y") == "yy"
+
+    def test_defaults_are_the_originals_while_a_mutant_is_active(self):
+        """Like ``inspect.signature``, the attributes describe the function as written."""
+        mutants_func_with_defaults["func_with_defaults__mutmut_1"] = lambda name, greeting="XX", *, punct="!": "mutated"
+        try:
+            set_mutant_under_test("test_trampoline.func_with_defaults__mutmut_1")
+            assert func_with_defaults("ada") == "mutated"
+            assert func_with_defaults.__defaults__ == ("hello",)
+        finally:
+            del mutants_func_with_defaults["func_with_defaults__mutmut_1"]
+            set_mutant_under_test("")
+
+    def test_signature_is_unchanged(self):
+        assert (
+            str(inspect.signature(func_with_defaults))
+            == "(name: str, greeting: str = 'hello', *, punct: str = '!') -> str"
+        )
+        # the wrapper's own signature can still be read
+        assert str(inspect.signature(func_with_defaults, follow_wrapped=False)) == "(*args, **kwargs) -> str"
+
+
 class TestAsyncGeneratorProtocolForwarding:
     """The async-generator wrapper must transparently forward aclose/athrow/asend.
 
