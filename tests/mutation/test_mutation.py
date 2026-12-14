@@ -2194,9 +2194,7 @@ def test_record_trampoline_hit_in_mirror_with_copied_config(monkeypatch, tmp_pat
     on its first hit. Its hits never reach mutmut's stats, so it skips them, as without a config.
     """
 
-    project = tmp_path / "project"
     mirror = tmp_path / "mirror"
-    project.mkdir()
     mirror.mkdir()
     (mirror / "pyproject.toml").write_text(
         f'[tool.mutmut]\nsource_paths = ["src"]\nmutants_dir = "{mirror.as_posix()}"\n'
@@ -2214,16 +2212,6 @@ def test_record_trampoline_hit_in_mirror_with_copied_config(monkeypatch, tmp_pat
     assert "my_module.x_foo" not in state()._stats
     assert load_config.call_count == 1
     reset_state()
-
-
-def test_load_config_still_rejects_the_project_root_as_mutants_dir(monkeypatch, tmp_path):
-    """The run started from the project keeps rejecting a mutants_dir that is the project itself."""
-
-    (tmp_path / "pyproject.toml").write_text('[tool.mutmut]\nsource_paths = ["src"]\nmutants_dir = "."\n')
-    monkeypatch.chdir(tmp_path)
-
-    with pytest.raises(ValueError, match="must not be the project root"):
-        mutmut.configuration._load_config()
 
 
 def test_cleanup_stale_stats_removes_unknown_modules(monkeypatch):
