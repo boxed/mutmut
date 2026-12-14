@@ -25,12 +25,10 @@ class ImportFailureCollector:
         if report.failed:
             self.import_failed = True
 
-    @pytest.hookimpl(wrapper=True)
-    def pytest_load_initial_conftests(
-        self, early_config: Any, args: Any, parser: Any
-    ) -> Generator[None, object, object]:
-        try:
-            return (yield)
-        except ConftestImportFailure:
+    # An old-style hookwrapper: the new style (wrapper=True) needs pluggy 1.2, and the
+    # pytest versions mutmut supports can run with an older one.
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_load_initial_conftests(self, early_config: Any, args: Any, parser: Any) -> Generator[None, Any, None]:
+        outcome = yield
+        if outcome.excinfo is not None and isinstance(outcome.excinfo[1], ConftestImportFailure):
             self.import_failed = True
-            raise
