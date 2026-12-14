@@ -22,6 +22,7 @@ Unreleased
 * Fix the wall-clock timeout sending ``SIGXCPU`` to a pid after its worker had exited, when the OS may have given that pid to another process. One refused signal (``PermissionError``) also stopped every later wall-clock timeout of the run (`#670`)
 * Fix ``__defaults__`` and ``__kwdefaults__`` of mutated functions being ``None`` since 3.6.0 (`#691`)
 * Fix test files deleted from the project still running from the mutants directory (`#636`)
+* Fix the stats run failing when a test starts a fresh Python process in the mutants directory and ``mutants_dir`` is an absolute path, or a relative one that points back to that directory: the process read the config mutmut copied there and rejected its ``mutants_dir`` (`#698`)
 * Fix ``mutmut print-time-estimates`` deleting the map of which tests cover which functions from the stats cache (`#689`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)

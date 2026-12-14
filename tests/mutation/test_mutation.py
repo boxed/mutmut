@@ -2184,6 +2184,36 @@ def test_record_trampoline_hit_without_resolvable_config(monkeypatch, tmp_path):
     reset_state()
 
 
+def test_record_trampoline_hit_in_mirror_with_copied_config(monkeypatch, tmp_path):
+    """
+    A trampoline hit in a fresh process started in the mutants dir is skipped instead of crashing (#698).
+
+    mutmut copies the project's config into the mutants dir. When ``mutants_dir`` is absolute, or
+    relative to the project, the copied value names the mutants dir itself as seen from there,
+    and validating it fails. A test can still start a fresh process there, which reads that config
+    on its first hit. Its hits never reach mutmut's stats, so it skips them, as without a config.
+    """
+
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    (mirror / "pyproject.toml").write_text(
+        f'[tool.mutmut]\nsource_paths = ["src"]\nmutants_dir = "{mirror.as_posix()}"\n'
+    )
+
+    reset_state()
+    monkeypatch.chdir(mirror)
+    monkeypatch.setattr(mutmut.stats, "_config_unavailable", False)
+    load_config = Mock(wraps=mutmut.configuration._load_config)
+    monkeypatch.setattr(mutmut.configuration, "_load_config", load_config)
+
+    record_trampoline_hit("my_module.x_foo")
+    record_trampoline_hit("my_module.x_foo")
+
+    assert "my_module.x_foo" not in state()._stats
+    assert load_config.call_count == 1
+    reset_state()
+
+
 def test_cleanup_stale_stats_removes_unknown_modules(monkeypatch):
     """_cleanup_stale_stats removes test associations for modules not in current_function_hashes."""
 
