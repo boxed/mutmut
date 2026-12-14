@@ -67,6 +67,16 @@ You can also write a mutant to disk from the `browse` interface, or via
 `mutmut apply <mutant>`. You should **REALLY** have the file you mutate under
 source code control and committed before you apply a mutant!
 
+To read the results in a browser, or share them with someone who doesn't run
+mutmut, `mutmut export-html` writes a static report to `html/` (change it with
+`--output`), with one page per source file. Pass files or directories, like
+`mutmut export-html src/my_lib/`, to report on only those. Each page shows the
+source with the lines that have mutants highlighted, and the diff of each
+mutant under the line it changes. Like `browse`, it hides killed mutants unless
+you pass `--show-killed`, and lists shadowed mutants inside the mutant that
+shadows them. The report only reads the results of the last `mutmut run`; use
+`browse` to retest. You may want to add `html/` to your `.gitignore`.
+
 
 If during the installation you get an error for the `libcst` dependency mentioning the lack of a rust compiler on your system, it is because your architecture does not have a prebuilt binary for `libcst` and it requires both `rustc` and `cargo` from the `rust toolchain <https://www.rust-lang.org/tools/install>`_ to be built. This is known for at least the `x86_64-darwin` architecture.
 
