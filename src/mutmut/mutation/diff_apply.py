@@ -8,10 +8,13 @@ from difflib import unified_diff
 from pathlib import Path
 
 import libcst as cst
+from libcst.metadata import MetadataWrapper
+from libcst.metadata import PositionProvider
 
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
+from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.trampoline_templates import CLASS_NAME_SEPARATOR
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
@@ -52,15 +55,34 @@ def find_top_level_function_or_method(module: cst.Module, name: str) -> cst.Func
     return None
 
 
-def find_function(module: cst.Module, name: str, class_name: str | None) -> cst.FunctionDef | None:
+def find_function(
+    module: cst.Module, name: str, class_name: str | None, source_span: SourceSpan | None = None
+) -> cst.FunctionDef | None:
     """Find the top-level function `name`, or the method `name` of the class `class_name`.
 
-    `class_name` of a nested class is joined by `CLASS_NAME_SEPARATOR` as in a mutant key (`OuterǁInner`)."""
-    for function_class_name, function in functions_and_methods(module.body):
-        if function_class_name == class_name and function.name.value == name:
-            return function
+    `class_name` of a nested class is joined by `CLASS_NAME_SEPARATOR` as in a mutant key (`OuterǁInner`).
 
-    return None
+    A name can be defined more than once in the same scope, most commonly by `@overload` stubs
+    followed by the implementation.
+
+    :param source_span: Where the mutant is in the source file. If given, the definition that
+        contains it is returned. Otherwise, or if no definition contains it, the first one is."""
+    definitions = [
+        function
+        for function_class_name, function in functions_and_methods(module.body)
+        if function_class_name == class_name and function.name.value == name
+    ]
+
+    if source_span is not None and len(definitions) > 1:
+        # skip the copy, so that the positions are of the nodes in `module`
+        positions = MetadataWrapper(module, unsafe_skip_copy=True).resolve(PositionProvider)
+        for definition in definitions:
+            position = positions[definition]
+            span = SourceSpan(position.start.line, position.start.column, position.end.line, position.end.column)
+            if span.contains(source_span):
+                return definition
+
+    return definitions[0] if definitions else None
 
 
 def read_original_function(module: cst.Module, mutant_name: str) -> cst.FunctionDef:
@@ -188,14 +210,17 @@ def get_diff_for_mutant(
 
 
 def apply_mutant(mutant_name: str) -> None:
-    path = find_mutant(mutant_name).path
+    mutation_data = find_mutant(mutant_name)
+    path = mutation_data.path
 
     orig_function_name, class_name = orig_function_and_class_names_from_key(mutant_name)
     orig_function_name = orig_function_name.rpartition(".")[-1]
 
     orig_module = read_orig_module(path)
 
-    original_function = find_function(orig_module, orig_function_name, class_name)
+    original_function = find_function(
+        orig_module, orig_function_name, class_name, mutation_data.source_span_by_key.get(mutant_name)
+    )
     if not original_function:
         raise FileNotFoundError(f"Could not apply mutant {mutant_name}")
 

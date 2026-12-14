@@ -7,8 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from mutmut.runners.harness import BadTestExecutionCommandsException
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.runners.harness import PytestRunner
+from mutmut.runners.import_failure import ImportFailureCollector
 from mutmut.state import state
 
 STATS_FILE = Path("mutants/mutmut-stats.json")
@@ -173,6 +175,50 @@ def test_only_the_clean_run_gets_the_clean_run_args(patch_config, monkeypatch):
     assert clean[-4:] == ["-p", "mutmut.runners.xdist_worker", "-n", "auto"]
     assert "-n" not in mutant
     assert "-n" not in stats
+
+
+class TestImportFailureHandling:
+    @staticmethod
+    def _execute(monkeypatch, *, exit_code=0, mark_failure=False, raise_usage_error=False):
+        def fake_execute_pytest(self, params, **kwargs):
+            if mark_failure:
+                (collector,) = kwargs["plugins"]
+                collector.import_failed = True
+            if raise_usage_error:
+                raise BadTestExecutionCommandsException(params)
+            return exit_code
+
+        monkeypatch.setattr(PytestRunner, "execute_pytest", fake_execute_pytest)
+
+    def test_mutant_run_gets_an_import_failure_collector(self, monkeypatch):
+        captured = {}
+
+        def fake_execute_pytest(self, params, **kwargs):
+            captured["plugins"] = kwargs["plugins"]
+            return 0
+
+        monkeypatch.setattr(PytestRunner, "execute_pytest", fake_execute_pytest)
+
+        assert PytestRunner().run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=[]) == 0
+
+        (collector,) = captured["plugins"]
+        assert isinstance(collector, ImportFailureCollector)
+
+    def test_usage_error_with_an_import_failure_is_a_kill(self, monkeypatch):
+        self._execute(monkeypatch, mark_failure=True, raise_usage_error=True)
+
+        assert PytestRunner().run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=[]) == 1
+
+    def test_collection_interrupt_with_an_import_failure_is_a_kill(self, monkeypatch):
+        self._execute(monkeypatch, exit_code=2, mark_failure=True)
+
+        assert PytestRunner().run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=[]) == 1
+
+    def test_usage_error_without_an_import_failure_stays_suspicious(self, monkeypatch):
+        self._execute(monkeypatch, raise_usage_error=True)
+
+        with pytest.raises(BadTestExecutionCommandsException):
+            PytestRunner().run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=[])
 
 
 class TestStatsRunUnderXdist:

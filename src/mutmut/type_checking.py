@@ -19,6 +19,14 @@ def run_type_checker(type_check_command: list[str]) -> list[TypeCheckingError]:
 
     completed_process = subprocess.run(type_check_command, capture_output=True, encoding="utf-8")
 
+    if completed_process.returncode not in (0, 1) or (
+        completed_process.returncode == 1 and not completed_process.stdout.strip()
+    ):
+        raise Exception(
+            f"type check command failed with exit status {completed_process.returncode}. "
+            f"Got: {completed_process.stdout} (stderr: {completed_process.stderr})"
+        )
+
     try:
         if "mypy" in type_check_command:
             # mypy prints a lone newline (not an empty string) when it found no errors

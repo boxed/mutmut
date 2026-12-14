@@ -1,3 +1,4 @@
+import errno
 import os
 import signal
 import threading
@@ -12,8 +13,10 @@ from mutmut.workers import timeout
 @pytest.fixture(autouse=True)
 def clear_heap():
     timeout._timeout_heap.clear()
+    timeout._live_deadlines.clear()
     yield
     timeout._timeout_heap.clear()
+    timeout._live_deadlines.clear()
 
 
 class TestRegisterTimeout:
@@ -148,6 +151,89 @@ class TestTimeoutCheckerThread:
                     os.waitpid(pid, 0)
                 except (ProcessLookupError, ChildProcessError):
                     pass
+
+
+class _KillSpy:
+    """Stands in for os.kill: records which pids the checker signals, from which thread, and delivers nothing."""
+
+    def __init__(self, refuse: int | None = None) -> None:
+        self.signalled: list[int] = []
+        self.thread_by_pid: dict[int, threading.Thread] = {}
+        self._refuse = refuse
+        self._cond = threading.Condition()
+
+    def __call__(self, pid: int, sig: int) -> None:
+        with self._cond:
+            self.signalled.append(pid)
+            self.thread_by_pid[pid] = threading.current_thread()
+            self._cond.notify_all()
+        if pid == self._refuse:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    def wait_for(self, pid: int, timeout_s: float = 5.0) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: pid in self.signalled, timeout=timeout_s)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGXCPU does not exist on Windows")
+class TestStaleDeadlines:
+    """A reaped pid can be handed to any other process, so its deadline must never be signalled."""
+
+    # Fake pids: the spy delivers no signal. Registering under the checker's lock
+    # keeps the checker from running until every deadline is in place.
+    REAPED = 1_000_001
+    LATER = 1_000_002
+    REFUSED = 1_000_003
+
+    def test_forgotten_pid_is_not_signalled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        spy = _KillSpy()
+        monkeypatch.setattr(timeout.os, "kill", spy)
+
+        with timeout._heap_lock:
+            timeout.register_timeout(pid=self.REAPED, timeout_s=-1)
+            timeout.forget_timeout(self.REAPED)
+            timeout.register_timeout(pid=self.LATER, timeout_s=0)
+
+        # Heap order: the reaped pid's deadline was handled before LATER's.
+        assert spy.wait_for(self.LATER)
+        assert self.REAPED not in spy.signalled
+
+    def test_old_deadline_does_not_hit_a_later_worker_with_the_same_pid(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        spy = _KillSpy()
+        monkeypatch.setattr(timeout.os, "kill", spy)
+
+        with timeout._heap_lock:
+            timeout.register_timeout(pid=self.REAPED, timeout_s=-1)
+            timeout.forget_timeout(self.REAPED)
+            # A new worker gets the recycled pid and a deadline far in the future.
+            timeout.register_timeout(pid=self.REAPED, timeout_s=60)
+            timeout.register_timeout(pid=self.LATER, timeout_s=0)
+
+        assert spy.wait_for(self.LATER)
+        assert self.REAPED not in spy.signalled
+
+    def test_refused_signal_does_not_stop_the_checker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        spy = _KillSpy(refuse=self.REFUSED)
+        monkeypatch.setattr(timeout.os, "kill", spy)
+
+        with timeout._heap_lock:
+            timeout.register_timeout(pid=self.REFUSED, timeout_s=-1)
+            timeout.register_timeout(pid=self.LATER, timeout_s=0)
+
+        # The checker handles all due deadlines in one pass, so the thread the
+        # PermissionError was raised in is the one that goes on to signal LATER.
+        assert spy.wait_for(self.LATER)
+        assert spy.thread_by_pid[self.LATER] is spy.thread_by_pid[self.REFUSED]
+
+    def test_fired_deadline_is_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        spy = _KillSpy()
+        monkeypatch.setattr(timeout.os, "kill", spy)
+
+        timeout.register_timeout(pid=self.LATER, timeout_s=0)
+
+        assert spy.wait_for(self.LATER)
+        with timeout._heap_lock:
+            assert self.LATER not in timeout._live_deadlines
 
 
 class TestLazyStart:
