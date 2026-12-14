@@ -496,6 +496,26 @@ class Foo:
     assert expected in mutated_code
 
 
+def test_nested_class():
+    source = """
+class Foo:
+    class Bar:
+        def member(self):
+            return 1
+    """.strip()
+
+    mutated_code = mutated_module(source)
+
+    expected = """
+        def xǁFooǁBarǁmember__mutmut_orig(self):
+            return 1
+        def xǁFooǁBarǁmember__mutmut_1(self):
+            return 2"""
+
+    assert expected in mutated_code
+    assert "_mutmut_get_class_attribute(Foo.Bar, 'xǁFooǁBarǁmember__mutmut_1')" in mutated_code
+
+
 def test_function_with_annotation():
     source = "def capitalize(s : str):\n    return s[0].title() + s[1:] if s else s\n".strip()
 
@@ -1158,6 +1178,10 @@ class Foo:
     def member(self):
         return 3
 
+    class Bar:
+        def member(self):
+            return 5
+
     def with_unindented_string(self):
         text = """
 def member(
@@ -1215,8 +1239,9 @@ def test_diff_from_line_span_index_matches_diff_from_parsing_the_file(tmp_path: 
     assert MutantLineSpans.load("test.py") is None
     slow_diffs = [get_diff_for_mutant(name, path="test.py") for name in mutant_names]
 
-    # mutants of a top level function, of a method, and of a method containing an unindented string
-    assert len(fast_diffs) == 8
+    # mutants of a top level function, of a method, of a method of a nested class,
+    # and of a method containing an unindented string
+    assert len(fast_diffs) == 9
     assert fast_diffs == slow_diffs
     for diff in fast_diffs:
         assert diff.strip(), "expected every mutant to differ from the original"
@@ -1251,6 +1276,10 @@ class Crate:
     def size(self, n):
         return n - 1
 
+    class Lid:
+        def size(self, n):
+            return n % 2
+
 
 def size(n):
     return n * 2
@@ -1265,8 +1294,9 @@ def size(n):
         ("test.x_size__mutmut_1", "return n * 2", "return n / 2"),
         ("test.xǁBoxǁsize__mutmut_1", "return n + 1", "return n - 1"),
         ("test.xǁCrateǁsize__mutmut_1", "return n - 1", "return n + 1"),
+        ("test.xǁCrateǁLidǁsize__mutmut_1", "return n % 2", "return n / 2"),
     ],
-    ids=["top level function", "method of first class", "method of second class"],
+    ids=["top level function", "method of first class", "method of second class", "method of nested class"],
 )
 def test_apply_mutant_only_changes_the_function_it_belongs_to(
     mutant_name: str,
@@ -1308,6 +1338,16 @@ class Doubler:
     def twice(self, value: str) -> str: ...
     def twice(self, value: int | str) -> int | str:
         return value * 3
+
+
+class Outer:
+    class Inner:
+        @overload
+        def twice(self, value: int) -> int: ...
+        @overload
+        def twice(self, value: str) -> str: ...
+        def twice(self, value: int | str) -> int | str:
+            return value * 4
 """
 
 
@@ -1317,8 +1357,9 @@ class Doubler:
     [
         ("test.x_twice__mutmut_1", "return value * 2", "return value / 2"),
         ("test.xǁDoublerǁtwice__mutmut_1", "return value * 3", "return value / 3"),
+        ("test.xǁOuterǁInnerǁtwice__mutmut_1", "return value * 4", "return value / 4"),
     ],
-    ids=["top level function", "method"],
+    ids=["top level function", "method", "method of a nested class"],
 )
 def test_apply_mutant_to_overloaded_function(
     mutant_name: str,
