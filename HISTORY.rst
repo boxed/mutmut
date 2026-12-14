@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
 * Add ``mutmut export-html``, which writes a static HTML report of the last run with one page per source file: the source with the lines that have mutants highlighted, and the diff of each mutant under the line it changes. Pass files or directories to report on only those (`#193`)
 * Fix a mutant that makes a test module or a ``conftest.py`` fail to import reported as suspicious under ``spawn`` or ``forkserver`` without collection warmup, instead of killed (`#679`)
 

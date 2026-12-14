@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
@@ -109,6 +110,43 @@ class ListAllTestsResult:
 
     def new_tests(self) -> set[str]:
         return self.ids - collected_test_names()
+
+
+def killers_dir() -> Path:
+    """Where ``record_all_killers`` stores the tests that killed each mutant."""
+    return get_mutants_dir() / "killers"
+
+
+def killers_file(mutant_name: str) -> Path:
+    return killers_dir() / f"{mutant_name}.txt"
+
+
+def read_killers(mutant_name: str) -> list[str] | None:
+    """Every test that killed the mutant, or None when it was not recorded."""
+    path = killers_file(mutant_name)
+    if not path.exists():
+        return None
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+class _KillerCollector:
+    """Records every test that fails against a mutant, for ``record_all_killers``."""
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+        self.killers: set[str] = set()
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        # Failing in setup or teardown kills the mutant too, as it does without this option.
+        if report.failed:
+            self.killers.add(strip_prefix(report.nodeid, prefix=self.prefix))
+
+    def save(self, path: Path) -> None:
+        # Write to a temporary file and rename it, so a reader never sees a partial list.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = path.with_name(f"{path.name}.tmp")
+        temporary_path.write_text("".join(f"{nodeid}\n" for nodeid in sorted(self.killers)), encoding="utf-8")
+        os.replace(temporary_path, path)
 
 
 class PytestRunner(TestRunner):
@@ -245,20 +283,31 @@ class PytestRunner(TestRunner):
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         import_failure: ImportFailureCollector | None = None
-        plugins = []
+        killer_collector: _KillerCollector | None = None
+        plugins: list[object] = []
+        pytest_args = self._pytest_args_regular_run(tests)
         if mutant_name is not None:
             from mutmut.runners.import_failure import ImportFailureCollector
 
             import_failure = ImportFailureCollector()
-            plugins = [import_failure]
+            plugins.append(import_failure)
+            if config().record_all_killers:
+                killer_collector = _KillerCollector(prefix=f"{get_mutants_dir().as_posix().rstrip('/')}/")
+                plugins.append(killer_collector)
+                # --maxfail=0 (no limit) replaces -x, and also overrides an -x in the project's addopts.
+                pytest_args = ["--maxfail=0" if arg == "-x" else arg for arg in pytest_args]
 
         with change_cwd(get_mutants_dir()):
             try:
-                exit_code = int(self.execute_pytest(self._pytest_args_regular_run(tests), plugins=plugins))
+                exit_code = int(self.execute_pytest(pytest_args, plugins=plugins))
             except BadTestExecutionCommandsException:
                 if import_failure is not None and import_failure.import_failed:
-                    return 1
-                raise
+                    exit_code = 1
+                else:
+                    raise
+        if killer_collector is not None:
+            assert mutant_name is not None
+            killer_collector.save(killers_file(mutant_name))
         if import_failure is not None and import_failure.import_failed:
             return 1
         return exit_code
