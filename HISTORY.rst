@@ -7,6 +7,7 @@ Unreleased
 * Faster start of each mutant's process with ``process_isolation = "spawn"``, the default on Windows: mutated code and the worker no longer import libcst, which only generating mutants needs. That takes about 0.3 s off every worker start (`#694`)
 * Run only the tests that reach the line a mutant changes. On Python 3.12 and later the stats run records with ``sys.monitoring`` which lines of each mutated function every test runs. A mutant then gets only the tests that ran the statement it changes, and a mutant on a line that no test runs is reported as "no tests" without running anything. The line data of a function is only used while its source is the same as in the stats run; older Pythons keep the mapping per function
 * Fix ``process_isolation = "forkserver"`` storing a duration of 0 for every mutant, so ``mutmut browse`` showed no times
+* Fix the wall-clock timeout sending ``SIGXCPU`` to a pid after its worker had exited, when the OS may have given that pid to another process. One refused signal (``PermissionError``) also stopped every later wall-clock timeout of the run (`#670`)
 * Faster ``process_isolation = "spawn"``, the default on Windows: each worker gets its job from a background thread. A job larger than the pipe buffer (4 KiB on Windows) blocked mutmut until the new worker had imported pytest, so few workers ran at once (`#693`)
 * Fix ``__defaults__`` and ``__kwdefaults__`` of mutated functions being ``None`` since 3.6.0 (`#691`)
 * Fix test files deleted from the project still running from the mutants directory (`#636`)
