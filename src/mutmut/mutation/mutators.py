@@ -33,17 +33,32 @@ NON_ESCAPE_SEQUENCE = re.compile(
 )
 
 
+def _stepped(value: float) -> float:
+    """Return a float one visible step away from `value`.
+
+    Adding one to a float at or above 2**53, or to one far below 1, gives back
+    the same number, so the mutant would be identical to the original and
+    impossible to kill (#238). Outside the range where one is a visible step,
+    double the value instead, the relative step mutmut 2.x used (#239).
+    """
+    if value == 0.0 or 1e-5 < abs(value) < 1e5:
+        return value + 1
+    return value * 2
+
+
 def operator_number(node: cst.BaseNumber) -> Iterable[cst.BaseNumber]:
     # A float literal too large for a float, like 1e999 (a common way to spell
     # infinity), evaluates to inf. inf + 1 is still inf, which has no literal
     # form, so there is no number mutant to make.
     if isinstance(node, cst.Integer | cst.Float):
-        value = node.evaluated_value + 1
+        value = node.evaluated_value
+        value = value + 1 if isinstance(value, int) else _stepped(value)
         if isinstance(value, float) and math.isinf(value):
             return
         yield node.with_changes(value=repr(value))
     elif isinstance(node, cst.Imaginary):
-        complex_value = node.evaluated_value + 1j
+        # The imaginary part is a float too, so it takes the same step.
+        complex_value = complex(0, _stepped(node.evaluated_value.imag))
         if cmath.isinf(complex_value):
             return
         yield node.with_changes(value=repr(complex_value))
