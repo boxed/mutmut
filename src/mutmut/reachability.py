@@ -6,10 +6,12 @@ for that mutant is wasted time. On Python 3.12 and later the stats run also reco
 ``sys.monitoring``, which lines of each mutated function every test runs. A mutant then only
 gets the tests that ran its line.
 
-Lines are recorded relative to the first line of the function, its first decorator or its
-``def``, which is ``co_firstlineno`` of the function's code. The ``__mutmut_orig`` copy in
-the mutated file is the original function with another name, so a relative line means the
-same in the mutated file and in the source file.
+Lines are recorded relative to the function's ``def`` line. The ``__mutmut_orig`` copy in the
+mutated file is the original function with another name and only the decorators that decide
+how it binds (``staticmethod``, ``classmethod``), so it can have fewer decorator lines than in
+the source file, but from ``def`` on its lines are the same. So a line relative to ``def``
+means the same in the mutated file and in the source file, where one relative to the first
+decorator, ``co_firstlineno`` of the function's code, would not.
 
 Line data is only used while the function's source text is the one it was recorded for. If
 the function changed, its mutants get every test that calls it, as without line data.
@@ -21,6 +23,8 @@ import ast
 import hashlib
 import inspect
 import io
+import linecache
+import re
 import sys
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -69,8 +73,8 @@ class LineRecorder:
         def record_line(code: CodeType, line_number: int) -> Any:
             owner = owner_by_code_id.get(id(code))
             if owner is not None:
-                _, function, first_line = owner
-                hits.add((function, line_number - first_line))
+                _, function, def_line = owner
+                hits.add((function, line_number - def_line))
             return disable
 
         monitoring.register_callback(tool_id, monitoring.events.LINE, record_line)
@@ -81,7 +85,8 @@ class LineRecorder:
         A decorator, e.g. a class decorator that wraps every method, may have replaced the
         original with a wrapper: the function it wraps is followed through ``__wrapped__``. If
         that chain loops, or the code found is still not the function the callable is named
-        after, nothing is recorded, so its mutants get every test that calls it.
+        after, nothing is recorded, so its mutants get every test that calls it. The same goes
+        if the ``def`` line of the code is not found.
         """
         if self._orig_by_function.get(function_key) is orig_function:
             return
@@ -93,9 +98,12 @@ class LineRecorder:
         code = getattr(function, "__code__", None)
         if code is None or code.co_name != function.__name__ or id(code) in self._owner_by_code_id:
             return
+        def_line = get_def_line(code)
+        if def_line is None:
+            return
         monitoring = get_monitoring()
         for nested_code in iterate_code_objects(code):
-            self._owner_by_code_id[id(nested_code)] = (nested_code, function_key, code.co_firstlineno)
+            self._owner_by_code_id[id(nested_code)] = (nested_code, function_key, def_line)
             monitoring.set_local_events(self._tool_id, nested_code, monitoring.events.LINE)
 
     def take_hits(self) -> set[tuple[str, int]]:
@@ -120,6 +128,24 @@ class LineRecorder:
 # The recorder of the stats run in this process, None while no stats run records lines.
 # The trampoline reads it on every call in the stats run.
 _line_recorder: LineRecorder | None = None
+
+
+_DEF = re.compile(r"\s*(async\s+)?def\s")
+
+
+def get_def_line(code: CodeType) -> int | None:
+    """The ``def`` line of the function whose code is ``code``, or None if it is not found.
+
+    ``co_firstlineno`` is the line of the first decorator, if there is one. In the mutated file,
+    the decorators of a ``__mutmut_orig`` copy are bare names (``staticmethod``,
+    ``classmethod``), one per line, perhaps with comments and blank lines around them, so the
+    ``def`` is the first line from there on that starts with it.
+    """
+    lines = linecache.getlines(code.co_filename)
+    for line_number in range(code.co_firstlineno, len(lines) + 1):
+        if _DEF.match(lines[line_number - 1]):
+            return line_number
+    return None
 
 
 def iterate_code_objects(code: CodeType) -> Iterator[CodeType]:
@@ -199,8 +225,8 @@ def discard_line_hits() -> None:
 class FunctionSource:
     """Where a function is in its source file, as far as line filtering needs to know."""
 
-    #: The line of the first decorator, or of ``def``: ``co_firstlineno`` of the function's code
-    first_line: int
+    #: The line of ``def``, which recorded lines are relative to
+    def_line: int
     #: The first line of the body. Mutants before it, e.g. in default arguments, are not filtered.
     body_first_line: int
     #: Hash of the function's source text, comments and blank lines included
@@ -233,7 +259,7 @@ def get_function_sources(source: str) -> dict[str, FunctionSource]:
         )
         key = mangle_function_name(name=node.name, class_name=class_name)
         function_sources[key] = FunctionSource(
-            first_line=first_line,
+            def_line=node.lineno,
             body_first_line=node.body[0].lineno,
             source_hash=hashlib.sha256(text.encode()).hexdigest()[:12],
             statement_lines=statement_lines,
@@ -338,7 +364,7 @@ def get_reach_lines(function_source: FunctionSource, span: SourceSpan) -> range 
     if not enclosing:
         return None
     statement_first_line = max(first for first, _ in enclosing)
-    return range(statement_first_line - function_source.first_line, span.end_line - function_source.first_line + 1)
+    return range(statement_first_line - function_source.def_line, span.end_line - function_source.def_line + 1)
 
 
 def get_tests_for_mutant(mutant_name: str, path: Path | str | None, span: SourceSpan | None) -> set[str]:

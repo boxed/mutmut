@@ -22,6 +22,7 @@ from mutmut.__main__ import cli
 from mutmut.models.results import StatsResult
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.data import SourceSpan
+from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.reachability import FunctionSource
 from mutmut.reachability import drop_stale_line_data
 from mutmut.reachability import forget_line_data_of_modules
@@ -109,19 +110,19 @@ def test_line_ranges_round_trip(lines: list[int], text: str) -> None:
 
 
 def test_function_sources_index_functions_and_methods() -> None:
-    """The index has the first line, the first body line and the statements of each function and method.
+    """The index has the def line, the first body line and the statements of each function and method.
 
-    The first line of a decorated method is its decorator's line, as in co_firstlineno.
+    For a decorated method that is the line of ``def``, not of its decorator.
     """
     function_sources = get_function_sources(SOURCE)
 
     assert function_sources.keys() == {"x_classify", "xǁShapeǁcreate"}
     classify = function_sources["x_classify"]
-    assert (classify.first_line, classify.body_first_line) == (1, 2)
+    assert (classify.def_line, classify.body_first_line) == (1, 2)
     assert (3, 7) in classify.statement_lines  # the first `if` with its body
     assert (7, 7) in classify.statement_lines  # the `return` nested in it
     create = function_sources["xǁShapeǁcreate"]
-    assert (create.first_line, create.body_first_line) == (14, 17)
+    assert (create.def_line, create.body_first_line) == (15, 17)
 
 
 def test_function_source_hash_changes_with_a_comment() -> None:
@@ -228,7 +229,7 @@ def test_mutant_without_span_gets_all_tests(source_file: Path) -> None:
 
 def test_stale_line_data_is_dropped_and_new_data_gets_a_hash() -> None:
     """Line data of functions that changed or are gone is dropped, and new line data is marked with its source hash."""
-    current = FunctionSource(first_line=1, body_first_line=2, source_hash="new", statement_lines=())
+    current = FunctionSource(def_line=1, body_first_line=2, source_hash="new", statement_lines=())
     state().lines_by_function_and_test = {
         "pkg.mod.x_changed": {"test_a": {1}},
         "pkg.mod.x_kept": {"test_a": {1}},
@@ -286,10 +287,10 @@ def test_no_line_recorder_without_monitoring() -> None:
 
 
 @requires_monitoring
-def test_recorder_records_lines_relative_to_the_first_line(source_file: Path) -> None:
-    """The recorder records the lines a function runs, nested code included, relative to its first line.
+def test_recorder_records_lines_relative_to_the_def_line(source_file: Path) -> None:
+    """The recorder records the lines a function runs, nested code included, relative to its ``def`` line.
 
-    The first line of the classmethod is its decorator's line, like in the source index, and
+    For the classmethod that is the line after its decorator, like in the source index, and
     the function defined in it is nested code.
     """
     module = import_module_from_file(source_file, "pkg_mod_for_recorder")
@@ -309,9 +310,9 @@ def test_recorder_records_lines_relative_to_the_first_line(source_file: Path) ->
         ("pkg.mod.x_classify", 2),
         ("pkg.mod.x_classify", 7),
         ("pkg.mod.x_classify", 8),
+        ("pkg.mod.xǁShapeǁcreate", 2),
         ("pkg.mod.xǁShapeǁcreate", 3),
         ("pkg.mod.xǁShapeǁcreate", 4),
-        ("pkg.mod.xǁShapeǁcreate", 5),
     }
 
 
@@ -421,8 +422,81 @@ def test_recorded_lines_reach_a_mutant_in_a_constant_tuple(source_file: Path) ->
 
     reach_lines = get_reach_lines(function_source, get_span(5, 5))
 
-    assert 5 - function_source.first_line not in lines
+    assert 5 - function_source.def_line not in lines
     assert reach_lines is not None and not set(reach_lines).isdisjoint(lines)
+
+
+DECORATED_SOURCE = textwrap.dedent(
+    """\
+    def deco(f):
+        return f
+
+
+    class Point:
+        @deco
+        @classmethod
+        def above(cls, value):
+            if value:
+                return value + 1
+            return 0
+
+        @classmethod
+        # a comment
+        @deco
+        def below(cls, value):
+            if value:
+                return value + 1
+            return 0
+
+
+    @deco
+    def plain(value):
+        if value:
+            return value + 1
+        return 0
+    """
+)
+
+
+@requires_monitoring
+@pytest.mark.parametrize(
+    ("function", "first_body_line"),
+    [
+        pytest.param("xǁPointǁabove", 9, id="decorator-above-classmethod"),
+        pytest.param("xǁPointǁbelow", 17, id="decorator-and-comment-below-classmethod"),
+        pytest.param("x_plain", 24, id="decorated-function"),
+    ],
+)
+def test_lines_recorded_in_the_copy_of_a_decorated_function_reach_its_mutants(
+    tmp_path: Path, function: str, first_body_line: int
+) -> None:
+    """The ``__mutmut_orig`` copy keeps only staticmethod and classmethod, so it has fewer lines above ``def``.
+
+    Lines recorded in the copy must still reach the mutants on the lines of the source it ran,
+    and only those, wherever the other decorators and comments were.
+    """
+    mutated_file = tmp_path / "mod.py"
+    mutated_file.write_text(mutate_file_contents("mod.py", DECORATED_SOURCE).code, encoding="utf-8")
+    module = import_module_from_file(mutated_file, f"mutated_mod_{function}")
+    class_name = function.partition("ǁ")[2].partition("ǁ")[0]
+    owner = getattr(module, class_name) if class_name else module
+    orig = getattr(owner, f"{function}__mutmut_orig")
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function(f"mod.{function}", orig)
+    orig(1)
+    lines = {line for _, line in recorder.take_hits()}
+    function_source = get_function_sources(DECORATED_SOURCE)[function]
+
+    def reached(line: int) -> bool:
+        reach_lines = get_reach_lines(function_source, get_span(line, line))
+        assert reach_lines is not None
+        return not lines.isdisjoint(reach_lines)
+
+    assert reached(first_body_line)  # if value:
+    assert reached(first_body_line + 1)  # return value + 1
+    assert not reached(first_body_line + 2)  # return 0
 
 
 @requires_monitoring
