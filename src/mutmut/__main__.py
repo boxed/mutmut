@@ -145,7 +145,34 @@ class MutantGenerationStats:
 
 def create_mutants(max_children: int) -> MutantGenerationStats:
     stats = MutantGenerationStats()
-    paths = list(walk_source_files())
+
+    def count(result: FileMutationResult) -> None:
+        for warning in result.warnings:
+            warnings.warn(warning)
+        if result.error:
+            raise result.error
+        if result.unmodified:
+            stats.unmodified += 1
+        elif result.ignored:
+            stats.ignored += 1
+        else:
+            stats.mutated += 1
+        if result.current_hashes:
+            state().current_function_hashes.update(result.current_hashes)
+
+    # A file that is not mutated, or whose mutants are up to date, is settled here: a worker would
+    # cost a new interpreter that imports mutmut under the spawn start method, the only one on Windows.
+    paths = []
+    for path in walk_source_files():
+        if not config().should_mutate(path):
+            count(create_file_mutants(path))
+        elif result := _result_if_mutants_are_up_to_date(path, get_mutants_dir() / path):
+            count(result)
+        else:
+            paths.append(path)
+    if not paths:
+        return stats
+
     # A flag per file, set while a worker processes that file. It is in shared memory, so it
     # is still readable after a worker is killed, to report what that worker was working on.
     files_in_progress = RawArray(ctypes.c_bool, len(paths))
@@ -165,18 +192,7 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
             except BrokenProcessPool as e:
                 in_progress = [path for path, flag in zip(paths, files_in_progress, strict=True) if flag]
                 raise MutantGenerationWorkerDiedException(in_progress) from e
-            for warning in result.warnings:
-                warnings.warn(warning)
-            if result.error:
-                raise result.error
-            if result.unmodified:
-                stats.unmodified += 1
-            elif result.ignored:
-                stats.ignored += 1
-            else:
-                stats.mutated += 1
-            if result.current_hashes:
-                state().current_function_hashes.update(result.current_hashes)
+            count(result)
     finally:
         # if we stop early, skip the files not yet handed to a worker
         executor.shutdown(cancel_futures=True)
@@ -237,9 +253,7 @@ def store_lines_covered_by_tests() -> None:
         state()._excluded_lines = coverage_info.excluded_lines
 
 
-def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationResult:
-    warnings: list[Warning] = []
-
+def _result_if_mutants_are_up_to_date(filename: Path, output_path: Path) -> FileMutationResult | None:
     try:
         source_mtime = os.path.getmtime(filename)
         mutant_mtime = os.path.getmtime(output_path)
@@ -256,6 +270,15 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
             )
     except OSError:
         pass
+    return None
+
+
+def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationResult:
+    warnings: list[Warning] = []
+
+    up_to_date = _result_if_mutants_are_up_to_date(filename, output_path)
+    if up_to_date is not None:
+        return up_to_date
 
     with open(filename, encoding="utf-8") as f:
         source = f.read()
