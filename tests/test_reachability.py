@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import importlib.util
+import linecache
 import os
 import sys
 import textwrap
@@ -27,6 +29,7 @@ from mutmut.reachability import FunctionSource
 from mutmut.reachability import drop_stale_line_data
 from mutmut.reachability import forget_line_data_of_modules
 from mutmut.reachability import forget_line_data_of_tests
+from mutmut.reachability import get_def_line
 from mutmut.reachability import get_function_sources
 from mutmut.reachability import get_function_sources_of_file
 from mutmut.reachability import get_reach_lines
@@ -432,6 +435,10 @@ DECORATED_SOURCE = textwrap.dedent(
         return f
 
 
+    def deco_with(*args):
+        return deco
+
+
     class Point:
         @deco
         @classmethod
@@ -448,9 +455,27 @@ DECORATED_SOURCE = textwrap.dedent(
                 return value + 1
             return 0
 
+        @staticmethod
+        @deco_with(
+            1,
+        )
+        # a comment above def
+
+        def between(value):
+            if value:
+                return value + 1
+            return 0
+
 
     @deco
     def plain(value):
+        if value:
+            return value + 1
+        return 0
+
+
+    @deco_with()
+    async def later(value):
         if value:
             return value + 1
         return 0
@@ -460,16 +485,16 @@ DECORATED_SOURCE = textwrap.dedent(
 
 @requires_monitoring
 @pytest.mark.parametrize(
-    ("function", "first_body_line"),
+    "function",
     [
-        pytest.param("xǁPointǁabove", 9, id="decorator-above-classmethod"),
-        pytest.param("xǁPointǁbelow", 17, id="decorator-and-comment-below-classmethod"),
-        pytest.param("x_plain", 24, id="decorated-function"),
+        pytest.param("xǁPointǁabove", id="decorator-above-classmethod"),
+        pytest.param("xǁPointǁbelow", id="decorator-and-comment-below-classmethod"),
+        pytest.param("xǁPointǁbetween", id="staticmethod-multi-line-decorator-and-comment-above-def"),
+        pytest.param("x_plain", id="decorated-function"),
+        pytest.param("x_later", id="decorated-async-function"),
     ],
 )
-def test_lines_recorded_in_the_copy_of_a_decorated_function_reach_its_mutants(
-    tmp_path: Path, function: str, first_body_line: int
-) -> None:
+def test_lines_recorded_in_the_copy_of_a_decorated_function_reach_its_mutants(tmp_path: Path, function: str) -> None:
     """The ``__mutmut_orig`` copy keeps only staticmethod and classmethod, so it has fewer lines above ``def``.
 
     Lines recorded in the copy must still reach the mutants on the lines of the source it ran,
@@ -485,7 +510,9 @@ def test_lines_recorded_in_the_copy_of_a_decorated_function_reach_its_mutants(
     assert recorder is not None
 
     recorder.track_function(f"mod.{function}", orig)
-    orig(1)
+    result = orig(1)
+    if asyncio.iscoroutine(result):
+        asyncio.run(result)
     lines = {line for _, line in recorder.take_hits()}
     function_source = get_function_sources(DECORATED_SOURCE)[function]
 
@@ -494,9 +521,40 @@ def test_lines_recorded_in_the_copy_of_a_decorated_function_reach_its_mutants(
         assert reach_lines is not None
         return not lines.isdisjoint(reach_lines)
 
-    assert reached(first_body_line)  # if value:
-    assert reached(first_body_line + 1)  # return value + 1
-    assert not reached(first_body_line + 2)  # return 0
+    if_line = function_source.body_first_line
+    assert reached(if_line)  # if value:
+    assert reached(if_line + 1)  # return value + 1
+    assert not reached(if_line + 2)  # return 0
+
+
+@requires_monitoring
+def test_recorder_records_nothing_for_a_function_without_source() -> None:
+    """Without its source the ``def`` line of a function is unknown, so nothing is recorded and its mutants get every test.
+
+    ``co_firstlineno`` is no substitute: it is the line of the first decorator.
+    """
+    namespace: dict[str, object] = {}
+    exec(compile("def deco(f):\n    return f\n\n@deco\ndef f():\n    return 1\n", "<no file>", "exec"), namespace)
+    function = namespace["f"]
+    assert callable(function)
+    recorder = start_line_recorder()
+    assert recorder is not None
+
+    recorder.track_function("pkg.mod.x_f", function)
+    function()
+
+    assert recorder.take_hits() == set()
+
+
+def test_def_line_is_found_in_a_file_that_changed_since_it_was_read(tmp_path: Path) -> None:
+    """The ``def`` line is looked up in the file as it is now, not as an earlier read of it cached it."""
+    path = tmp_path / "mod.py"
+    path.write_text("def deco(f):\n    return f\n")
+    linecache.getlines(str(path))  # e.g. for a traceback
+    path.write_text("def deco(f):\n    return f\n\n\n@deco\n# a comment\ndef f():\n    return 1\n")
+    module = import_module_from_file(path, "mod_changed_since_read")
+
+    assert get_def_line(module.f.__code__) == 7
 
 
 @requires_monitoring

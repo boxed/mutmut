@@ -141,9 +141,11 @@ def get_def_line(code: CodeType) -> int | None:
     ``classmethod``), one per line, perhaps with comments and blank lines around them, so the
     ``def`` is the first line from there on that starts with it.
     """
+    # the file may have been read before in this process, e.g. for a traceback, and changed since
+    linecache.checkcache(code.co_filename)
     lines = linecache.getlines(code.co_filename)
-    for line_number in range(code.co_firstlineno, len(lines) + 1):
-        if _DEF.match(lines[line_number - 1]):
+    for line_number, line in enumerate(lines[code.co_firstlineno - 1 :], start=code.co_firstlineno):
+        if _DEF.match(line):
             return line_number
     return None
 
