@@ -670,3 +670,23 @@ class TestStatsRun:
 
         assert recorded_hits == [f"{__name__}.x_return_value_once"] * 3
         assert mangle.call_count == 1
+
+
+def test_call_from_class_body_before_mutants_dict_is_filled():
+    """A method called while its class body runs has no mutants-dict entry yet.
+
+    The generated code fills ``_mutmut_orig`` after the class statement, so a
+    class attribute computed from one of its own methods used to raise
+    ``KeyError: '_mutmut_orig'``. See boxed/mutmut#699.
+    """
+    mutants = {}
+
+    class C:
+        @staticmethod
+        @wrap_in_trampoline(mutants)
+        def compute(x):
+            return x * 2
+
+        CONST = compute(21)
+
+    assert C.CONST == 42
