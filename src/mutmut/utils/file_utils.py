@@ -48,6 +48,15 @@ def walk_mutatable_files() -> Iterator[Path]:
             yield path
 
 
+def _copy_file(source: str | Path, destination: str | Path) -> None:
+    if os.path.islink(source) and not os.path.exists(source):
+        if os.path.lexists(destination):
+            os.unlink(destination)
+        os.symlink(os.readlink(source), destination)
+    else:
+        shutil.copy2(source, destination)
+
+
 def copy_src_dir() -> None:
     mutants_dir = get_mutants_dir()
     for root, name in walk_all_files():
@@ -58,11 +67,11 @@ def copy_src_dir() -> None:
             continue
 
         if isdir(source_path):
-            shutil.copytree(source_path, target_path)
+            shutil.copytree(source_path, target_path, copy_function=_copy_file)
         else:
             target_path.parent.mkdir(exist_ok=True, parents=True)
             # copy mtime, so we later know that when source_mtime == target_mtime, the file is not (yet) mutated.
-            shutil.copy2(source_path, target_path)
+            _copy_file(source_path, target_path)
 
 
 def copy_also_copy_files() -> None:
@@ -78,7 +87,7 @@ def copy_also_copy_files() -> None:
             destination.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy2(path, destination)
         else:
-            shutil.copytree(path, destination, dirs_exist_ok=True)
+            shutil.copytree(path, destination, copy_function=_copy_file, dirs_exist_ok=True)
             # An entry like `../shared` is copied to `mutants/../shared`, which is in the project, not
             # in mutants_dir: the files there that are not in the source are the project's own.
             if destination.resolve().is_relative_to(mutants_dir.resolve()):
@@ -109,7 +118,7 @@ def remove_files_missing_from_source(source: Path, destination: Path) -> None:
             continue
         relative_root = root_path.relative_to(destination)
         for name in files:
-            if not (source / relative_root / name).exists():
+            if not os.path.lexists(source / relative_root / name):
                 (root_path / name).unlink()
         for name in dirs:
             copied_dir = root_path / name
