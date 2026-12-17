@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5,6 +6,7 @@ import pytest
 
 import mutmut.utils.file_utils
 from mutmut.utils.file_utils import copy_also_copy_files
+from mutmut.utils.file_utils import copy_src_dir
 
 
 @pytest.fixture
@@ -67,6 +69,34 @@ def test_also_copy_overlapping_a_source_path_is_not_pruned(project):
     copy_also_copy_files()
 
     assert generated.exists()
+
+
+def make_dangling_symlink(path):
+    try:
+        Path(path).symlink_to("missing-target")
+    except OSError:
+        pytest.skip("creating symlinks is not allowed here")
+
+
+def test_dangling_symlink_in_also_copy_is_copied(project):
+    Path("tests/fixtures").mkdir()
+    make_dangling_symlink("tests/fixtures/broken-link")
+
+    copy_also_copy_files()
+    copy_also_copy_files()
+
+    assert os.readlink("mutants/tests/fixtures/broken-link") == "missing-target"
+
+
+def test_dangling_symlink_in_source_path_is_copied(project):
+    Path("src").mkdir()
+    Path("src/mod.py").write_text("x = 1\n")
+    make_dangling_symlink("src/broken-link")
+
+    copy_src_dir()
+
+    assert os.readlink("mutants/src/broken-link") == "missing-target"
+    assert Path("mutants/src/mod.py").read_text() == "x = 1\n"
 
 
 def test_copy_outside_mutants_dir_is_not_pruned(tmp_path, monkeypatch):
