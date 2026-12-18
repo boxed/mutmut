@@ -1268,8 +1268,9 @@ def test_apply_mutant_from_line_span_index(mutant_index: int, tmp_path: Path, mo
 
 SAME_NAME_SOURCE = """\
 class Box:
-    def size(self, n):
-        return n + 1
+    @property
+    def size(self):
+        return self.n + 1
 
 
 class Crate:
@@ -1292,7 +1293,7 @@ def size(n):
     ("mutant_name", "original_line", "mutated_line"),
     [
         ("test.x_size__mutmut_1", "return n * 2", "return n / 2"),
-        ("test.xǁBoxǁsize__mutmut_1", "return n + 1", "return n - 1"),
+        ("test.xǁBoxǁsize__mutmut_1", "return self.n + 1", "return self.n - 1"),
         ("test.xǁCrateǁsize__mutmut_1", "return n - 1", "return n + 1"),
         ("test.xǁCrateǁLidǁsize__mutmut_1", "return n % 2", "return n / 2"),
     ],
