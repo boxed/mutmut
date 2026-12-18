@@ -303,7 +303,12 @@ def apply_mutant(mutant_name: str) -> None:
         _, mutant_function = functions_from_index
     else:
         mutant_function = read_mutant_function(read_mutants_module(path), mutant_name)
-    mutant_function = mutant_function.with_changes(name=cst.Name(orig_function_name))
+    mutant_function = mutant_function.with_changes(
+        name=original_function.name,
+        leading_lines=original_function.leading_lines,
+        decorators=original_function.decorators,
+        lines_after_decorators=original_function.lines_after_decorators,
+    )
 
     new_module: cst.Module = orig_module.deep_replace(original_function, mutant_function)  # type: ignore[arg-type]
 
