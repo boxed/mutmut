@@ -5,6 +5,8 @@ from dataclasses import field
 
 @dataclass
 class MutmutState:
+    # All Python sources, including files copied without mutations. Only run advances this baseline.
+    source_file_hashes: dict[str, str] | None = None
     old_function_hashes: dict[str, str] = field(default_factory=dict)
     current_function_hashes: dict[str, str] = field(default_factory=dict)
     function_dependencies: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))

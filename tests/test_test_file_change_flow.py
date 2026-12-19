@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from click import ClickException
 
 from mutmut.__main__ import collect_or_load_stats
 from mutmut.__main__ import compute_test_file_hashes
@@ -21,6 +22,7 @@ TEST_BAR = "tests/test_b.py::test_bar"
 FOO = "mymod.x_foo"
 BAR = "mymod.x_bar"
 FUNCTION_HASHES = {FOO: "foo-hash", BAR: "bar-hash"}
+SOURCE_HASHES = {"src/mymod.py": "module-hash"}
 
 
 @pytest.fixture(autouse=True)
@@ -43,6 +45,7 @@ def project(tmp_path, monkeypatch):
     Path("mutants/src").mkdir(parents=True)
 
     state().current_function_hashes = dict(FUNCTION_HASHES)
+    state().source_file_hashes = dict(SOURCE_HASHES)
     state().tests_by_mangled_function_name[FOO] = {TEST_FOO}
     state().tests_by_mangled_function_name[BAR] = {TEST_BAR}
     state().duration_by_test.update({TEST_FOO: 0.01, TEST_BAR: 0.01})
@@ -54,14 +57,16 @@ def project(tmp_path, monkeypatch):
     data.save()
 
 
-def _incremental_run() -> Mock:
-    """Start a new run with unchanged source, the way `mutmut run` does after mutant generation."""
+def _incremental_run(**extra_sources: str) -> Mock:
+    """Start a new run the way `mutmut run` does after mutant generation."""
     reset_state()
     state().current_function_hashes = dict(FUNCTION_HASHES)
     runner = Mock(spec=MutantRunner)
     runner.list_all_tests.return_value = ListAllTestsResult(ids={TEST_FOO, TEST_BAR})
 
     def collect_stats(tests):
+        if not tests:
+            tests = {TEST_FOO, TEST_BAR}
         for test in tests:
             state().duration_by_test[test] = 0.01
         if TEST_FOO in tests:
@@ -69,7 +74,7 @@ def _incremental_run() -> Mock:
         return 0
 
     runner.collect_stats.side_effect = collect_stats
-    collect_or_load_stats(runner)
+    collect_or_load_stats(runner, source_file_hashes=SOURCE_HASHES | extra_sources)
     return runner
 
 
@@ -125,3 +130,32 @@ def test_reporting_command_keeps_the_cache_it_reads():
     assert load_stats()
     assert state().tests_by_mangled_function_name[FOO] == {TEST_FOO}
     assert state().old_function_hashes == FUNCTION_HASHES
+    assert state().source_file_hashes == SOURCE_HASHES
+
+
+@pytest.mark.usefixtures("project")
+def test_added_source_resets_verdicts_once():
+    extra = {"src/helper.py": "copy:helper-hash"}
+    _incremental_run(**extra).collect_stats.assert_called_once_with([])
+    assert _results() == {f"{FOO}__mutmut_1": None, f"{BAR}__mutmut_1": None}
+    _incremental_run(**extra).collect_stats.assert_not_called()
+
+
+@pytest.mark.usefixtures("project")
+def test_removed_source_cannot_be_imported_from_a_stale_copy():
+    _incremental_run(**{"src/helper.py": "copy:helper-hash"})
+    stale = Path("mutants/src/helper.py")
+    stale.touch()
+    with pytest.raises(ClickException, match="Removed source files"):
+        _incremental_run()
+    assert stale.exists()
+    stale.unlink()
+    _incremental_run().collect_stats.assert_called_once_with([])
+
+
+@pytest.mark.usefixtures("project")
+def test_missing_source_baseline_does_not_trust_meta_files():
+    state().source_file_hashes = None
+    save_stats()
+    _incremental_run().collect_stats.assert_called_once_with([])
+    assert _results() == {f"{FOO}__mutmut_1": None, f"{BAR}__mutmut_1": None}
