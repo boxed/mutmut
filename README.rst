@@ -639,7 +639,17 @@ You can add and override pytest arguments:
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Between runs, mutmut only re-tests mutants in functions whose source changed.
+Between runs, mutmut compares the contents and paths of all Python files in
+``source_paths``, including files excluded by ``only_mutate``. A change resets
+all cached verdicts and rebuilds the test associations. Even an unchanged
+caller can have a different result after a callee changes, and a mutant can
+call code that the original tests never reached. A run with a name filter
+still executes only the selected mutants. Other results remain unchecked.
+
+If a removed source file is still present in the generated tree, move the
+mutants directory aside and run again to avoid importing the old copy.
+An older cache without source hashes also requires a fresh run.
+
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.
@@ -648,8 +658,8 @@ To catch this, mutmut detects non-Python files that changed since the last full
 run and warns you about them. If your project is a git repository and git is
 installed, mutmut uses git (a soft dependency no extra package is required) to
 find every changed non-Python file, respecting your `.gitignore`. Python files
-are excluded because their changes are already tracked: source files per
-function, and test files as described below.
+are excluded. Source files are tracked as described above, and test files
+as described below. Python helpers outside these sets need explicit tracking.
 
 Test files are tracked by their content. If you edit or delete a test file,
 mutmut re-runs the mutants of the functions its tests covered, so removing an

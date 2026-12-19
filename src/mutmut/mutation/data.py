@@ -121,6 +121,7 @@ class SourceFileMutationData:
         self.path = path
         self.meta_path = get_mutants_dir() / (str(path) + ".meta")
         self.exit_code_by_key: dict[str, int | None] = {}
+        self.source_hash: str | None = None
         self.hash_by_function_name: dict[str, str] = {}
         self.durations_by_key: dict[str, float] = {}
         self.type_check_error_by_key: dict[str, str | None] = {}
@@ -140,6 +141,7 @@ class SourceFileMutationData:
             return
 
         self.exit_code_by_key = meta.pop("exit_code_by_key")
+        self.source_hash = meta.pop("source_hash", None)
         self.hash_by_function_name = meta.pop("hash_by_function_name", {})
         self.type_check_error_by_key = meta.pop("type_check_error_by_key", {})
         self.durations_by_key = meta.pop("durations_by_key")
@@ -153,6 +155,7 @@ class SourceFileMutationData:
             json.dump(
                 {
                     "exit_code_by_key": self.exit_code_by_key,
+                    "source_hash": self.source_hash,
                     "hash_by_function_name": self.hash_by_function_name,
                     "type_check_error_by_key": self.type_check_error_by_key,
                     "durations_by_key": self.durations_by_key,

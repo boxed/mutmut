@@ -142,6 +142,7 @@ def load_stats() -> bool:
                 state().tests_by_mangled_function_name[k] |= set(v)
             state().duration_by_test = data.pop("duration_by_test")
             state().stats_time = data.pop("stats_time")
+            state().source_file_hashes = data.pop("source_file_hashes", None)
             state().old_function_hashes = data.pop("function_hashes", {})
             for k, v in data.pop("function_dependencies", {}).items():
                 state().function_dependencies[k] = set(v)
@@ -172,6 +173,7 @@ def save_stats() -> None:
                 tests_by_mangled_function_name={k: list(v) for k, v in state().tests_by_mangled_function_name.items()},
                 duration_by_test=state().duration_by_test,
                 stats_time=state().stats_time,
+                source_file_hashes=state().source_file_hashes,
                 function_hashes=state().current_function_hashes,
                 function_dependencies={k: list(v) for k, v in state().function_dependencies.items()},
                 config_fingerprint=config().config_fingerprint(),

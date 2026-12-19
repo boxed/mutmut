@@ -20,6 +20,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
+from importlib.util import cache_from_source
 from io import TextIOBase
 from io import TextIOWrapper
 from json import JSONDecodeError
@@ -132,6 +133,7 @@ class FileMutationResult:
     error: Exception | None = None
     unmodified: bool = False
     ignored: bool = False
+    source_hash: str = ""
     changed_functions: set[str] | None = None
     current_hashes: dict[str, str] | None = None
 
@@ -141,6 +143,7 @@ class MutantGenerationStats:
     mutated: int = 0
     unmodified: int = 0
     ignored: int = 0
+    source_file_hashes: dict[str, str] = field(default_factory=dict)
 
 
 def create_mutants(max_children: int) -> MutantGenerationStats:
@@ -158,7 +161,7 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
         initargs=(files_in_progress, state()._covered_lines, state()._excluded_lines),
     )
     try:
-        futures = [executor.submit(_create_file_mutants_in_worker, i, path) for i, path in enumerate(paths)]
+        futures = {executor.submit(_create_file_mutants_in_worker, i, path): path for i, path in enumerate(paths)}
         for future in as_completed(futures):
             try:
                 result = future.result()
@@ -169,6 +172,7 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
                 warnings.warn(warning)
             if result.error:
                 raise result.error
+            stats.source_file_hashes[futures[future].as_posix()] = result.source_hash
             if result.unmodified:
                 stats.unmodified += 1
             elif result.ignored:
@@ -217,8 +221,11 @@ def create_file_mutants(path: Path) -> FileMutationResult:
         if config().should_mutate(path):
             return create_mutants_for_file(path, output_path)
         else:
-            shutil.copy(path, output_path)
-            return FileMutationResult(ignored=True)
+            # Keep the source mtime: if this file becomes mutatable again, the copy
+            # must not look like a previously generated module.
+            shutil.copy2(path, output_path)
+            source_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
+            return FileMutationResult(ignored=True, source_hash="copy:" + source_hash)
     except Exception as e:
         return FileMutationResult(error=e)
 
@@ -239,23 +246,21 @@ def store_lines_covered_by_tests() -> None:
 
 def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationResult:
     warnings: list[Warning] = []
-
-    try:
-        source_mtime = os.path.getmtime(filename)
-        mutant_mtime = os.path.getmtime(output_path)
-        # We have three possible cases here:
-        # source_mtime > mutant_mtime: the source file was modified after the mutant has been created
-        # source_mtime == mutant_mtime: only copied, otherwise the mutant file is untouched
-        # source_mtime < mutant_mtime: the mutations have been saved after copying; source file untouched
-        if source_mtime < mutant_mtime:
-            data = SourceFileMutationData(path=filename)
-            data.load()
-            return FileMutationResult(
-                unmodified=True,
-                current_hashes={get_mutant_name(filename, func): h for func, h in data.hash_by_function_name.items()},
-            )
-    except OSError:
-        pass
+    data = SourceFileMutationData(path=filename)
+    data.load()
+    source_hash = hashlib.sha256(filename.read_bytes()).hexdigest()
+    # An equal mtime means a plain copy. Even an older source can have changed,
+    # e.g. after restoring files from an archive.
+    if (
+        data.source_hash == source_hash
+        and output_path.exists()
+        and filename.stat().st_mtime_ns < output_path.stat().st_mtime_ns
+    ):
+        return FileMutationResult(
+            unmodified=True,
+            source_hash=source_hash,
+            current_hashes={get_mutant_name(filename, func): h for func, h in data.hash_by_function_name.items()},
+        )
 
     with open(filename, encoding="utf-8") as f:
         source = f.read()
@@ -282,8 +287,7 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
 
     hash_by_function_name = mutated_file.hash_by_function_name
 
-    data = SourceFileMutationData(path=filename)
-    data.load()
+    data.source_hash = source_hash
     old_hashes = data.hash_by_function_name
     changed = {f for f, h in hash_by_function_name.items() if old_hashes.get(f) != h}
 
@@ -312,6 +316,7 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
 
     return FileMutationResult(
         warnings=warnings,
+        source_hash=source_hash,
         changed_functions=changed_functions_qualified,
         current_hashes=current_hashes_qualified,
     )
@@ -850,6 +855,15 @@ def _report_watched_file_changes() -> bool:
     return False
 
 
+def _reset_results_and_stats() -> None:
+    _reset_mutant_results(lambda key, exit_code: True)
+    state().duration_by_test.clear()
+    state().tests_by_mangled_function_name.clear()
+    state().function_dependencies.clear()
+    state().lines_by_function_and_test.clear()
+    state().line_source_hash_by_function.clear()
+
+
 def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, object]) -> bool:
     """Reset only the cached verdicts a config / dependency change could have invalidated.
 
@@ -865,12 +879,7 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
     # Global groups change how *every* test runs / which tests map to a function, so no
     # subset of results is safe to keep -> full reset and full stats recollection.
     if changed_groups & {"test_execution", "test_selection"} or dependency_rerun:
-        _reset_mutant_results(lambda key, exit_code: True)
-        state().duration_by_test.clear()
-        state().tests_by_mangled_function_name.clear()
-        state().function_dependencies.clear()
-        state().lines_by_function_and_test.clear()
-        state().line_source_hash_by_function.clear()
+        _reset_results_and_stats()
         return True
 
     # Filtering can shift the numeric IDs of every later mutant in a function.
@@ -890,26 +899,63 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
     return False
 
 
+def _update_source_baseline(source_file_hashes: dict[str, str]) -> bool:
+    """Return whether the source changed or the cache has no trustworthy baseline."""
+    previous = state().source_file_hashes
+    if source_file_hashes == previous:
+        return False
+
+    old = previous or {}
+    mutants_dir = get_mutants_dir()
+    # A removed module can still be imported from the generated tree. Never
+    # delete a path on the authority of the old stats file.
+    if any((mutants_dir / path).exists() for path in old.keys() - source_file_hashes.keys()):
+        raise click.ClickException(
+            f"Removed source files remain in {mutants_dir}. Move the mutants directory aside and rerun mutmut."
+        )
+
+    # With matching size and timestamp, Python can otherwise import old bytecode
+    # even after we have regenerated or copied the new source.
+    for path, digest in source_file_hashes.items():
+        if old.get(path) != digest:
+            Path(cache_from_source(str(mutants_dir / path))).unlink(missing_ok=True)
+
+    state().source_file_hashes = source_file_hashes
+    return True
+
+
 def collect_or_load_stats(
     runner: MutantRunner,
     *,
     mutants_caught_by_type_checker: dict[str, Any] | None = None,
     apply_config_invalidation: bool = False,
     invalidate_stale_callers: bool = True,
+    source_file_hashes: dict[str, str] | None = None,
 ) -> None:
     did_load = load_stats()
+    if not did_load:
+        state().source_file_hashes = None
 
     # Only `run` generates mutants, so only `run` knows the hashes of the functions on
     # disk. For a command that just reads the cache the stored hashes are still the truth:
     # without this, every function looks like it belongs to a module that no longer exists
     # and `_cleanup_stale_stats` deletes the whole test-to-function map, which `save_stats`
     # below then persists.
-    if not state().current_function_hashes:
+    if source_file_hashes is None and not state().current_function_hashes:
         state().current_function_hashes = dict(state().old_function_hashes)
 
     force_full = False
     if did_load and apply_config_invalidation:
         force_full = _apply_config_change_invalidation(mutants_caught_by_type_checker or {})
+
+    # Only run generates mutants. Reporting must preserve the baseline. A missing
+    # baseline (old or torn cache) cannot vouch for existing .meta files.
+    if source_file_hashes is not None and _update_source_baseline(source_file_hashes):
+        # The call graph sees only instrumented calls on the unmutated path.
+        # A mutant can reach other callees, even in files outside only_mutate.
+        if not force_full:
+            _reset_results_and_stats()
+        force_full = True
 
     full_run = not did_load or force_full
     if full_run:
@@ -1284,6 +1330,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         runner,
         mutants_caught_by_type_checker=mutants_caught_by_type_checker,
         apply_config_invalidation=True,
+        source_file_hashes=stats.source_file_hashes,
     )
 
     mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=mutant_names)

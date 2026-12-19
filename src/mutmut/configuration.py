@@ -338,9 +338,8 @@ class Config:
         """Hash the config fields that can change cached mutant *results*, grouped so the
         caller can invalidate only the verdict classes each group can affect.
 
-        Fields that only change *which* mutants exist (source_paths, only_mutate, etc.)
-        are deliberately excluded: new mutants are born uncached and dropped ones simply
-        stop being walked, so they need no result invalidation.
+        Source paths and filters such as only_mutate are handled separately by the
+        source baseline, which distinguishes generated modules from plain copies.
         """
 
         def _hash(value: object) -> str:
