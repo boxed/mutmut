@@ -194,6 +194,18 @@ def load_stats() -> bool:
     return did_load
 
 
+def load_config_fingerprint() -> dict[str, str]:
+    """Read the config fingerprint that the last run saved, empty if there is none.
+
+    `load_stats` reads it too, but mutmut generates the mutants before it loads the stats."""
+    try:
+        with open(get_mutants_dir() / "mutmut-stats.json", encoding="utf-8") as f:
+            fingerprint: dict[str, str] = json.load(f).get("config_fingerprint", {})
+            return fingerprint
+    except (FileNotFoundError, JSONDecodeError):
+        return {}
+
+
 def save_stats() -> None:
     with open(get_mutants_dir() / "mutmut-stats.json", "w", encoding="utf-8") as f:
         json.dump(

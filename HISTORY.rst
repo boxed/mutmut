@@ -19,6 +19,7 @@ Unreleased
 * Mutate floats below 1e-5 or above 1e5 by doubling them instead of adding one, which gave a mutant identical to the original for literals like ``1e16`` (`#238`, `#690`)
 * Stop with an error when the forced fail check can't run any test (a pytest internal error, or no tests collected) instead of going on as if it had passed (`#647`, `#649`)
 * Stop with an error when the type checker fails to run (an unknown flag, a crash) instead of reading its empty output as no type errors (`#669`)
+* Fix files with unchanged source keeping their old mutants after a change of ``disable_mutation_types`` or ``do_not_mutate_patterns`` (`#716`)
 * Fix a mutant that makes a test module or a ``conftest.py`` fail to import reported as suspicious under ``spawn`` or ``forkserver`` without collection warmup, instead of killed (`#679`)
 * Fix the line data of a function being reused after its source changed when a form feed, or another character that ``str.splitlines`` treats as a line break and Python does not, stands above it, which could leave out the test that kills a mutant. ``do_not_mutate_patterns`` also matched the wrong lines after such a character
 * Fix a function whose module a test reloads having no lines recorded after the reload, so the test could be left out for a mutant on a line it ran only after the reload

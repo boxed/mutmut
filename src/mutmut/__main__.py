@@ -71,6 +71,7 @@ from mutmut.runners.harness import read_killers
 from mutmut.state import state
 from mutmut.stats import calculate_summary_stats
 from mutmut.stats import emoji_by_status
+from mutmut.stats import load_config_fingerprint
 from mutmut.stats import load_stats
 from mutmut.stats import print_stats
 from mutmut.stats import run_exit_code
@@ -911,15 +912,28 @@ def _report_watched_file_changes() -> bool:
     return False
 
 
+def _changed_config_groups(old_fingerprint: dict[str, str]) -> set[str]:
+    """The groups of the config fingerprint that changed since `old_fingerprint` was saved.
+
+    Empty without `old_fingerprint`: the first run and a cache from before the fingerprint have nothing to compare."""
+    if not old_fingerprint:
+        return set()
+    new_fingerprint = config().config_fingerprint()
+    return {group for group in new_fingerprint if old_fingerprint.get(group) != new_fingerprint[group]}
+
+
+def _mutant_filters_changed() -> bool:
+    """Whether the config that filters mutants changed since the last run, so the same source gives other mutants."""
+    return "mutant_generation" in _changed_config_groups(load_config_fingerprint())
+
+
 def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, object]) -> bool:
     """Reset only the cached verdicts a config / dependency change could have invalidated.
 
     Returns True if a full stats recollection is required (a global pytest config change
     or an opt-in dependency rerun), in which case all results have already been reset.
     """
-    old_fp = state().old_config_fingerprint
-    new_fp = config().config_fingerprint()
-    changed_groups = {g for g in new_fp if old_fp.get(g) != new_fp[g]} if old_fp else set()
+    changed_groups = _changed_config_groups(state().old_config_fingerprint)
 
     dependency_rerun = _report_watched_file_changes()
 
@@ -1447,7 +1461,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     config()
     makedirs(get_mutants_dir(), exist_ok=True)
     with CatchOutput(spinner_title="Generating mutants"):
-        copy_src_dir()
+        copy_src_dir(copy_python_files_again=_mutant_filters_changed())
         copy_also_copy_files()
         setup_source_paths()
         store_lines_covered_by_tests()

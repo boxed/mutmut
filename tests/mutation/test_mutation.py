@@ -2504,6 +2504,7 @@ def test_timeout_config_change_resets_only_timeouts(tmp_path, monkeypatch):
     "overrides",
     [
         {"disable_mutation_types": ["string.lower"]},
+        {"do_not_mutate_patterns": [r"\bhelp="]},
         {"do_not_mutate_node_patterns": [r"\bhelp="]},
     ],
 )
