@@ -1883,6 +1883,153 @@ def foo():
     assert return_mutants == mutants
 
 
+def test_do_not_mutate_node_pattern_skips_one_argument(patch_config):
+    source = 'parser.add_argument("x", choices=C, help="h")'
+    patch_config("do_not_mutate_node_patterns", [r"\bhelp="])
+
+    assert sorted(mutants_for_source(source)) == sorted(
+        [
+            'parser.add_argument(None, choices=C, help="h")',
+            'parser.add_argument("x", choices=None, help="h")',
+            'parser.add_argument(choices=C, help="h")',
+            'parser.add_argument("x", help="h")',
+            'parser.add_argument("XXxXX", choices=C, help="h")',
+            'parser.add_argument("X", choices=C, help="h")',
+        ]
+    )
+
+
+def test_do_not_mutate_node_pattern_skips_call_on_several_lines(patch_config):
+    source = """
+def foo(a):
+    logger.info(
+        "got %s",
+        a + 1,
+    )
+    return a + 1
+"""
+    patch_config("do_not_mutate_node_patterns", [r"logger\.\w+\("])
+
+    assert sorted(mutants_for_source(source)) == sorted(
+        [
+            source.replace("return a + 1", "return a - 1"),
+            source.replace("return a + 1", "return a + 2"),
+        ]
+    )
+
+
+def test_do_not_mutate_node_pattern_skips_string_in_any_position(patch_config):
+    source = """
+def foo(a):
+    style = "bold"
+    return (a + 1, "bold")
+"""
+    patch_config("do_not_mutate_node_patterns", ['"bold"'])
+
+    assert sorted(mutants_for_source(source)) == sorted(
+        [
+            source.replace("a + 1", "a - 1"),
+            source.replace("a + 1", "a + 2"),
+        ]
+    )
+
+
+def test_do_not_mutate_node_pattern_skips_argument_with_its_value(patch_config):
+    source = 'Text(a, "bold")'
+    patch_config("do_not_mutate_node_patterns", ['"bold"'])
+
+    assert sorted(mutants_for_source(source)) == ['Text("bold")', 'Text(None, "bold")']
+
+
+def test_do_not_mutate_node_pattern_skips_statement(patch_config):
+    # the `if` on the same line is still mutated
+    source = 'if a > 1: raise ValueError("too big: %d" % a)'
+    patch_config("do_not_mutate_node_patterns", [r"raise \w+"])
+
+    assert sorted(mutants_for_source(source)) == sorted(
+        [
+            'if a >= 1: raise ValueError("too big: %d" % a)',
+            'if a > 2: raise ValueError("too big: %d" % a)',
+        ]
+    )
+
+
+def test_do_not_mutate_node_pattern_skips_function(patch_config):
+    source = """
+def build_parser():
+    return make(1)
+
+def foo():
+    return 1
+"""
+    patch_config("do_not_mutate_node_patterns", [r"def build_parser\("])
+
+    assert mutants_for_source(source) == [source.replace("return 1", "return 2")]
+    assert "x_build_parser__mutmut" not in mutated_module(source)
+
+
+def test_do_not_mutate_node_pattern_keeps_mutants_of_outer_code(patch_config):
+    # `x = None` changes more than the argument
+    source = 'x = Text("a", style="bold")'
+    patch_config("do_not_mutate_node_patterns", [r"\bstyle="])
+
+    assert sorted(mutants_for_source(source)) == sorted(
+        [
+            "x = None",
+            'x = Text(None, style="bold")',
+            'x = Text(style="bold")',
+            'x = Text("XXaXX", style="bold")',
+            'x = Text("A", style="bold")',
+        ]
+    )
+
+
+def test_do_not_mutate_node_pattern_ignores_whitespace_around_match(patch_config):
+    # the indentation belongs to the comma before the argument, and both are in the call
+    source = """
+parser.add_argument(
+    "x",
+    help="h",
+)
+"""
+    patch_config("do_not_mutate_node_patterns", [r"^\s*help=\s*"])
+
+    mutants = mutants_for_source(source)
+    assert mutants
+    assert all('help="h"' in mutant for mutant in mutants)
+
+
+def test_do_not_mutate_node_pattern_in_comment_skips_only_the_comment(patch_config):
+    source = """# help= above the module
+def foo(a):
+    # help= above a statement
+    b = a + 1
+    return b  # help= after a statement
+# help= below the module"""
+    mutants = mutants_for_source(source)
+    patch_config("do_not_mutate_node_patterns", [r"help="])
+
+    assert mutants_for_source(source) == mutants
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'Text("→ é 日本", style="bold", width=1)',
+        'a = 1\r\nText("b", style="bold", width=1)\r\n',
+        # `str.splitlines` breaks a line at a form feed, Python continues it
+        'a = 1\x0c\nText("b", style="bold", width=1)',
+        'if a:\n\tText("b",\n\t\tstyle="bold",\n\t\twidth=1)',
+    ],
+)
+def test_do_not_mutate_node_pattern_counts_lines_and_columns_like_libcst(patch_config, source):
+    patch_config("do_not_mutate_node_patterns", [r"\bstyle="])
+
+    mutants = mutants_for_source(source)
+    assert all('style="bold"' in mutant for mutant in mutants)
+    assert any("width=2" in mutant for mutant in mutants)
+
+
 @pytest.mark.skip(reason="Feature not yet implemented")
 def test_decorated_inner_functions_mutation():
     source = """
@@ -2321,17 +2468,20 @@ def test_timeout_config_change_resets_only_timeouts(tmp_path, monkeypatch):
     reset_state()
 
 
-def test_mutation_type_config_change_resets_all_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"disable_mutation_types": ["string.lower"]},
+        {"do_not_mutate_node_patterns": [r"\bhelp="]},
+    ],
+)
+def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatch, overrides):
     reset_state()
     monkeypatch.chdir(tmp_path)
     old_cfg = _config_for_invalidation()
     state().old_config_fingerprint = old_cfg.config_fingerprint()
 
-    monkeypatch.setattr(
-        mutmut.__main__,
-        "config",
-        lambda: _config_for_invalidation(disable_mutation_types=["string.lower"]),
-    )
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(**overrides))
     _write_meta({"first": 1, "second": 0, "uncached": None})
 
     force_full = _apply_config_change_invalidation({})

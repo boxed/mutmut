@@ -5,6 +5,7 @@ Unreleased
 ~~~~~~~~~~
 
 * Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
+* Add a ``do_not_mutate_node_patterns`` config. Its regexes skip the smallest node of the syntax tree that contains a match: ``'\bhelp='`` skips one argument of a call, and ``'logger\.\w+\('`` skips a whole call. ``do_not_mutate_patterns`` skips every expression on a matched line (`#713`)
 * Add ``mutmut export-html``, which writes a static HTML report of the last run with one page per source file: the source with the lines that have mutants highlighted, and the diff of each mutant under the line it changes. Pass files or directories to report on only those (`#193`)
 * Faster start of each mutant's process with ``process_isolation = "spawn"``, the default on Windows: mutated code and the worker no longer import libcst, which only generating mutants needs. That takes about 0.3 s off every worker start (`#694`)
 * Run only the tests that reach the line a mutant changes. On Python 3.12 and later the stats run records with ``sys.monitoring`` which lines of each mutated function every test runs. A mutant then gets only the tests that ran the statement it changes, and a mutant on a line that no test runs is reported as "no tests" without running anything. The line data of a function is only used while its source is the same as in the stats run; older Pythons keep the mapping per function

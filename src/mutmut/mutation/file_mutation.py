@@ -236,8 +236,9 @@ class MutationVisitor(cst.CSTVisitor):
 
     Lines in *ignore_lines* are skipped outright.  Lines in *ignored_node_lines*
     cause the enclosing AST node (and its children) to be skipped, which is used
-    for inline ``# pragma: no mutate block`` pragmas.  Several other cases are
-    also skipped (e.g. nodes within type annotations).
+    for inline ``# pragma: no mutate block`` pragmas.  The nodes in *ignore_pattern_nodes*
+    are skipped with their children, which is used for ``do_not_mutate_node_patterns``.
+    Several other cases are also skipped (e.g. nodes within type annotations).
 
     The created mutations will be accessible at `self.mutations`."""
 
@@ -258,6 +259,7 @@ class MutationVisitor(cst.CSTVisitor):
         self._all_ignored_lines = (
             ignored_code.no_mutate_lines | ignored_code.ignore_node_lines | ignored_code.ignore_pattern_lines
         )
+        self._ignored_pattern_nodes = ignored_code.ignore_pattern_nodes
         self.ignored_classes: set[str] = set()
         self.ignored_functions: set[str] = set()
         self._enum_creation_hooks: set[cst.FunctionDef] = set()
@@ -294,6 +296,8 @@ class MutationVisitor(cst.CSTVisitor):
                     continue
                 for mutated_node in operator(node):
                     if self._removes_ignored_code(node, mutated_node):
+                        continue
+                    if self._changes_only_ignored_nodes(node, mutated_node):
                         continue
                     mutation = Mutation(
                         original_node=node,
@@ -357,6 +361,27 @@ class MutationVisitor(cst.CSTVisitor):
 
         return False
 
+    def _changes_only_ignored_nodes(self, node: cst.CSTNode, mutated_node: cst.CSTNode) -> bool:
+        """Is every child that this mutation changes ignored by a node pattern?
+
+        Some operators mutate a child from its parent: a call removes an argument, or sets it
+        to `None`. Such a mutation is anchored on the call, and `_skip_node_and_children` only
+        stops what is anchored on the argument. An argument is ignored together with its value.
+
+        A mutation that changes more is kept: with `style=` ignored, `x = f(style=a)` still
+        gets `x = None`."""
+        ignored = self._ignored_pattern_nodes
+        if not ignored:
+            return False
+
+        kept = {id(child) for child in mutated_node.children}
+        changed = [child for child in node.children if id(child) not in kept]
+
+        # a node without children, like a name, changes as a whole
+        return bool(changed) and all(
+            child in ignored or (isinstance(child, cst.Arg) and child.value in ignored) for child in changed
+        )
+
     def _spans_ignored_line(self, node: cst.CSTNode) -> bool:
         position = self.get_metadata(PositionProvider, node, None)
         if position is None:
@@ -383,6 +408,9 @@ class MutationVisitor(cst.CSTVisitor):
         return True
 
     def _skip_node_and_children(self, node: cst.CSTNode) -> bool:
+        if node in self._ignored_pattern_nodes:
+            return True
+
         position = self.get_metadata(PositionProvider, node, None)
         if position and position.start.line in self._ignored_node_lines:
             if isinstance(node, cst.ClassDef):
