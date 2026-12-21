@@ -972,17 +972,45 @@ def mutated_method_locations(path: Path, relative_path: Path) -> list[MutatedMet
     ]
 
 
+#: End of the name of the copy of a function that has no mutation
+ORIGINAL_COPY_SUFFIX = "__mutmut_orig"
+
+
 def read_line(path: Path, line_number: int) -> str:
     with open(path, encoding="utf-8") as file:
         return next(islice(file, line_number - 1, None), "")
 
 
+def _places_in_function(error: TypeCheckingError, location: MutatedMethodLocation) -> set[tuple[str, int, str]]:
+    """Where a type error is in a generated function, in a form that is the same for all copies of that function.
+
+    A mutant has the lines of the unmutated copy, except that a mutation can add or remove
+    lines. The lines above it are then the same counted from the start, and those below it
+    counted from the end.
+    """
+    return {
+        ("from start", error.line_number - location.line_number_start, error.error_description),
+        ("from end", location.line_number_end - error.line_number, error.error_description),
+    }
+
+
 def filter_mutants_with_type_checker() -> dict[str, FailedTypeCheckMutant]:
+    """Runs the type checker on the mutated code, and returns the mutants it rejects.
+
+    A type error is the fault of a mutant when it is in the code of that mutant and the
+    unmutated copy of the function (``..._orig``) does not have it in the same place. An
+    error that the unmutated copy has too was there before the mutation, or comes from a
+    mutant somewhere else: mypy takes the type of ``self.x`` from the first assignment in the
+    class, so a mutant that turns ``self.x += 1`` into ``self.x = 1`` changes how every method
+    before it is checked. Neither that error nor one outside the generated functions tells
+    us which mutant to reject, so no mutant is rejected for them, and they are tested.
+    """
     with change_cwd(get_mutants_dir()):
         errors = run_type_checker(config().type_check_command)
         mutants_dir = Path(".").absolute()
 
     mutants_to_skip: dict[str, FailedTypeCheckMutant] = {}
+    not_from_a_mutant: list[TypeCheckingError] = []
 
     for path, errors_of_file in group_by_path(errors).items():
         relative_path = path.relative_to(mutants_dir)
@@ -991,26 +1019,48 @@ def filter_mutants_with_type_checker() -> dict[str, FailedTypeCheckMutant]:
         if not mutated_methods:
             continue
 
+        location_by_name = {m.function_name: m for m in mutated_methods}
+        errors_by_function_name: dict[str, list[TypeCheckingError]] = defaultdict(list)
         for error in errors_of_file:
             assert error.file_path == path
-            mutant = next(
+            location = next(
                 (m for m in mutated_methods if m.line_number_start <= error.line_number <= m.line_number_end), None
             )
-            if mutant is None:
-                if GENERATED_MARKER in read_line(path, error.line_number):
+            if location is None:
+                if GENERATED_MARKER not in read_line(path, error.line_number):
+                    not_from_a_mutant.append(error)
+                continue
+            errors_by_function_name[location.function_name].append(error)
+
+        for function_name, errors_of_function in errors_by_function_name.items():
+            if function_name.endswith(ORIGINAL_COPY_SUFFIX):
+                not_from_a_mutant.extend(errors_of_function)
+                continue
+
+            location = location_by_name[function_name]
+            places_in_original: set[tuple[str, int, str]] = set()
+            original = location_by_name.get(function_name.rpartition("__mutmut_")[0] + ORIGINAL_COPY_SUFFIX)
+            if original is not None:
+                for error in errors_by_function_name.get(original.function_name, []):
+                    places_in_original |= _places_in_function(error, original)
+
+            mutant_name = get_mutant_name(relative_path, function_name)
+            for error in errors_of_function:
+                if _places_in_function(error, location) & places_in_original:
+                    not_from_a_mutant.append(error)
                     continue
-                raise Exception(
-                    f"Could not find mutant for type error {error.file_path}:{error.line_number} ({error.error_description}). \n"
-                    "Probably, a code mutation influenced types in unexpected locations. \n"
-                    "If your project normally has no type errors and uses mypy/pyrefly, please file an issue with steps to reproduce on github.\n"
+                mutants_to_skip[mutant_name] = FailedTypeCheckMutant(
+                    method_location=location,
+                    name=mutant_name,
+                    error=error,
                 )
 
-            mutant_name = get_mutant_name(relative_path, mutant.function_name)
-
-            mutants_to_skip[mutant_name] = FailedTypeCheckMutant(
-                method_location=mutant,
-                name=mutant_name,
-                error=error,
-            )
+    if not_from_a_mutant:
+        # only seen with debug = true: the output of this step is caught
+        first = min(not_from_a_mutant, key=lambda e: (e.file_path, e.line_number))
+        print(
+            f"Ignored {len(not_from_a_mutant)} type error(s) that the code without a mutant also has, or that are "
+            f"outside the mutated code. The first: {first.file_path}:{first.line_number} ({first.error_description})"
+        )
 
     return mutants_to_skip

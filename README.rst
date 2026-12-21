@@ -293,6 +293,13 @@ To enable this filtering, configure the `type_check_command` to output json resu
     # for mypy
     type_check_command = ['mypy', 'your_source_dir', '--output', 'json', '--disable-error-code', 'unused-ignore']
 
+A mutant is filtered out when the type checker reports an error in the code of that mutant.
+An error that the function has in the same place without the mutation is not counted: it was
+in your code before, or another mutant caused it (with `mypy`, a mutant that turns
+`self.x += 1` into `self.x = 1` can change the type of `self.x` for the whole class).
+Such errors, and errors outside the mutated functions, filter out no mutant; those mutants
+are tested as usual. Set `debug = true` to see how many errors were left out.
+
 Currently, only `pyrefly` and `mypy` are supported.
 With `pyright` and `ty`, mutating a class method `Foo.bar()` can break the types of all methods of `Foo`,
 and therefore mutmut cannot match the type error with the mutant that caused the type error.

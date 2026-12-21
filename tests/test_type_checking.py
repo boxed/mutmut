@@ -253,7 +253,8 @@ def test_filter_mutants_ignores_type_errors_on_generated_lines(tmp_path, monkeyp
     assert filter_mutants_with_type_checker() == {}
 
 
-def test_filter_mutants_still_raises_for_unowned_errors_in_mutated_files(tmp_path, monkeypatch):
+def test_filter_mutants_rejects_no_mutant_for_errors_outside_the_generated_functions(tmp_path, monkeypatch):
+    """Such an error does not say which mutant caused it, if any did (#541)."""
     project = tmp_path
     mutated_file = project / "mutants" / "src" / "module.py"
     mutated_file.parent.mkdir(parents=True)
@@ -276,8 +277,104 @@ def test_filter_mutants_still_raises_for_unowned_errors_in_mutated_files(tmp_pat
     MutantLineSpans(path="src/module.py", span_by_function_name={"x_mutate_me__mutmut_1": LineSpan(6, 7)}).save()
     monkeypatch.setattr("mutmut.mutation.file_mutation.run_type_checker", lambda command: [error])
 
-    with pytest.raises(Exception, match="Could not find mutant for type error"):
-        filter_mutants_with_type_checker()
+    assert filter_mutants_with_type_checker() == {}
+
+
+def _filter_with_errors(tmp_path, monkeypatch, errors_by_line: dict[int, str]) -> dict[str, str]:
+    """Mutants rejected for these type errors, in a file with an unmutated copy and three mutants of 3 lines."""
+    mutated_file = tmp_path / "mutants" / "src" / "module.py"
+    mutated_file.parent.mkdir(parents=True)
+    mutated_file.write_text("\n" * 20)
+    monkeypatch.chdir(tmp_path)
+    MutantLineSpans(
+        path="src/module.py",
+        span_by_function_name={
+            "x_f__mutmut_orig": LineSpan(5, 7),
+            "x_f__mutmut_1": LineSpan(8, 10),
+            "x_f__mutmut_2": LineSpan(11, 13),
+            # a mutant with a line less than the unmutated copy
+            "x_f__mutmut_3": LineSpan(14, 15),
+        },
+    ).save()
+    errors = [
+        TypeCheckingError(file_path=mutated_file, line_number=line, error_description=description)
+        for line, description in errors_by_line.items()
+    ]
+    monkeypatch.setattr("mutmut.mutation.file_mutation.run_type_checker", lambda command: errors)
+
+    return {name: failed.error.error_description for name, failed in filter_mutants_with_type_checker().items()}
+
+
+def test_filter_mutants_rejects_the_mutant_with_an_error_of_its_own(tmp_path, monkeypatch):
+    assert _filter_with_errors(tmp_path, monkeypatch, {12: "bad"}) == {"module.x_f__mutmut_2": "bad"}
+
+
+def test_filter_mutants_rejects_no_mutant_for_an_error_the_unmutated_copy_has_too(tmp_path, monkeypatch):
+    """The error is in the same place of every copy of the function, so no mutation caused it (#541)."""
+    errors = {3: "bad", 6: "bad", 9: "bad", 12: "bad", 15: "bad"}
+
+    assert _filter_with_errors(tmp_path, monkeypatch, errors) == {}
+
+
+def test_filter_mutants_rejects_no_mutant_for_an_error_in_the_unmutated_copy(tmp_path, monkeypatch):
+    assert _filter_with_errors(tmp_path, monkeypatch, {6: "bad"}) == {}
+
+
+def test_filter_mutants_tells_errors_in_the_same_place_apart_by_what_they_say(tmp_path, monkeypatch):
+    errors = {6: "bad", 9: "bad", 12: "worse"}
+
+    assert _filter_with_errors(tmp_path, monkeypatch, errors) == {"module.x_f__mutmut_2": "worse"}
+
+
+def test_filter_mutants_tells_errors_that_say_the_same_apart_by_their_place(tmp_path, monkeypatch):
+    errors = {6: "bad", 9: "bad", 11: "bad"}
+
+    assert _filter_with_errors(tmp_path, monkeypatch, errors) == {"module.x_f__mutmut_2": "bad"}
+
+
+def test_filter_mutants_finds_the_place_below_a_mutation_that_removed_a_line(tmp_path, monkeypatch):
+    """The last line of mutant 3 is its second line, and the third line of the unmutated copy."""
+    assert _filter_with_errors(tmp_path, monkeypatch, {7: "bad", 15: "bad"}) == {}
+
+
+def test_filter_mutants_with_mypy_when_a_mutant_changes_how_other_methods_are_checked(
+    tmp_path, monkeypatch, patch_config
+):
+    """mypy takes the type of `self.subline` from its first assignment in the class.
+
+    The mutant `self.subline = 1` is that assignment in the mutated code, which gives
+    `Cannot determine type of "subline"` in the methods above it: the method the trampoline
+    decorates, the unmutated copy, and the mutant itself. This used to end the run (#541)."""
+    source = (
+        "class StatementPointer:\n"
+        "    def stmt(self) -> str:\n"
+        "        print(self.subline)\n"
+        "        self.subline += 1\n"
+        "        name: str = 'stmt'\n"
+        "        return name\n"
+        "\n"
+        "    def jump(self) -> None:\n"
+        "        self.subline = 0  # pragma: no mutate\n"
+    )
+    mutated = mutate_file_contents("src/pkg/mod.py", source)
+    mutated_file = tmp_path / "mutants" / "src" / "pkg" / "mod.py"
+    mutated_file.parent.mkdir(parents=True)
+    mutated_file.write_text(mutated.code)
+    mutants_by_code = {
+        line.strip(): name
+        for name, span in mutated.line_span_by_function_name.items()
+        for line in mutated.code.splitlines()[span.start - 1 : span.end]
+    }
+
+    monkeypatch.chdir(tmp_path)
+    MutantLineSpans(path="src/pkg/mod.py", span_by_function_name=dict(mutated.line_span_by_function_name)).save()
+    patch_config("type_check_command", MYPY_COMMAND)
+
+    failed = filter_mutants_with_type_checker()
+
+    # the mutant that a type error of its own rejects is still found
+    assert set(failed) == {"pkg.mod." + mutants_by_code["name: str = None"]}
+    assert "self.subline = 1" in mutants_by_code
 
 
 @pytest.mark.parametrize(
