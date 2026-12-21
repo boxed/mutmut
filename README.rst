@@ -56,6 +56,25 @@ it will try to figure out where the code to mutate is.
 You can stop the mutation run at any time and mutmut will restart where you
 left off.
 
+While it runs, and when it is done, `mutmut run` prints a count per result:
+
+.. code-block:: console
+
+    🎉 1925 🫥 2245  ⏰ 11  🤔 0  🙁 1014  🔇 0  🧙 0
+
+- 🎉 killed: a test failed with the mutant, which is what you want
+- 🫥 no tests: no test runs the mutated code, so nothing was run for the mutant
+- ⏰ timeout: the tests took much longer with the mutant than without it, e.g. because of an endless loop
+- 🤔 suspicious: the test run ended in a way mutmut can't tell apart from a broken setup, e.g. with an unknown exit code
+- 🙁 survived: every test passed with the mutant. These are the ones to look at
+- 🔇 skipped: the mutant was skipped
+- 🧙 caught by type check: the type checker in ``type_check_command`` rejected the mutant, so no test was run
+- 💥 segfault: the tests crashed with the mutant (shown in `browse` and the reports)
+- 🛑 interrupted: you stopped the run while the mutant was being tested
+
+`mutmut export-cicd-stats` writes these counts to ``mutants/mutmut-cicd-stats.json``,
+and `mutmut badge` turns them into a mutation score.
+
 To work with the results, use `mutmut browse` where you can see the mutants,
 retest them when you've updated your tests.
 
