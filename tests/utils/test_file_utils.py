@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -86,6 +87,61 @@ def test_deleted_source_file_is_removed_from_mutants(project):
     copy_src_dir()
 
     assert sorted(p.name for p in Path("mutants/src").iterdir()) == ["a.py", "a.py.meta"]
+
+
+def set_mtime(path, seconds_after_now):
+    timestamp = time.time() + seconds_after_now
+    os.utime(path, (timestamp, timestamp))
+
+
+def test_changed_source_file_is_copied_again(project):
+    """Coverage for mutate_only_covered_lines is measured on the copy, so it must not be old mutated code."""
+    Path("src").mkdir()
+    Path("src/mod.py").write_text("x = 1\n")
+    Path("src/data.json").write_text("[1]")
+    copy_src_dir()
+    Path("mutants/src/mod.py").write_text("mutated code of x = 1\n")
+
+    Path("src/mod.py").write_text("x = 2\n")
+    Path("src/data.json").write_text("[2]")
+    set_mtime("src/mod.py", 10)
+    set_mtime("src/data.json", 10)
+    copy_src_dir()
+
+    assert Path("mutants/src/mod.py").read_text() == "x = 2\n"
+    assert Path("mutants/src/data.json").read_text() == "[2]"
+    # as old as the source: the mark of a file that is not mutated yet
+    assert os.path.getmtime("mutants/src/mod.py") == os.path.getmtime("src/mod.py")
+
+
+def test_copy_newer_than_its_source_is_kept(project):
+    """A file with mutants is newer than its source, and is only made again when the source changes."""
+    Path("src").mkdir()
+    Path("src/mod.py").write_text("x = 1\n")
+    Path("src/data.json").write_text("[1]")
+    copy_src_dir()
+    Path("mutants/src/mod.py").write_text("mutated code of x = 1\n")
+    set_mtime("mutants/src/mod.py", 10)
+    Path("mutants/src/data.json").write_text("written by a test")
+
+    copy_src_dir()
+
+    assert Path("mutants/src/mod.py").read_text() == "mutated code of x = 1\n"
+    assert Path("mutants/src/data.json").read_text() == "written by a test"
+
+
+def test_python_copy_as_old_as_its_source_is_copied_again(project):
+    """On a file system with a coarse clock, mutated code can be as old as its source."""
+    Path("src").mkdir()
+    Path("src/mod.py").write_text("x = 1\n")
+    copy_src_dir()
+    mtime = os.path.getmtime("src/mod.py")
+    Path("mutants/src/mod.py").write_text("mutated code of x = 1\n")
+    os.utime("mutants/src/mod.py", (mtime, mtime))
+
+    copy_src_dir()
+
+    assert Path("mutants/src/mod.py").read_text() == "x = 1\n"
 
 
 def test_project_root_as_source_path_is_not_pruned(project):
