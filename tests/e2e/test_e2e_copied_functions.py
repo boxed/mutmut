@@ -50,3 +50,28 @@ def test_changed_copied_callee_retests_only_the_caller(tmp_path):
     assert cold.keys() == first.keys() and set(cold.values()) == {0}
     assert warm == cold
     assert f"Re-testing {len(first)} mutant(s) whose tests reach changed functions" in output
+
+
+def test_copied_helper_hits_do_not_mask_uncovered_mutants(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    (tmp_path / "pyproject.toml").write_text('[tool.mutmut]\nsource_paths = ["src"]\nonly_mutate = ["src/caller.py"]\n')
+    (source / "caller.py").write_text("def c(x): return x + 1\n")
+    (source / "helper.py").write_text("def h(x): return x\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_a.py").write_text("from helper import h\n\ndef test_h(): assert h(1) == 1\n")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"))
+
+    result = subprocess.run(
+        [sys.executable, "-m", "mutmut", "run", "--max-children", "1"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+
+    assert result.returncode == 1
+    assert "could not find any test case for any mutant" in result.stdout
+    assert "tests recorded trampoline hits but none match any mutant key" not in result.stdout

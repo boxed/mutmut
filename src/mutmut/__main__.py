@@ -467,7 +467,12 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             output_catcher.dump_output()
             print(f"failed to collect stats. runner returned {collect_stats_exit_code}")
             exit(1)
-        num_associated_tests = sum(len(tests) for tests in state().tests_by_mangled_function_name.values())
+        copied_function_keys = _copied_function_keys()
+        num_associated_tests = sum(
+            len(tests)
+            for function, tests in state().tests_by_mangled_function_name.items()
+            if function not in copied_function_keys
+        )
         if num_associated_tests == 0:
             output_catcher.dump_output()
             print(
@@ -493,6 +498,19 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
 
     set_line_source_hashes(get_function_sources_by_key(walk_mutatable_files()))
     save_stats()
+
+
+def _copied_function_keys() -> set[str]:
+    """The stats keys for source files copied because ``only_mutate`` excludes them."""
+    cfg = config()
+    if not cfg.only_mutate:
+        return set()
+    copied_modules = {
+        get_module_from_key(get_mutant_name(path, ""))
+        for path in walk_source_files()
+        if not cfg._should_include_for_mutation(path)
+    }
+    return {key for key in state().tests_by_mangled_function_name if get_module_from_key(key) in copied_modules}
 
 
 def _cleanup_stale_stats() -> None:
@@ -1283,7 +1301,7 @@ def _check_test_to_mutant_associations(
     This check exits with an actionable message instead of producing the silent
     all-No-Tests outcome.
     """
-    recorded = set(state().tests_by_mangled_function_name.keys())
+    recorded = set(state().tests_by_mangled_function_name) - _copied_function_keys()
     if not recorded:
         # No hits at all - the existing zero-check in run_stats_collection
         # already covers this path; nothing to add here.
