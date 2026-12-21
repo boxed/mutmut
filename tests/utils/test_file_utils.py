@@ -125,6 +125,24 @@ def test_dangling_symlink_in_source_path_is_copied(project):
     assert Path("mutants/src/mod.py").read_text() == "x = 1\n"
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+def test_named_pipe_is_not_copied(project):
+    """A socket or a named pipe in the project, e.g. of a running service, cannot be copied like a file."""
+    Path("src").mkdir()
+    Path("src/mod.py").write_text("x = 1\n")
+    os.mkfifo("src/pipe")
+    Path("tests/test_mod.py").write_text("")
+    os.mkfifo("tests/pipe")
+
+    copy_src_dir()
+    copy_also_copy_files()
+
+    assert Path("mutants/src/mod.py").exists()
+    assert Path("mutants/tests/test_mod.py").exists()
+    assert not os.path.lexists("mutants/src/pipe")
+    assert not os.path.lexists("mutants/tests/pipe")
+
+
 def test_copy_outside_mutants_dir_is_not_pruned(tmp_path, monkeypatch):
     """`../shared` is copied to `mutants/../shared`, which is in the project, not in mutants/.
 

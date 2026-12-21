@@ -53,8 +53,10 @@ def _copy_file(source: str | Path, destination: str | Path) -> None:
         if os.path.lexists(destination):
             os.unlink(destination)
         os.symlink(os.readlink(source), destination)
-    else:
+    elif isfile(source):
         shutil.copy2(source, destination)
+    # Anything else is a socket, a named pipe or a device, e.g. the socket of a running
+    # service in the project. Such a file cannot be copied, and reading one can block.
 
 
 def copy_src_dir() -> None:

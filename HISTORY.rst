@@ -32,6 +32,7 @@ Unreleased
 * Fix stale results after a function changes: re-test the cached mutants of every function that shares a test with a changed or deleted function. A test such as ``y = g(x); assert f(y) == expected`` kills the mutants of ``g`` through ``f``, which ``g`` never calls, so a change that weakens ``f`` could leave a stale "killed" verdict on ``g`` (`#597`)
 * Fix processes that a mutant's tests start and never stop, such as a joblib or multiprocessing pool, outliving the run. Each mutant's worker now leads its own process group, which mutmut ends once the worker has exited. ``SIGTERM`` and ``SIGHUP`` stop a run the way Ctrl-C does. Fix ``process_isolation = "fork"`` crashing with ``KeyError`` when a process that is not a worker exits, e.g. with mutmut as PID 1 in a container (`#584`)
 * Fix source files deleted from the project staying in the mutants directory, where tests could still import them (`#472`)
+* Fix ``mutmut run`` crashing on a socket or a named pipe in a source path or an ``also_copy`` directory. Such files are left out of the mutants directory (`#517`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
 * Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)
