@@ -1693,4 +1693,10 @@ def browse(show_killed: bool) -> None:
 
 
 if __name__ == "__main__":
-    cli()
+    # Run as `python -m mutmut`, this file is the module `__main__`, and what it defines is
+    # pickled as `__main__.<name>`. A spawned worker, the only kind on Windows, cannot find
+    # that: Python does not fill in `__main__` for it when that is the __main__.py of a
+    # package. So run the imported module, as the `mutmut` command does.
+    from mutmut.__main__ import cli as cli_of_the_imported_module
+
+    cli_of_the_imported_module()

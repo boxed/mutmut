@@ -359,7 +359,7 @@ def test_filter_mutants_with_mypy_when_a_mutant_changes_how_other_methods_are_ch
     mutated = mutate_file_contents("src/pkg/mod.py", source)
     mutated_file = tmp_path / "mutants" / "src" / "pkg" / "mod.py"
     mutated_file.parent.mkdir(parents=True)
-    mutated_file.write_text(mutated.code)
+    mutated_file.write_text(mutated.code, encoding="utf-8")
     mutants_by_code = {
         line.strip(): name
         for name, span in mutated.line_span_by_function_name.items()
