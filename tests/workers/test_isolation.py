@@ -475,6 +475,72 @@ def test_fork_runner_ignores_children_that_are_not_workers(tmp_path, monkeypatch
     stray.wait()
 
 
+class _ChangesTerminalSettings:
+    """Stands in for a test that sets up the terminal, like one that starts a TUI or a prompt."""
+
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
+        import termios
+
+        termios.tcsetattr(0, termios.TCSANOW, termios.tcgetattr(0))
+        return 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+@pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+def test_worker_that_changes_terminal_settings_is_not_stopped(isolation, tmp_path, monkeypatch):
+    """A worker leads its own process group, which is not the foreground group of the terminal.
+
+    The terminal stops such a process with SIGTTOU when it changes the terminal settings. A
+    stopped worker never exits, and the timeout signal stays pending, so mutmut would wait forever.
+    """
+    import pty
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_x": 0.0})
+
+    # the child gets a new terminal, with itself as the foreground process group
+    pid, terminal_fd = pty.fork()
+    if pid == 0:
+        exit_code = 99
+        try:
+            if isolation == "fork":
+                runner = ForkRunner(max_workers=1, test_runner=_ChangesTerminalSettings())
+            else:
+                runner = ForkServerRunner(
+                    max_workers=1, test_runner_class=_ChangesTerminalSettings, test_runner_args={}
+                )
+            runner.startup()
+            runner.submit("mod.x_foo__mutmut_1", ["test_x"], cpu_time_limit=10, estimated_time=0.0)
+            runner.signal_work_complete()
+            exit_code = runner.wait_for_result().exit_code
+            runner.shutdown()
+        finally:
+            os._exit(exit_code)
+
+    try:
+        deadline = time.monotonic() + 10
+        status = None
+        while status is None and time.monotonic() < deadline:
+            reaped, wait_status = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                status = os.waitstatus_to_exitcode(wait_status)
+            else:
+                time.sleep(0.05)
+        if status is None:
+            # the stopped worker is in its own process group
+            subprocess.run(["pkill", "-KILL", "-s", str(pid)], check=False)
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        assert status == 0
+    finally:
+        os.close(terminal_fd)
+
+
 class TestGetMutantRunner:
     """Tests for the get_mutant_runner factory."""
 

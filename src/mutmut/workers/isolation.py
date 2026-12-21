@@ -97,6 +97,13 @@ def _lead_own_process_group(pid: int) -> None:
         os.setpgid(pid, 0)
     except OSError:
         pass  # The child has already exited.
+    if pid == 0:
+        # The new group is not the foreground group of the terminal, which stops such a process
+        # when it changes the terminal settings (SIGTTOU) or reads from it (SIGTTIN). A stopped
+        # worker never exits. Ignored, the settings change as before, and a read fails.
+        for sig in (signal.SIGTTOU, signal.SIGTTIN):
+            if signal.getsignal(sig) is signal.SIG_DFL:
+                signal.signal(sig, signal.SIG_IGN)
 
 
 def _drop_inherited_stop_handlers(*handlers: Any) -> None:
