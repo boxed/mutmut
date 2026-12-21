@@ -163,14 +163,18 @@ def _guess_source_paths() -> list[str]:
     )
 
 
+class InvalidMutantsDir(ValueError):
+    """The configured ``mutants_dir`` can't be used from the current working directory."""
+
+
 def _parse_mutants_dir(raw: Any) -> Path:
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("Invalid mutants_dir value: must be a non-empty path.")
+        raise InvalidMutantsDir("Invalid mutants_dir value: must be a non-empty path.")
     mutants_dir = Path(raw)
     cwd = Path.cwd().resolve()
     resolved = (cwd / mutants_dir).resolve()
     if cwd.is_relative_to(resolved):
-        raise ValueError("Invalid mutants_dir value: must not be the project root or an ancestor directory.")
+        raise InvalidMutantsDir("Invalid mutants_dir value: must not be the project root or an ancestor directory.")
     return mutants_dir
 
 
@@ -182,7 +186,9 @@ def _validate_mutants_dir_overlap(mutants_dir: Path, source_paths: list[Path], a
         if resolved_entry == cwd:
             continue
         if resolved_mutants.is_relative_to(resolved_entry) or resolved_entry.is_relative_to(resolved_mutants):
-            raise ValueError(f"Invalid mutants_dir value: {mutants_dir} must not overlap configured path {entry}.")
+            raise InvalidMutantsDir(
+                f"Invalid mutants_dir value: {mutants_dir} must not overlap configured path {entry}."
+            )
 
 
 def _load_config() -> Config:

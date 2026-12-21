@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path
 
+from mutmut.configuration import InvalidMutantsDir
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import SourceFileMutationData
@@ -225,9 +226,11 @@ def record_trampoline_hit(name: str, caller: str | None = None) -> None:
         return
     try:
         cfg = config()
-    except FileNotFoundError:
+    except (FileNotFoundError, InvalidMutantsDir):
         # Mutated code can run in a process that mutmut did not start, e.g. a subprocess that a test
         # spawns in another working directory. Its hits never reach mutmut's stats, so skip them.
+        # Started in the mutants dir, it reads the config mutmut copied there, whose mutants_dir
+        # names that directory itself and so fails validation (#698).
         _config_unavailable = True
         return
 
