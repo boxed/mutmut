@@ -686,6 +686,10 @@ def _reset_results_for_function_changes() -> None:
     function is a callee of the mutated one or only feeds the test's assertion, so every
     mutant covered by such a test is re-tested. The changed functions' own mutants are
     already reset when their file is mutated again.
+
+    Such a test can also reach other functions than before: a changed function may now call
+    one it did not call, perhaps one that is new and has no tests on record at all. So the
+    stats of these tests are forgotten, and they are collected again as new tests.
     """
     old_hashes = state().old_function_hashes
     if not old_hashes:
@@ -701,6 +705,12 @@ def _reset_results_for_function_changes() -> None:
     count = _reset_mutant_results(lambda key, exit_code: mangled_name_from_mutant_name(key) in affected_functions)
     if count:
         print(f"    Re-testing {count} mutant(s) whose tests reach changed functions")
+
+    for function in affected_functions:
+        tests_by_function[function] -= affected_tests
+    for test in affected_tests:
+        state().duration_by_test.pop(test, None)
+    forget_line_data_of_tests(affected_tests)
 
 
 def _refresh_test_file_baseline(*, full_run: bool) -> None:

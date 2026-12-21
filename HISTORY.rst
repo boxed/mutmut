@@ -35,6 +35,7 @@ Unreleased
 * Fix source files deleted from the project staying in the mutants directory, where tests could still import them (`#472`)
 * Fix ``mutmut run`` crashing on a socket or a named pipe in a source path or an ``also_copy`` directory. Such files are left out of the mutants directory (`#517`)
 * Fix ``mutate_only_covered_lines`` leaving out mutants when a file is mutated again in a later run: coverage was measured on the mutated code of the last run, whose lines are not those of the source, so covered lines looked uncovered and a re-run had fewer mutants than a run from scratch. A source file that changed is now copied again before coverage is measured. This also brings a changed data file in a source path to the mutants directory, where the copy of the first run used to stay (`#555`)
+* Fix a function that is new in a re-run, or newly called by a changed function, reported as "no tests" though a test reaches it, when no test file changed. The tests that reach a changed function are now run again to record which functions they reach
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
 * Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)

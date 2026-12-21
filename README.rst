@@ -722,6 +722,8 @@ Detecting dependency and config changes
 Between runs, mutmut only re-tests mutants in functions whose source changed,
 and the mutants of every function that shares a test with a changed or
 deleted function, since that test can now pass or fail differently.
+Those tests are also run again to record which functions they reach now,
+so a function that a changed function newly calls gets its tests.
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.

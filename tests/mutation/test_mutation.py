@@ -2817,6 +2817,33 @@ def test_function_changes_reset_mutants_sharing_a_test(tmp_path, monkeypatch):
     reset_state()
 
 
+def test_function_changes_forget_the_stats_of_the_tests_that_reach_them(tmp_path, monkeypatch):
+    """A changed function may call functions it did not call before, so its tests are collected again."""
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
+    state().tests_by_mangled_function_name["mymod.x_f"] = {"tests/test_a.py::t", "tests/test_b.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_g"] = {"tests/test_a.py::t", "tests/test_c.py::t"}
+    state().tests_by_mangled_function_name["mymod.x_h"] = {"tests/test_c.py::t"}
+    state().duration_by_test = {"tests/test_a.py::t": 0.1, "tests/test_b.py::t": 0.2, "tests/test_c.py::t": 0.3}
+    state().lines_by_function_and_test = {"mymod.x_g": {"tests/test_a.py::t": {1}, "tests/test_c.py::t": {2}}}
+    state().old_function_hashes.update({"mymod.x_f": "old", "mymod.x_g": "same", "mymod.x_h": "same"})
+    state().current_function_hashes.update({"mymod.x_f": "new", "mymod.x_g": "same", "mymod.x_h": "same"})
+    _write_meta({"mymod.x_g__mutmut_1": 1})
+
+    _reset_results_for_function_changes()
+
+    assert state().tests_by_mangled_function_name == {
+        "mymod.x_f": set(),
+        "mymod.x_g": {"tests/test_c.py::t"},
+        "mymod.x_h": {"tests/test_c.py::t"},
+    }
+    # a test without a duration is a new test to the next step, which collects its stats
+    assert state().duration_by_test == {"tests/test_c.py::t": 0.3}
+    assert state().lines_by_function_and_test == {"mymod.x_g": {"tests/test_c.py::t": {2}}}
+    reset_state()
+
+
 def test_function_changes_count_deleted_functions(tmp_path, monkeypatch):
     reset_state()
     monkeypatch.chdir(tmp_path)
