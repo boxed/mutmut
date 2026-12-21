@@ -368,7 +368,14 @@ class Config:
             # only changes the type-check pre-filter
             "type_check": _hash(tuple(self.type_check_command)),
             # Filtering changes mutant numbering, so no cached verdict is safe to reuse.
-            "mutant_generation": _hash((*self.disable_mutation_types, *self.do_not_mutate_node_patterns)),
+            "mutant_generation": _hash(
+                (
+                    *self.disable_mutation_types,
+                    # Tagged, so that a pattern moved from one option to the other changes the hash.
+                    *(("line", pattern) for pattern in self.do_not_mutate_patterns),
+                    *(("node", pattern) for pattern in self.do_not_mutate_node_patterns),
+                )
+            ),
         }
 
     def should_mutate_type(self, mutation_type: str) -> bool:

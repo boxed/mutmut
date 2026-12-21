@@ -81,13 +81,19 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
     return source_mtime < target_mtime
 
 
-def copy_src_dir() -> None:
+def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
+    """Copy the source files to the mutants directory, except those whose copy is up to date.
+
+    With `copy_python_files_again`, every Python file is copied again, like a changed one, so that
+    it is mutated again. Mutmut does this after a change of the config that filters mutants."""
     mutants_dir = get_mutants_dir()
     for root, name in walk_all_files():
         source_path = Path(root) / name
         target_path = mutants_dir / root / name
 
-        if _copy_is_up_to_date(source_path, target_path):
+        if _copy_is_up_to_date(source_path, target_path) and not (
+            copy_python_files_again and source_path.suffix == ".py"
+        ):
             continue
 
         if isdir(source_path):
