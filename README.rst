@@ -72,6 +72,8 @@ While it runs, and when it is done, `mutmut run` prints a count per result:
 - 🔇 skipped: the mutant was skipped
 - 🧙 caught by type check: the type checker in ``type_check_command`` rejected the mutant, so no test was run
 - 💥 segfault: the tests crashed with the mutant (only shown when there is one)
+- 🚨 pytest error: pytest itself failed with an internal error with the mutant, e.g. because a hook in ``conftest.py``
+  raised an exception, so no test result says if the mutant was caught (only shown when there is one)
 - 🛑 interrupted: you stopped the run while the mutant was being tested
 
 `mutmut export-cicd-stats` writes these counts to ``mutants/mutmut-cicd-stats.json``,
@@ -128,6 +130,7 @@ adds together the codes below that apply:
 - 4: a mutant timed out
 - 8: a mutant is suspicious
 - 16: a mutant made the tests segfault
+- 32: a mutant made pytest itself fail with an internal error
 
 So 0 means every mutant was killed or caught by the type checker (skipped
 mutants don't count), and 6 means some survived and some timed out. The code

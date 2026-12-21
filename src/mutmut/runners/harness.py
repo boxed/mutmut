@@ -19,6 +19,7 @@ from mutmut.reachability import merge_line_data
 from mutmut.reachability import start_line_recorder
 from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
+from mutmut.stats import PYTEST_EXIT_INTERNAL_ERROR
 from mutmut.stats import parse_line_ranges
 from mutmut.stats import save_stats
 from mutmut.utils.file_utils import change_cwd
@@ -305,7 +306,8 @@ class PytestRunner(TestRunner):
                     exit_code = 1
                 else:
                     raise
-        if killer_collector is not None:
+        # after an internal error of pytest the list would be incomplete
+        if killer_collector is not None and exit_code != PYTEST_EXIT_INTERNAL_ERROR:
             assert mutant_name is not None
             killer_collector.save(killers_file(mutant_name))
         if import_failure is not None and import_failure.import_failed:

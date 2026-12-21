@@ -62,6 +62,16 @@ def test_a_surviving_mutant_records_an_empty_killer_list(tmp_path, monkeypatch):
         mutmut._reset_globals()
 
 
+def test_a_pytest_internal_error_records_no_killer_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(PytestRunner, "execute_pytest", lambda self, params, **kwargs: 3)
+    _setup(tmp_path, monkeypatch, record_all_killers=True)
+    try:
+        assert PytestRunner().run_tests(mutant_name="pkg.x_f__mutmut_2", tests=[]) == 3
+        assert read_killers("pkg.x_f__mutmut_2") is None
+    finally:
+        mutmut._reset_globals()
+
+
 def test_default_run_stops_at_first_failure_and_records_nothing(tmp_path, monkeypatch):
     calls = []
 
