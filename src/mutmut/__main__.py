@@ -257,21 +257,17 @@ def store_lines_covered_by_tests() -> None:
         state()._excluded_lines = coverage_info.excluded_lines
 
 
-def _source_digest(source: str) -> str:
-    return hashlib.sha256(source.encode("utf-8")).hexdigest()
-
-
 def _result_if_mutants_are_up_to_date(filename: Path, output_path: Path) -> FileMutationResult | None:
     try:
         source_mtime = os.path.getmtime(filename)
         mutant_mtime = os.path.getmtime(output_path)
-        # Equal times can mean a plain copy. Even an older source can have changed
-        # if its timestamp was restored, so also check the text used for generation.
+        # We have three possible cases here:
+        # source_mtime > mutant_mtime: the source file was modified after the mutant has been created
+        # source_mtime == mutant_mtime: only copied, otherwise the mutant file is untouched
+        # source_mtime < mutant_mtime: the mutations have been saved after copying; source file untouched
         if source_mtime < mutant_mtime:
             data = SourceFileMutationData(path=filename)
             data.load()
-            if data.source_digest != _source_digest(filename.read_text(encoding="utf-8")):
-                return None
             return FileMutationResult(
                 unmodified=True,
                 current_hashes={get_mutant_name(filename, func): h for func, h in data.hash_by_function_name.items()},
@@ -315,7 +311,6 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
 
     data = SourceFileMutationData(path=filename)
     data.load()
-    data.source_digest = _source_digest(source)
     old_hashes = data.hash_by_function_name
     changed = {f for f, h in hash_by_function_name.items() if old_hashes.get(f) != h}
 
