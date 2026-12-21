@@ -32,7 +32,7 @@ def test_changed_copied_callee_retests_only_the_caller(tmp_path):
             cwd=tmp_path,
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=90,
         )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -68,7 +68,7 @@ def test_copied_helper_hits_do_not_mask_uncovered_mutants(tmp_path):
         cwd=tmp_path,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=90,
     )
 
