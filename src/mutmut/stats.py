@@ -124,7 +124,11 @@ def calculate_summary_stats(source_file_mutation_data_by_path: dict[str, SourceF
 
 
 def _format(s: Stat) -> str:
-    return f"{(s.total - s.not_checked)}/{s.total}  🎉 {s.killed} 🫥 {s.no_tests}  ⏰ {s.timeout}  🤔 {s.suspicious}  🙁 {s.survived}  🔇 {s.skipped}  🧙 {s.caught_by_type_check}"
+    line = f"{(s.total - s.not_checked)}/{s.total}  🎉 {s.killed} 🫥 {s.no_tests}  ⏰ {s.timeout}  🤔 {s.suspicious}  🙁 {s.survived}  🔇 {s.skipped}  🧙 {s.caught_by_type_check}"
+    # rare, so only shown when there is one
+    if s.segfault:
+        line += f"  💥 {s.segfault}"
+    return line
 
 
 def print_stats(

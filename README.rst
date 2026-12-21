@@ -69,7 +69,7 @@ While it runs, and when it is done, `mutmut run` prints a count per result:
 - 🙁 survived: every test passed with the mutant. These are the ones to look at
 - 🔇 skipped: the mutant was skipped
 - 🧙 caught by type check: the type checker in ``type_check_command`` rejected the mutant, so no test was run
-- 💥 segfault: the tests crashed with the mutant (shown in `browse` and the reports)
+- 💥 segfault: the tests crashed with the mutant (only shown when there is one)
 - 🛑 interrupted: you stopped the run while the mutant was being tested
 
 `mutmut export-cicd-stats` writes these counts to ``mutants/mutmut-cicd-stats.json``,
