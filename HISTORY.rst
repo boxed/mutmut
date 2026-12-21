@@ -27,6 +27,7 @@ Unreleased
 * Fix ``__defaults__`` and ``__kwdefaults__`` of mutated functions being ``None`` since 3.6.0 (`#691`)
 * Fix test files deleted from the project still running from the mutants directory (`#636`)
 * Fix ``mutmut print-time-estimates`` deleting the map of which tests cover which functions from the stats cache (`#689`)
+* Fix stale results after a function changes: re-test the cached mutants of every function that shares a test with a changed or deleted function. A test such as ``y = g(x); assert f(y) == expected`` kills the mutants of ``g`` through ``f``, which ``g`` never calls, so a change that weakens ``f`` could leave a stale "killed" verdict on ``g`` (`#597`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
 * Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)
