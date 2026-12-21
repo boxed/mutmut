@@ -71,6 +71,7 @@ from mutmut.stats import calculate_summary_stats
 from mutmut.stats import emoji_by_status
 from mutmut.stats import load_stats
 from mutmut.stats import print_stats
+from mutmut.stats import run_exit_code
 from mutmut.stats import save_stats
 from mutmut.stats import status_by_exit_code
 from mutmut.ui.browse import run_result_browser
@@ -1237,10 +1238,19 @@ elif "mutmut.__main__" not in sys.modules:
 
 @cli.command()
 @click.option("--max-children", type=int)
+@click.option(
+    "--exit-code",
+    is_flag=True,
+    default=False,
+    help="Make the exit code say what the run found: 2 if a mutant survived or has no tests, 4 if one timed out, "
+    "8 if one is suspicious, 16 if one segfaulted, OR-ed together. 1 means mutmut failed or was stopped.",
+)
 @click.argument("mutant_names", required=False, nargs=-1)
-def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None) -> None:
+def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None, exit_code: bool) -> None:
     assert isinstance(mutant_names, (tuple, list)), mutant_names
-    _run(mutant_names, max_children)
+    code = _run(mutant_names, max_children)
+    if exit_code:
+        sys.exit(code)
 
 
 def _pin_macos_proxy_settings() -> None:
@@ -1268,7 +1278,8 @@ def _pin_macos_proxy_settings() -> None:
 
 
 # separate function, so we can call it directly from the tests
-def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> None:
+def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> int:
+    """Run mutation testing, and return the exit code of ``mutmut run --exit-code``."""
     _pin_macos_proxy_settings()
     # TODO: run no-ops once in a while to detect if we get false negatives
     # TODO: we should be able to get information on which tests killed mutants, which means we can get a list of tests and how many mutants each test kills. Those that kill zero mutants are redundant!
@@ -1349,6 +1360,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     # Run estimated fast mutants first, calculated as the estimated time for a surviving mutant.
     mutants = sorted(mutants, key=lambda x: estimated_worst_case_time(x[0], x[1]))
     start = datetime.now()
+    interrupted = False
     runner.startup()
     try:
         print("Running mutation testing")
@@ -1401,30 +1413,33 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     except KeyboardInterrupt:
         print("Stopping...")
         runner.stop_all_workers()
+        interrupted = True
     finally:
         runner.shutdown()
 
-    elapsed_time = datetime.now() - start
+    elapsed_seconds = (datetime.now() - start).total_seconds()
 
     print_stats(source_file_mutation_data_by_path, force_output=True)
     print()
-    # With no mutant to test, the loop can finish within one tick of the clock.
-    seconds = elapsed_time.total_seconds()
-    print(f"{count_tried / seconds if seconds else 0.0:.2f} mutations/second")
+    # On Windows, Python before 3.13 reads a clock that moves in steps of 1 to 16 ms, so a run with
+    # nothing left to test can take no measurable time.
+    mutations_per_second = count_tried / elapsed_seconds if elapsed_seconds else 0.0
+    print(f"{mutations_per_second:.2f} mutations/second")
+
+    # The results of the mutants of this run, including those kept from an earlier run
+    exit_code_by_key = {mutant_name: m.exit_code_by_key[mutant_name] for m, mutant_name, result in mutants}
 
     if mutant_names:
         print()
         print("Mutant results")
         print("--------------")
-        exit_code_by_key = {}
         # If the user gave a specific list of mutants, print result for these specifically
-        for m, mutant_name, result in mutants:
-            exit_code_by_key[mutant_name] = m.exit_code_by_key[mutant_name]
-
         for mutant_name, exit_code in sorted(exit_code_by_key.items()):
             print(emoji_by_status.get(status_by_exit_code[exit_code], "?"), mutant_name)
 
         print()
+
+    return run_exit_code(exit_code_by_key.values(), interrupted=interrupted)
 
 
 def _any_mutant_to_test(

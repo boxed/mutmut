@@ -95,6 +95,26 @@ In the `browse` TUI you can press `f` to retest a function, and `m` to retest
 an entire module.
 
 
+Exit code
+---------
+
+`mutmut run` exits with 0 whatever the mutants did, and with 1 if mutmut itself
+fails. With `--exit-code`, the exit code says what the run found instead. It
+adds together the codes below that apply:
+
+- 1: mutmut failed, or the run was stopped before it had a result for every mutant
+- 2: a mutant survived, or no test reaches it
+- 4: a mutant timed out
+- 8: a mutant is suspicious
+- 16: a mutant made the tests segfault
+
+So 0 means every mutant was killed or caught by the type checker (skipped
+mutants don't count), and 6 means some survived and some timed out. The code
+covers the mutants of the run: all of them, or the ones you name, like
+`mutmut run --exit-code "my_module*"`. Results from an earlier run count too, so
+a run with nothing left to test gives the same code as the run before.
+
+
 Configuration
 -------------
 
