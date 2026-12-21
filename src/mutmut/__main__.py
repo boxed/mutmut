@@ -905,7 +905,7 @@ def _report_watched_file_changes() -> bool:
         return True
     # default: warn but keep the cache
     print(f"    Warning: {len(listed)} dependency file(s) changed since the last full run: {', '.join(listed)}")
-    print("    These cannot be tracked for behavioral changes, so cached results were kept.")
+    print("    These cannot be tracked for behavioral changes.")
     print(
         f'    If the changes affect your tests, delete the {get_mutants_dir()}/ directory or set on_dependency_change = "rerun".'
     )
@@ -941,6 +941,9 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
     # subset of results is safe to keep -> full reset and full stats recollection.
     if changed_groups & {"test_execution", "test_selection"} or dependency_rerun:
         _reset_mutant_results(lambda key, exit_code: True)
+        # With on_dependency_change = "rerun", mutmut has already said that it re-tests all mutants.
+        if not dependency_rerun:
+            print("    Re-testing all mutants because the mutmut config changed")
         state().duration_by_test.clear()
         state().tests_by_mangled_function_name.clear()
         state().function_dependencies.clear()
@@ -948,19 +951,24 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
         state().line_source_hash_by_function.clear()
         return True
 
+    reset = 0
+
     # Filtering can shift the numeric IDs of every later mutant in a function.
     if "mutant_generation" in changed_groups:
-        _reset_mutant_results(lambda key, exit_code: True)
+        reset += _reset_mutant_results(lambda key, exit_code: True)
 
     # Timeout config only reclassifies timeouts; keep every other verdict.
     if "timeout" in changed_groups:
-        _reset_mutant_results(lambda key, exit_code: status_by_exit_code[exit_code] == "timeout")
+        reset += _reset_mutant_results(lambda key, exit_code: status_by_exit_code[exit_code] == "timeout")
 
     # The type-check pre-filter runs fresh every run; only verdicts whose type-check
     # status flips are stale -> reset the symmetric difference of old (==37) and new.
     if "type_check" in changed_groups:
         caught = set(mutants_caught_by_type_checker)
-        _reset_mutant_results(lambda key, exit_code: (exit_code == 37) != (key in caught))
+        reset += _reset_mutant_results(lambda key, exit_code: (exit_code == 37) != (key in caught))
+
+    if reset:
+        print(f"    Re-testing {reset} mutant(s) because the mutmut config changed")
 
     return False
 

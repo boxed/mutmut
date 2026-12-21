@@ -2508,7 +2508,7 @@ def test_timeout_config_change_resets_only_timeouts(tmp_path, monkeypatch):
         {"do_not_mutate_node_patterns": [r"\bhelp="]},
     ],
 )
-def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatch, overrides):
+def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatch, capsys, overrides):
     reset_state()
     monkeypatch.chdir(tmp_path)
     old_cfg = _config_for_invalidation()
@@ -2521,6 +2521,7 @@ def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatc
 
     assert force_full is False
     assert _load_results() == {"first": None, "second": None, "uncached": None}
+    assert "Re-testing 2 mutant(s) because the mutmut config changed" in capsys.readouterr().out
     reset_state()
 
 
@@ -2548,7 +2549,7 @@ def test_type_check_config_change_resets_symmetric_difference(tmp_path, monkeypa
     reset_state()
 
 
-def test_global_pytest_change_forces_full_rerun(tmp_path, monkeypatch):
+def test_global_pytest_change_forces_full_rerun(tmp_path, monkeypatch, capsys):
     """A pytest-arg change resets all results and requests full stats recollection."""
     reset_state()
     monkeypatch.chdir(tmp_path)
@@ -2565,6 +2566,7 @@ def test_global_pytest_change_forces_full_rerun(tmp_path, monkeypatch):
     assert all(v is None for v in _load_results().values())
     assert not state().duration_by_test
     assert not state().tests_by_mangled_function_name
+    assert "Re-testing all mutants because the mutmut config changed" in capsys.readouterr().out
     reset_state()
 
 
@@ -2609,6 +2611,25 @@ def test_watched_file_change_warn_keeps_cache(tmp_path, monkeypatch, capsys):
 
     assert rerun is False
     assert "pyproject.toml" in capsys.readouterr().out
+    reset_state()
+
+
+def test_warning_after_a_config_change_does_not_say_that_results_were_kept(tmp_path, monkeypatch, capsys):
+    """The mutmut config is in pyproject.toml, which mutmut also watches as a dependency file."""
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    state().old_config_fingerprint = _config_for_invalidation().config_fingerprint()
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(disable_mutation_types=["string"]))
+    pathlib.Path("pyproject.toml").write_text('[tool.mutmut]\ndisable_mutation_types = ["string"]\n')
+    state().old_watched_file_hashes = {"pyproject.toml": "deadbeef0000"}
+    _write_meta({"first": 1, "second": 0, "uncached": None})
+
+    assert _apply_config_change_invalidation({}) is False
+
+    out = capsys.readouterr().out
+    assert "1 dependency file(s) changed since the last full run: pyproject.toml" in out
+    assert "cached results were kept" not in out
+    assert "Re-testing 2 mutant(s) because the mutmut config changed" in out
     reset_state()
 
 
