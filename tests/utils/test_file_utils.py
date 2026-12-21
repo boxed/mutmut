@@ -58,7 +58,7 @@ def test_pycache_of_existing_directory_is_kept(project):
     assert cached.exists()
 
 
-def test_also_copy_overlapping_a_source_path_is_not_pruned(project):
+def test_also_copy_overlapping_a_source_path_keeps_mutmut_files(project):
     project.also_copy = [Path("src/")]
     Path("src").mkdir()
     Path("src/mod.py").write_text("x = 1\n")
@@ -69,6 +69,32 @@ def test_also_copy_overlapping_a_source_path_is_not_pruned(project):
     copy_also_copy_files()
 
     assert generated.exists()
+
+
+def test_deleted_source_file_is_removed_from_mutants(project):
+    Path("src/pkg").mkdir(parents=True)
+    Path("src/a.py").write_text("x = 1\n")
+    Path("src/b.py").write_text("y = 2\n")
+    Path("src/pkg/c.py").write_text("z = 3\n")
+    copy_src_dir()
+    for name in ["a.py.meta", "b.py.meta", "b.py.spans", "pkg/c.py.meta"]:
+        Path("mutants/src", name).write_text("{}")
+
+    Path("src/b.py").unlink()
+    Path("src/pkg/c.py").unlink()
+    Path("src/pkg").rmdir()
+    copy_src_dir()
+
+    assert sorted(p.name for p in Path("mutants/src").iterdir()) == ["a.py", "a.py.meta"]
+
+
+def test_project_root_as_source_path_is_not_pruned(project):
+    project.source_paths = [Path(".")]
+    Path("mutants/mutmut-stats.json").write_text("{}")
+
+    copy_src_dir()
+
+    assert Path("mutants/mutmut-stats.json").exists()
 
 
 def make_dangling_symlink(path):
