@@ -1,5 +1,6 @@
-"""Mutant generation like in `mutmut run`: a change of the config that filters mutants between two runs."""
+"""Mutant generation like in `mutmut run`: changing the source or the config between two runs."""
 
+import json
 import os
 import time
 from pathlib import Path
@@ -46,6 +47,28 @@ def _generate(config: str = "") -> tuple[MutantGenerationStats, int]:
     data = SourceFileMutationData(path=SOURCE)
     data.load()
     return stats, len(data.exit_code_by_key)
+
+
+@pytest.mark.usefixtures("project")
+def test_same_size_edit_with_restored_mtime_regenerates_mutants():
+    assert _generate() == (MutantGenerationStats(mutated=1), 3)
+    before = SOURCE.stat()
+    SOURCE.write_text("def foo():\n    return 10000\n")
+    os.utime(SOURCE, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert SOURCE.stat().st_size == before.st_size
+    assert _generate() == (MutantGenerationStats(mutated=1), 1)
+    assert _generate() == (MutantGenerationStats(unmodified=1), 1)
+
+
+@pytest.mark.usefixtures("project")
+def test_metadata_without_source_digest_regenerates_mutants_once():
+    assert _generate() == (MutantGenerationStats(mutated=1), 3)
+    path = SourceFileMutationData(path=SOURCE).meta_path
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    meta.pop("source_digest", None)
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    assert _generate() == (MutantGenerationStats(mutated=1), 3)
+    assert _generate() == (MutantGenerationStats(unmodified=1), 3)
 
 
 @pytest.mark.usefixtures("project")
