@@ -101,7 +101,13 @@ def wrap_in_trampoline(
             # orig_func is the non-mutated implementation.
             # we do not use `decorated_func` directly,
             # because using the func via SomeClass.foo makes it easier for classmethod wrapping
-            orig_func = mutants_dict["_mutmut_orig"]
+            orig_func = mutants_dict.get("_mutmut_orig")
+            if orig_func is None:
+                # The mutants dict is only filled after the class body has run, so a
+                # method called from the class body itself, for example
+                # ``CONST = compute(21)``, has no entry yet. Fall back to the
+                # undecorated function instead of raising KeyError.
+                return decorated_func(*args, **kwargs)
             call_args: list[Any] = list(args)
 
             if is_classmethod:
