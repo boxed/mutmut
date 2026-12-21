@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
 * Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
 * Add ``mutmut export-html``, which writes a static HTML report of the last run with one page per source file: the source with the lines that have mutants highlighted, and the diff of each mutant under the line it changes. Pass files or directories to report on only those (`#193`)
 * Faster start of each mutant's process with ``process_isolation = "spawn"``, the default on Windows: mutated code and the worker no longer import libcst, which only generating mutants needs. That takes about 0.3 s off every worker start (`#694`)

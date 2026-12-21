@@ -1314,18 +1314,21 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
     set_mutant_under_test("")
-    with CatchOutput(spinner_title="Running clean tests") as output_catcher:
-        tests = tests_for_mutant_names(mutant_names)
+    # The clean run and the forced fail test only gate the mutants tested below. When no
+    # mutant will run a test, there is nothing to gate: a re-run with nothing changed skips both.
+    if mutant_names or _any_mutant_to_test(mutants, mutants_caught_by_type_checker):
+        with CatchOutput(spinner_title="Running clean tests") as output_catcher:
+            tests = tests_for_mutant_names(mutant_names)
 
-        clean_test_exit_code = runner.run_clean_tests(tests=tests)
-        if clean_test_exit_code != 0:
-            output_catcher.dump_output()
-            print("Failed to run clean test")
-            exit(1)
-    print("    done")
+            clean_test_exit_code = runner.run_clean_tests(tests=tests)
+            if clean_test_exit_code != 0:
+                output_catcher.dump_output()
+                print("Failed to run clean test")
+                exit(1)
+        print("    done")
 
-    # this can't be the first thing, because it can fail deep inside pytest/django setup and then everything is destroyed
-    run_forced_fail_test(runner)
+        # this can't be the first thing, because it can fail deep inside pytest/django setup and then everything is destroyed
+        run_forced_fail_test(runner)
 
     # Maps each submitted mutant to its mutation data, for result registration.
     mutation_data_by_mutant_name: dict[str, SourceFileMutationData] = {}
@@ -1350,7 +1353,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     try:
         print("Running mutation testing")
 
-        # Now do mutation
+        # Now do mutation. _any_mutant_to_test() repeats which of these mutants run tests: keep them in step.
         for mutation_data, mutant_name, result in mutants:
             mutant_name = mutant_name.replace("__init__.", "")
             tests = get_tests_to_run_for_mutant(mutation_data, mutant_name)
@@ -1405,7 +1408,9 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
 
     print_stats(source_file_mutation_data_by_path, force_output=True)
     print()
-    print(f"{count_tried / elapsed_time.total_seconds():.2f} mutations/second")
+    # With no mutant to test, the loop can finish within one tick of the clock.
+    seconds = elapsed_time.total_seconds()
+    print(f"{count_tried / seconds if seconds else 0.0:.2f} mutations/second")
 
     if mutant_names:
         print()
@@ -1420,6 +1425,22 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             print(emoji_by_status.get(status_by_exit_code[exit_code], "?"), mutant_name)
 
         print()
+
+
+def _any_mutant_to_test(
+    mutants: list[tuple[SourceFileMutationData, str, int | None]],
+    mutants_caught_by_type_checker: dict[str, FailedTypeCheckMutant],
+) -> bool:
+    """Whether `mutmut run` without mutant names will run tests: a mutant without a result has tests, as the loop picks them."""
+    for mutation_data, mutant_name, result in mutants:
+        mutant_name = mutant_name.replace("__init__.", "")
+        if (
+            result is None
+            and mutant_name not in mutants_caught_by_type_checker
+            and get_tests_to_run_for_mutant(mutation_data, mutant_name)
+        ):
+            return True
+    return False
 
 
 def tests_for_mutant_names(mutant_names: tuple[str, ...] | list[str]) -> set[str]:

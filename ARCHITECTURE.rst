@@ -40,6 +40,8 @@ Running clean tests
 
 This step verifies that the test setup works. We disable all mutants and run all tests. As the tests use the original versions, this *should* succeed.
 
+This step and the next only gate the mutants that are tested. When there is none, such as on a re-run with nothing changed, both are skipped.
+
 
 Running forced fail test
 ^^^^^^^^^^^^^^^^^^^^^^^^
