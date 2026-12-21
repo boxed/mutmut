@@ -254,6 +254,10 @@ def _load_config() -> Config:
             Path("poetry.lock"),
             Path("Pipfile.lock"),
             Path("pdm.lock"),
+            # pytest-django puts the directory with manage.py first on sys.path, and looks for it
+            # in the working directory and above. Without a copy it finds the project directory,
+            # and the tests import the code that is not mutated.
+            Path("manage.py"),
         ]
         + list(Path(".").glob("test*.py"))
     )

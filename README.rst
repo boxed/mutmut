@@ -191,6 +191,10 @@ directories and files to `also_copy` in your `setup.cfg`:
         iommi/snapshots/
         conftest.py
 
+These are always copied when they exist: `tests/`, `test/`, `test*.py`, `setup.cfg`,
+`pyproject.toml`, `manage.py`, and the lock files `uv.lock`, `poetry.lock`,
+`Pipfile.lock` and `pdm.lock`.
+
 
 Limit stack depth
 ~~~~~~~~~~~~~~~~~
@@ -873,6 +877,42 @@ Use ``mutmut.is_mutmut_generated_name`` to skip them:
         name for name in vars(MyClass)
         if not name.startswith("_") and not mutmut.is_mutmut_generated_name(name)
     ]
+
+
+Django
+------
+
+mutmut runs your tests with pytest, and pytest alone does not set up Django: a
+module with a ``django.test.TestCase`` fails at collection with
+``ImproperlyConfigured``. Install
+`pytest-django <https://pytest-django.readthedocs.io>`_ and tell it where the
+settings are. It runs ``django.test.TestCase`` tests as they are, so the tests
+don't have to be rewritten:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.pytest.ini_options]
+    DJANGO_SETTINGS_MODULE = "mysite.settings"
+    # only if your tests are in files named tests.py, as `startapp` makes them
+    python_files = ["tests.py", "test_*.py"]
+
+    [tool.mutmut]
+    # the apps to mutate
+    source_paths = ["shop"]
+    # what the tests import besides the apps, e.g. the package with the settings
+    also_copy = ["mysite"]
+    # tests and migrations inside an app are not code to mutate
+    do_not_mutate = ["*/tests.py", "*/tests/*", "*/migrations/*"]
+
+Check that ``pytest`` passes in the project directory before you run
+``mutmut run``.
+
+mutmut copies ``manage.py`` to the mutants directory by itself. pytest-django
+puts the directory that has ``manage.py`` first on the Python path, and looks
+for it in the working directory and above. If it finds the one in your project
+directory instead, the tests import the code that is not mutated, they all
+pass, and the run stops with "could not find any test case for any mutant".
 
 
 JUnit XML support

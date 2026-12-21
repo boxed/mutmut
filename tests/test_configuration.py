@@ -454,6 +454,7 @@ disable_mutation_types = ["string.typo"]
         assert Path("poetry.lock") in config.also_copy
         assert Path("Pipfile.lock") in config.also_copy
         assert Path("pdm.lock") in config.also_copy
+        assert Path("manage.py") in config.also_copy
 
 
 class TestMutantsDirConfig:
