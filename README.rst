@@ -864,7 +864,7 @@ default, but their handling can be configured with:
 
 The possible values for these policies are:
 
-- ``ignore``: do not include the result in the report
+- ``ignore``: include the mutant as a passed test case
 - ``skipped``: include the mutant as skipped
 - ``error``: include the mutant as an error
 - ``failure``: include the mutant as a failure

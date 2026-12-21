@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -35,9 +36,6 @@ from typing import Any
 
 import click
 import libcst as cst
-from junit_xml import TestCase
-from junit_xml import TestSuite
-from junit_xml import to_xml_report_string
 
 from mutmut.code_coverage import gather_coverage
 from mutmut.code_coverage import get_covered_lines_for_file
@@ -51,6 +49,7 @@ from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.diff_apply import apply_mutant
 from mutmut.mutation.diff_apply import find_mutant
 from mutmut.mutation.diff_apply import get_diff_for_mutant
+from mutmut.mutation.diff_apply import get_diffs_for_mutants
 from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
@@ -1059,32 +1058,81 @@ def export_cicd_stats() -> None:
     print(f"Saved CI/CD stats to {get_mutants_dir() / 'mutmut-cicd-stats.json'}")
 
 
+# Characters that XML 1.0 does not allow, which source code in a diff can hold, e.g. a form feed.
+_ILLEGAL_XML_CHARACTERS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
 def create_junitxml_report(*, suspicious_policy: str, untested_policy: str) -> str:
-    test_cases: list[TestCase] = []
+    """The results of the last run as JUnit XML, with one test case per mutant.
+
+    A survived mutant is a failure, and a timeout, a segfault or an interrupted check is an
+    error; both carry the diff of the mutant. The policies say what a suspicious mutant and a
+    mutant without a result are: "ignore" (a passed test case), "skipped", "error" or "failure".
+    """
+    from xml.etree import ElementTree
+
+    def clean(text: str) -> str:
+        return _ILLEGAL_XML_CHARACTERS.sub("", text)
+
+    suite = ElementTree.Element("testsuite", name="mutmut")
+    counts = {"failure": 0, "error": 0, "skipped": 0}
+    test_count = 0
+    total_time = 0.0
     for path in walk_mutatable_files():
         mutation_data = SourceFileMutationData(path=path)
         mutation_data.load()
+
+        outcome_by_mutant: dict[str, tuple[str, str]] = {}
         for mutant_name, exit_code in mutation_data.exit_code_by_key.items():
             status = status_by_exit_code[exit_code]
-            test_case = TestCase(f"Mutant {mutant_name}", file=str(path))
             if status == "survived":
-                test_case.add_failure_info(message=status, output=get_diff_for_mutant(mutant_name, path=path))
+                outcome = "failure"
             elif status in ("timeout", "segfault", "check was interrupted by user"):
-                test_case.add_error_info(
-                    message=status, error_type=status, output=get_diff_for_mutant(mutant_name, path=path)
-                )
-            elif status == "suspicious" and suspicious_policy != "ignore":
-                getattr(test_case, f"add_{suspicious_policy}_info")(
-                    message=status, output=get_diff_for_mutant(mutant_name, path=path)
-                )
-            elif status in ("no tests", "not checked") and untested_policy != "ignore":
-                getattr(test_case, f"add_{untested_policy}_info")(
-                    message=status, output=get_diff_for_mutant(mutant_name, path=path)
-                )
+                outcome = "error"
+            elif status == "suspicious":
+                outcome = suspicious_policy
+            elif status in ("no tests", "not checked"):
+                outcome = untested_policy
             elif status == "skipped":
-                test_case.add_skipped_info(message=status)
-            test_cases.append(test_case)
-    return str(to_xml_report_string([TestSuite("mutmut", test_cases)]))
+                outcome = "skipped"
+            else:
+                outcome = "ignore"
+            outcome_by_mutant[mutant_name] = (status, outcome)
+
+        with_diff = [name for name, (_, outcome) in outcome_by_mutant.items() if outcome in ("failure", "error")]
+        diff_by_mutant = get_diffs_for_mutants(with_diff, path) if with_diff else {}
+
+        for mutant_name, (status, outcome) in outcome_by_mutant.items():
+            test_case = ElementTree.SubElement(suite, "testcase", name=f"Mutant {mutant_name}", file=str(path))
+            test_count += 1
+            duration = mutation_data.durations_by_key.get(mutant_name)
+            if duration is not None:
+                test_case.set("time", f"{duration:.3f}")
+                total_time += duration
+            if outcome == "ignore":
+                continue
+            counts[outcome] += 1
+            # the type of a failure or a skip says nothing more than its tag; an error has several causes
+            result = ElementTree.SubElement(
+                test_case, outcome, type=status if outcome == "error" else outcome, message=status
+            )
+            if mutant_name in diff_by_mutant:
+                result.text = clean(str(diff_by_mutant[mutant_name]))
+
+    totals = {
+        "tests": str(test_count),
+        "failures": str(counts["failure"]),
+        "errors": str(counts["error"]),
+        "disabled": "0",
+        "time": f"{total_time:.3f}",
+    }
+    for name, value in totals.items():
+        suite.set(name, value)
+    suite.set("skipped", str(counts["skipped"]))
+    root = ElementTree.Element("testsuites", totals)
+    root.append(suite)
+    ElementTree.indent(root)
+    return '<?xml version="1.0"?>\n' + ElementTree.tostring(root, encoding="unicode")
 
 
 @cli.command()
