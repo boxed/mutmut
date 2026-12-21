@@ -12,6 +12,7 @@ from mutmut.__main__ import PytestRunner
 from mutmut.__main__ import _run
 from mutmut.runners.harness import BadTestExecutionCommandsException
 from mutmut.runners.harness import read_killers
+from mutmut.stats import SUSPICIOUS_EXIT_CODE
 
 
 def _setup(tmp_path, monkeypatch, *, record_all_killers):
@@ -47,6 +48,19 @@ def test_every_failing_test_is_recorded_and_x_is_dropped(tmp_path, monkeypatch):
         assert "-x" not in calls[0]
         assert "--maxfail=0" in calls[0]
         assert read_killers("pkg.x_f__mutmut_1") == ["tests/test_a.py::test_one", "tests/test_b.py::test_three"]
+    finally:
+        mutmut._reset_globals()
+
+
+@pytest.mark.parametrize("record_all_killers", [False, True])
+def test_pytest_internal_error_leaves_mutant_suspicious(tmp_path, monkeypatch, record_all_killers):
+    monkeypatch.setattr(pytest, "main", lambda *args, **kwargs: pytest.ExitCode.INTERNAL_ERROR)
+    _setup(tmp_path, monkeypatch, record_all_killers=record_all_killers)
+    try:
+        runner = PytestRunner()
+        assert runner.run_tests(mutant_name="pkg.x_f__mutmut_1", tests=[]) == SUSPICIOUS_EXIT_CODE
+        assert read_killers("pkg.x_f__mutmut_1") is None
+        assert runner.run_forced_fail() == pytest.ExitCode.INTERNAL_ERROR
     finally:
         mutmut._reset_globals()
 

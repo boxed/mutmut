@@ -19,6 +19,7 @@ from mutmut.reachability import merge_line_data
 from mutmut.reachability import start_line_recorder
 from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
+from mutmut.stats import SUSPICIOUS_EXIT_CODE
 from mutmut.stats import parse_line_ranges
 from mutmut.stats import save_stats
 from mutmut.utils.file_utils import change_cwd
@@ -282,6 +283,8 @@ class PytestRunner(TestRunner):
             stop_line_recorder()
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
+        import pytest
+
         import_failure: ImportFailureCollector | None = None
         killer_collector: _KillerCollector | None = None
         plugins: list[object] = []
@@ -305,6 +308,9 @@ class PytestRunner(TestRunner):
                     exit_code = 1
                 else:
                     raise
+        # A pytest internal error leaves the mutant unresolved and any killer list incomplete.
+        if mutant_name is not None and exit_code == pytest.ExitCode.INTERNAL_ERROR:
+            return SUSPICIOUS_EXIT_CODE
         if killer_collector is not None:
             assert mutant_name is not None
             killer_collector.save(killers_file(mutant_name))
