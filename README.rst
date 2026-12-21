@@ -63,7 +63,9 @@ While it runs, and when it is done, `mutmut run` prints a count per result:
     🎉 1925 🫥 2245  ⏰ 11  🤔 0  🙁 1014  🔇 0  🧙 0
 
 - 🎉 killed: a test failed with the mutant, which is what you want
-- 🫥 no tests: no test runs the mutated code, so nothing was run for the mutant
+- 🫥 no tests: no test runs the mutated code, so nothing was run for the mutant. A function that only runs while its module is
+  imported, e.g. one that builds a table at module level, is also reported like this:
+  it has already run when the first test starts, so no test is seen to call it
 - ⏰ timeout: the tests took much longer with the mutant than without it, e.g. because of an endless loop
 - 🤔 suspicious: the test run ended in a way mutmut can't tell apart from a broken setup, e.g. with an unknown exit code
 - 🙁 survived: every test passed with the mutant. These are the ones to look at
