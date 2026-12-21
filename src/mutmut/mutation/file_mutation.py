@@ -49,7 +49,12 @@ ENUM_BASE_NAMES = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
 NEVER_MUTATE_FUNCTION_CALLS = {"len", "isinstance"}
 
 
-def compute_function_hashes(source_code: str, accept: Callable[[str], bool] | None = None) -> dict[str, str]:
+def compute_function_hashes(
+    source_code: str | bytes,
+    accept: Callable[[str], bool] | None = None,
+    *,
+    first_lines: dict[int, str] | None = None,
+) -> dict[str, str]:
     """class-qualified mangled key (x_foo / xǁClassǁmethod) -> 12-char sha256 of the func AST."""
     try:
         tree = ast.parse(source_code)
@@ -63,6 +68,9 @@ def compute_function_hashes(source_code: str, accept: Callable[[str], bool] | No
                 key = mangle_function_name(name=node.name, class_name=class_name or None)
                 if accept is None or accept(key):
                     hashes[key] = hashlib.sha256(ast.dump(node, annotate_fields=False).encode()).hexdigest()[:12]
+                    if first_lines is not None:
+                        first = node.decorator_list[0] if node.decorator_list else node
+                        first_lines[first.lineno] = key
             elif isinstance(node, ast.ClassDef):
                 _visit(node.body, node.name if not class_name else f"{class_name}.{node.name}")
 

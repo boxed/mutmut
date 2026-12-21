@@ -52,6 +52,7 @@ from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.diff_apply import get_diffs_for_mutants
 from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
+from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.trampoline import set_dependency_tracking_depth
@@ -238,6 +239,11 @@ def create_file_mutants(path: Path) -> FileMutationResult:
             return create_mutants_for_file(path, output_path)
         else:
             shutil.copy(path, output_path)
+            if not config()._should_include_for_mutation(path):
+                hashes = compute_function_hashes(output_path.read_bytes())
+                return FileMutationResult(
+                    ignored=True, current_hashes={get_mutant_name(path, key): h for key, h in hashes.items()}
+                )
             return FileMutationResult(ignored=True)
     except Exception as e:
         return FileMutationResult(error=e)
