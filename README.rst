@@ -506,6 +506,47 @@ You can use a regex on the source code, to tell mutmut which expressions it shou
 Mutmut will match the regex on the source code
 and skip mutating any expression on the matched lines.
 
+Skipping single nodes via regex
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``do_not_mutate_patterns`` skips every expression that starts on a matched line.
+``do_not_mutate_node_patterns`` is more precise: for each match, mutmut skips the smallest
+node of the syntax tree that contains the matched code.
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    do_not_mutate_node_patterns = [
+        # help texts of command line arguments
+        '\bhelp=',
+        # names of encodings
+        '"utf-8"',
+        # logging calls
+        'logger\.\w+\(',
+    ]
+
+The matched code decides how much mutmut skips:
+
+- ``help=`` selects one argument of a call. Mutmut mutates the other arguments
+- ``"utf-8"`` selects a string, in any position
+- ``logger.info(`` selects a call with all its arguments
+- ``raise ValueError`` selects a ``raise`` statement. Mutmut mutates an ``if`` on the same line
+- ``def main(`` selects a function
+
+For instance, with the first pattern mutmut skips ``help`` in this line (its text,
+``help=None`` and its removal), and mutates the three other arguments:
+
+.. code-block:: python
+
+    parser.add_argument("--level", type=int, choices=LEVELS, help="how much to log")
+
+Mutmut mutates the code around a selected node as usual: with the pattern ``'\bstyle='``,
+``x = Text("a", style="bold")`` gets the mutant ``x = None``.
+
+Mutmut searches each line for matches, and a selected node can span several lines.
+Whitespace at both ends of a match is ignored. A match in a comment selects only the comment.
+
 Skipping via code comments
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 

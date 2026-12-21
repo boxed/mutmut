@@ -257,6 +257,7 @@ def _load_config() -> Config:
         only_mutate=only_mutate,
         do_not_mutate=do_not_mutate,
         do_not_mutate_patterns=s("do_not_mutate_patterns", []),
+        do_not_mutate_node_patterns=s("do_not_mutate_node_patterns", []),
         also_copy=also_copy,
         max_stack_depth=s("max_stack_depth", -1),
         debug=s("debug", False),
@@ -326,6 +327,7 @@ class Config:
     log_file_path: str
     mutants_dir: Path = Path("mutants")
     disable_mutation_types: list[str] = field(default_factory=list)
+    do_not_mutate_node_patterns: list[str] = field(default_factory=list)
     record_all_killers: bool = False
     preload_modules: list[str] = field(default_factory=list)
     # Only the clean run gets these, which decides whether the run goes on, so no verdict depends on them.
@@ -356,7 +358,7 @@ class Config:
             # only changes the type-check pre-filter
             "type_check": _hash(tuple(self.type_check_command)),
             # Filtering changes mutant numbering, so no cached verdict is safe to reuse.
-            "mutant_generation": _hash(tuple(self.disable_mutation_types)),
+            "mutant_generation": _hash((*self.disable_mutation_types, *self.do_not_mutate_node_patterns)),
         }
 
     def should_mutate_type(self, mutation_type: str) -> bool:

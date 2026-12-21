@@ -360,6 +360,7 @@ source_paths = ["src"]
 only_mutate=["**/foo.py"]
 do_not_mutate = ["**/test_*.py"]
 do_not_mutate_patterns = ['logger\.\w+\(']
+do_not_mutate_node_patterns = ['\bhelp=']
 pytest_add_cli_args = ["-x", "--tb=short"]
 pytest_add_cli_args_test_selection = ["--no-header"]
 pytest_add_cli_args_clean_run = ["-n", "auto"]
@@ -380,6 +381,7 @@ timeout_constant = 0.5
         assert config.only_mutate == ["**/foo.py"]
         assert config.do_not_mutate == ["**/test_*.py"]
         assert config.do_not_mutate_patterns == [r"logger\.\w+\("]
+        assert config.do_not_mutate_node_patterns == [r"\bhelp="]
         assert config.pytest_add_cli_args == ["-x", "--tb=short"]
         assert config.pytest_add_cli_args_test_selection == ["--no-header"]
         assert config.pytest_add_cli_args_clean_run == ["-n", "auto"]
@@ -405,6 +407,7 @@ timeout_constant = 0.5
         assert config.timeout_constant == 1.0
         assert config.type_check_command == []
         assert config.disable_mutation_types == []
+        assert config.do_not_mutate_node_patterns == []
         assert config.track_dependencies is True
         assert config.dependency_tracking_depth == -1
 
