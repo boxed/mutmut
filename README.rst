@@ -736,6 +736,22 @@ You can add and override pytest arguments:
     pytest_add_cli_args_stats_run = ["-n", "auto"]
 
 
+Tests that fork
+~~~~~~~~~~~~~~~
+
+If a pytest test uses ``os.fork()`` and waits for the child before teardown,
+mutmut credits the child's function calls to that test, even when the child
+uses ``os._exit()``. The parent only sees its own line numbers, so mutmut
+runs the test for every mutant of each function called in the child.
+This also works in pytest-xdist workers.
+
+The child must inherit the running Python interpreter. Starting a new
+interpreter with ``subprocess`` or ``exec``, or sharing a worker across
+tests, falls outside this support. If an earlier run missed forked calls,
+move the existing ``mutants_dir`` (by default ``mutants/``) aside and run
+``mutmut run`` again to rebuild both the stats and cached results.
+
+
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
