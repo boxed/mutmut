@@ -742,7 +742,8 @@ Tests that fork
 If a pytest test uses ``os.fork()`` and waits for the child before teardown,
 mutmut credits the child's function calls to that test, even when the child
 uses ``os._exit()``. The parent only sees its own line numbers, so mutmut
-runs the test for every mutant of each function called in the child.
+keeps the forking test for all mutants of the functions it calls, including
+the function that forks. Other tests retain their line filters.
 This also works in pytest-xdist workers.
 
 The child must inherit the running Python interpreter. Starting a new

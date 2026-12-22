@@ -80,6 +80,8 @@ def merge_fork_hits(test_name: str, lines_by_function_and_test: dict[str, dict[s
         state()._stats.add(name)
         if caller is not None:
             state().function_dependencies[name].add(caller)
-        # Parent-only line data is incomplete even if the parent also called the function.
-        # With no lines for this test mutmut keeps it for every mutant of that function.
+    # A function already on the stack at fork can run new lines in the child
+    # without entering another trampoline. Keep every call by this test, but
+    # never use its parent-only line data to exclude it from a mutant.
+    for name in state()._stats:
         lines_by_function_and_test.get(name, {}).pop(test_name, None)
