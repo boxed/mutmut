@@ -1764,8 +1764,6 @@ class A(Enum):
         "@x.setter",
         "@x.getter",
         "@x.deleter",
-        "@process.register",
-        "@process.register(int)",
     ],
 )
 def test_a_decorator_that_defines_a_namesake_is_not_mutated(decorator):
@@ -1778,6 +1776,33 @@ class A:
 """.strip()
 
     assert mutants_for_source(source) == []
+
+
+@pytest.mark.parametrize("decorator", ["@process.register", "@process.register(int)"])
+def test_a_registered_function_is_mutated_unless_another_one_has_its_name(decorator):
+    source = f"""
+{decorator}
+def _(value):
+    return value + 1
+
+{decorator}
+def _(value):
+    return value + 2
+
+{decorator}
+def process_int(value):
+    return value + 3
+
+class A:
+    {decorator}
+    def _(self, value):
+        return value + 4
+""".strip()
+
+    mutants = mutants_for_source(source)
+
+    assert len(mutants) == 4
+    assert all("value + 1" in m and "value + 2" in m for m in mutants)
 
 
 @pytest.mark.parametrize(

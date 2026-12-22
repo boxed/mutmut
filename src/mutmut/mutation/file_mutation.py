@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+from collections import Counter
 from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -308,6 +309,8 @@ class MutationVisitor(cst.CSTVisitor):
         self.ignored_classes: set[str] = set()
         self.ignored_functions: set[str] = set()
         self._enum_creation_hooks: set[cst.FunctionDef] = set()
+        # functions that share their name with another function in the same scope
+        self._namesakes: set[cst.FunctionDef] = set()
         self._match_pattern_unary_ops: set[int] = set()
         self._breaks_that_cannot_return: set[int] = set()
         # id of a node in the key of a mapping pattern -> that key, and the values of the other keys
@@ -509,6 +512,11 @@ class MutationVisitor(cst.CSTVisitor):
         if node in self._enum_creation_hooks:
             return True
 
+        if isinstance(node, cst.Module | cst.IndentedBlock):
+            functions = [child for child in node.body if isinstance(child, cst.FunctionDef)]
+            count_by_name = Counter(function.name.value for function in functions)
+            self._namesakes.update(function for function in functions if count_by_name[function.name.value] > 1)
+
         if (
             isinstance(node, cst.Call)
             and isinstance(node.func, cst.Name)
@@ -536,12 +544,15 @@ class MutationVisitor(cst.CSTVisitor):
         # So a decorator runs once, as it would without mutmut (no second `@app.post("/foo")`), it never
         # wraps a copy (`@property` sees the trampoline, a plain function), and its arguments are not
         # mutated (decorator nodes are skipped below).
-        # Still skipped: decorators that define SEVERAL functions under one name, whose copies would collide,
+        # Still skipped: decorators that define SEVERAL functions under one name, whose copies would collide
+        # (after `@f.register` the name can be unique, so there we look for another function of that name),
         # and caching decorators -- a cache on the trampoline answers every mutant from what the parent
         # process computed before forking, so the mutants would never run (false survivors), and
         # compiling decorators (numba, torch.jit), which would compile the trampoline.
         if isinstance(node, cst.FunctionDef) and any(
-            _defines_a_namesake(d.decorator) or _decorator_name(d.decorator) in _SKIPPED_DECORATORS
+            _defines_a_namesake(d.decorator)
+            or _decorator_name(d.decorator) in _SKIPPED_DECORATORS
+            or (node in self._namesakes and _decorator_name(d.decorator) == "register")
             for d in node.decorators
         ):
             return True
@@ -612,7 +623,7 @@ PROTOCOL_MODULES = {"typing", "typing_extensions"}
 
 #: Decorators after which another function of the same name follows in the same scope.
 _NAMESAKE_DECORATORS = frozenset({"overload"})
-_NAMESAKE_ATTRIBUTES = frozenset({"setter", "getter", "deleter", "register"})
+_NAMESAKE_ATTRIBUTES = frozenset({"setter", "getter", "deleter"})
 
 #: Decorators that memoise the decorated function's results.
 _CACHING_DECORATORS = frozenset({"cache", "lru_cache", "cached_property"})
@@ -639,7 +650,7 @@ def _decorator_name(decorator: cst.BaseExpression) -> str | None:
 
 
 def _defines_a_namesake(decorator: cst.BaseExpression) -> bool:
-    """`@overload`, `@x.setter` / `.getter` / `.deleter`, `@f.register`: a sibling shares the name."""
+    """`@overload`, `@x.setter` / `.getter` / `.deleter`: a sibling shares the name."""
     target = decorator.func if isinstance(decorator, cst.Call) else decorator
     if isinstance(target, cst.Attribute) and target.attr.value in _NAMESAKE_ATTRIBUTES:
         return True

@@ -386,6 +386,31 @@ def double(x):
     assert [fn(3) for fn in namespace["REGISTRY"]] == [3 / 2]
 
 
+def test_a_singledispatch_implementation_with_its_own_name_is_mutated(monkeypatch):
+    source = """
+from functools import singledispatch
+
+@singledispatch
+def double(value):
+    return None
+
+@double.register
+def double_int(value: int):
+    return value * 2
+
+@double.register(str)
+def double_str(value):
+    return value + value
+""".strip()
+
+    namespace, _ = _load(source, monkeypatch)
+    assert namespace["double"](3) == 6
+    assert namespace["double"]("a") == "aa"
+
+    namespace, _ = _load(source, monkeypatch, mutant_of="double_int")
+    assert namespace["double"](3) == 3 / 2
+
+
 def test_a_classmethod_under_another_decorator_binds_to_the_subclass(monkeypatch):
     source = """
 def marked(fn):
