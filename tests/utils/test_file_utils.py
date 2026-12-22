@@ -8,6 +8,7 @@ import pytest
 import mutmut.utils.file_utils
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
+from mutmut.utils.file_utils import walk_source_files
 
 
 @pytest.fixture
@@ -142,6 +143,77 @@ def test_python_copy_as_old_as_its_source_is_copied_again(project):
     copy_src_dir()
 
     assert Path("mutants/src/mod.py").read_text() == "x = 1\n"
+
+
+def test_module_inside_a_package_copies_the_rest_of_the_package(project):
+    """source_paths naming one module must still leave a package that can be imported."""
+    Path("src/pkg").mkdir(parents=True)
+    Path("src/pkg/__init__.py").write_text("from pkg.calc import add\nfrom pkg.text import shout\n")
+    Path("src/pkg/calc.py").write_text("def add(a, b):\n    return a + b\n")
+    Path("src/pkg/text.py").write_text("def shout(s):\n    return s.upper()\n")
+    project.source_paths = [Path("src/pkg/calc.py")]
+
+    copy_src_dir()
+
+    assert Path("mutants/src/pkg/calc.py").read_text() == Path("src/pkg/calc.py").read_text()
+    assert Path("mutants/src/pkg/__init__.py").read_text() == Path("src/pkg/__init__.py").read_text()
+    assert Path("mutants/src/pkg/text.py").read_text() == Path("src/pkg/text.py").read_text()
+    assert list(walk_source_files()) == [Path("src/pkg/calc.py")]
+
+
+def test_nested_package_module_copies_the_outer_package(project):
+    Path("src/pkg/sub").mkdir(parents=True)
+    Path("src/pkg/__init__.py").write_text("")
+    Path("src/pkg/other.py").write_text("x = 1\n")
+    Path("src/pkg/sub/__init__.py").write_text("")
+    Path("src/pkg/sub/mod.py").write_text("y = 2\n")
+    project.source_paths = [Path("src/pkg/sub/mod.py")]
+
+    copy_src_dir()
+
+    assert Path("mutants/src/pkg/__init__.py").exists()
+    assert Path("mutants/src/pkg/other.py").read_text() == "x = 1\n"
+    assert Path("mutants/src/pkg/sub/__init__.py").exists()
+    assert Path("mutants/src/pkg/sub/mod.py").read_text() == "y = 2\n"
+    assert list(walk_source_files()) == [Path("src/pkg/sub/mod.py")]
+
+
+def test_file_that_is_not_in_a_package_is_copied_alone(project):
+    Path("foo.py").write_text("x = 1\n")
+    Path("bar.py").write_text("y = 2\n")
+    Path("src/loose").mkdir(parents=True)
+    Path("src/loose/calc.py").write_text("z = 3\n")
+    Path("src/loose/text.py").write_text("w = 4\n")
+    project.source_paths = [Path("foo.py")]
+
+    copy_src_dir()
+
+    assert Path("mutants/foo.py").read_text() == "x = 1\n"
+    assert not Path("mutants/bar.py").exists()
+
+    project.source_paths = [Path("src/loose/calc.py")]
+    copy_src_dir()
+
+    assert Path("mutants/src/loose/calc.py").read_text() == "z = 3\n"
+    assert not Path("mutants/src/loose/text.py").exists()
+
+
+def test_deleted_package_sibling_is_removed_from_mutants(project):
+    Path("src/pkg").mkdir(parents=True)
+    Path("src/pkg/__init__.py").write_text("")
+    Path("src/pkg/calc.py").write_text("x = 1\n")
+    Path("src/pkg/text.py").write_text("y = 2\n")
+    project.source_paths = [Path("src/pkg/calc.py")]
+    copy_src_dir()
+    Path("mutants/src/pkg/calc.py.meta").write_text("{}")
+
+    Path("src/pkg/text.py").unlink()
+    copy_src_dir()
+
+    assert Path("mutants/src/pkg/calc.py").exists()
+    assert Path("mutants/src/pkg/calc.py.meta").exists()
+    assert Path("mutants/src/pkg/__init__.py").exists()
+    assert not Path("mutants/src/pkg/text.py").exists()
 
 
 def test_project_root_as_source_path_is_not_pruned(project):

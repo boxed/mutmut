@@ -107,6 +107,57 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
         if isdir(path):
             remove_files_missing_from_source(path, mutants_dir / path)
 
+    # A source path that is one module of a package otherwise copies only that
+    # module, so `import pkg` finds a package with no `__init__.py`. Copy the
+    # rest of the package unchanged. Mutation still walks only source_paths.
+    _copy_enclosing_packages(mutants_dir)
+
+
+def _enclosing_package(path: Path) -> Path | None:
+    """Outermost package directory that contains `path`, or None.
+
+    A module is inside a package when its parent directory has `__init__.py`.
+    Nested packages count: walk up while each directory has one. The project
+    root is not copied as a package, even when it has `__init__.py`.
+    """
+    if path.suffix != ".py" or not path.is_file():
+        return None
+    directory = path.parent
+    package: Path | None = None
+    project_root = Path(".").resolve()
+    while (directory / "__init__.py").is_file():
+        if directory.resolve() == project_root:
+            break
+        package = directory
+        parent = directory.parent
+        if parent == directory:
+            break
+        directory = parent
+    return package
+
+
+def _copy_enclosing_packages(mutants_dir: Path) -> None:
+    targets = {Path(path).resolve() for path in config().source_paths if Path(path).is_file()}
+    packages: list[Path] = []
+    for path in config().source_paths:
+        package = _enclosing_package(Path(path))
+        if package is not None and package not in packages:
+            packages.append(package)
+    for package in packages:
+        for root, dirs, files in walk(package):
+            dirs[:] = [directory for directory in dirs if directory != "__pycache__"]
+            for name in files:
+                source_path = Path(root) / name
+                # The listed module is copied, and later mutated, by the main loop.
+                if source_path.resolve() in targets:
+                    continue
+                target_path = mutants_dir / source_path
+                if _copy_is_up_to_date(source_path, target_path):
+                    continue
+                target_path.parent.mkdir(exist_ok=True, parents=True)
+                _copy_file(source_path, target_path)
+        remove_files_missing_from_source(package, mutants_dir / package)
+
 
 def copy_also_copy_files() -> None:
     assert isinstance(config().also_copy, list)
