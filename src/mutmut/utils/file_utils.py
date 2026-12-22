@@ -109,6 +109,10 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
             shutil.copytree(source_path, target_path, copy_function=_copy_file)
         else:
             target_path.parent.mkdir(exist_ok=True, parents=True)
+            # A plain copy has no generated spans or source digest. Invalidate the
+            # index first, even with verification off, in case generation is interrupted.
+            if source_path.suffix == ".py" and target_path.parent.resolve().is_relative_to(mutants_dir.resolve()):
+                target_path.with_suffix(".py.spans").unlink(missing_ok=True)
             # copy mtime, so we later know that when source_mtime == target_mtime, the file is not (yet) mutated.
             _copy_file(source_path, target_path)
 

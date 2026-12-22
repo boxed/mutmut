@@ -9,6 +9,7 @@ import pytest
 from mutmut.__main__ import MutantGenerationStats
 from mutmut.__main__ import _mutant_filters_changed
 from mutmut.__main__ import create_mutants
+from mutmut.configuration import config
 from mutmut.configuration import reset_config
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
@@ -73,6 +74,33 @@ def test_verify_source_contents_detects_a_same_size_edit_with_restored_mtime(ini
     assert SOURCE.stat().st_size == before.st_size
     assert _generate(verify) == (MutantGenerationStats(mutated=1), 1)
     assert _generate(verify) == (MutantGenerationStats(unmodified=1), 1)
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("force_copy_with_check_off", [False, True])
+def test_restored_source_after_interrupted_copy_regenerates_the_mutants(force_copy_with_check_off):
+    verify = "verify_source_contents = true"
+    original = SOURCE.read_bytes()
+    before = SOURCE.stat()
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 3)
+    index = MutantLineSpans.load(SOURCE)
+    assert index is not None
+    generated = index.mutants_path.read_bytes()
+
+    # The copy is newer than the original but older than the original's index.
+    SOURCE.write_text("def foo():\n    return 10000\n")
+    os.utime(SOURCE, (before.st_mtime + 30,) * 2)
+    assert SOURCE.stat().st_size == before.st_size
+    assert before.st_mtime < SOURCE.stat().st_mtime < index.index_path.stat().st_mtime
+    config().verify_source_contents = not force_copy_with_check_off
+    copy_src_dir(copy_python_files_again=force_copy_with_check_off)  # interrupted before generation
+    assert index.mutants_path.read_bytes() == SOURCE.read_bytes()
+
+    SOURCE.write_bytes(original)
+    os.utime(SOURCE, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 3)
+    assert index.mutants_path.read_bytes() == generated
+    assert _generate(verify) == (MutantGenerationStats(unmodified=1), 3)
 
 
 @pytest.mark.usefixtures("project")
