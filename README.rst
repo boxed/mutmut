@@ -256,6 +256,10 @@ You can exclude files from mutation in `setup.cfg`:
     do_not_mutate=
         *__tests.py
 
+To mutate a single file of a package, use `only_mutate` and keep `source_paths` at the
+package or the directory above it. Mutmut copies only what `source_paths` names, so with
+`source_paths=src/pkg/calc.py` the rest of `pkg` is missing when the tests import it.
+
 
 Enable coverage.py filtering of lines to mutate
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

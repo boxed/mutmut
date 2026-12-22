@@ -83,6 +83,7 @@ from mutmut.ui.html_report import write_html_report
 from mutmut.ui.terminal import print_status
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
+from mutmut.utils.file_utils import incomplete_packages_message
 from mutmut.utils.file_utils import setup_source_paths
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.file_utils import walk_source_files
@@ -446,6 +447,13 @@ def cli() -> None:
     pass
 
 
+def _print_incomplete_packages_message() -> None:
+    message = incomplete_packages_message()
+    if message:
+        print()
+        print(message)
+
+
 def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = None) -> None:
     if tests is None:
         tests = []  # Meaning all...
@@ -460,6 +468,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
         if collect_stats_exit_code != 0:
             output_catcher.dump_output()
             print(f"failed to collect stats. runner returned {collect_stats_exit_code}")
+            _print_incomplete_packages_message()
             exit(1)
         num_associated_tests = sum(len(tests) for tests in state().tests_by_mangled_function_name.values())
         if num_associated_tests == 0:
@@ -475,6 +484,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             print(
                 "If some of the mutated code should be covered by the executed tests, consider opening an issue (with a MRE if possible)."
             )
+            _print_incomplete_packages_message()
             exit(1)
 
     print("    done")

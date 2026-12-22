@@ -42,6 +42,7 @@ Unreleased
 * Fix ``type_check_command`` ending the run with ``Could not find mutant for type error`` when a type error is outside the mutants, e.g. when the source itself has a type error, or when mypy takes the type of an attribute from a mutant like ``self.x = 1`` and then reports the methods above it. A mutant is now filtered out only for a type error that the unmutated copy of its function does not have in the same place; other errors filter out no mutant (`#541`)
 * Fix ``python -m mutmut run`` on Windows, which stopped while generating mutants with ``A worker process died unexpectedly``. The ``mutmut`` command was not affected
 * Copy ``manage.py`` to the mutants directory by default. Without it, pytest-django found the ``manage.py`` of the project directory and put that directory first on the Python path, so the tests of a Django project ran the code that is not mutated and the run stopped with "could not find any test case for any mutant" (`#456`)
+* Explain how to use ``only_mutate`` when the stats run fails and ``source_paths`` names a single file inside a package, whose other modules are then not copied (`#723`)
 * Document how to use mutmut with Django (`#456`, `#503`, `#504`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
