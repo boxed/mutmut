@@ -334,7 +334,10 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
     }
     data.save()
 
-    MutantLineSpans(path=filename, span_by_function_name=mutated_file.line_span_by_function_name).save()
+    index = MutantLineSpans(path=filename, span_by_function_name=mutated_file.line_span_by_function_name)
+    if config().verify_source_contents:
+        index.source_digest = index.digest(source)
+    index.save()
 
     current_hashes_qualified = {get_mutant_name(filename, func): h for func, h in hash_by_function_name.items()}
     changed_functions_qualified = {get_mutant_name(filename, func) for func in changed}

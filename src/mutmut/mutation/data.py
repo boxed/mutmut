@@ -1,3 +1,4 @@
+import hashlib
 import json
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -51,6 +52,11 @@ class MutantLineSpans:
         self.mutants_path = base / str(path)
         self.index_path = base / (str(path) + ".spans")
         self.span_by_function_name = span_by_function_name
+        self.source_digest: str | None = None
+
+    @staticmethod
+    def digest(source: str) -> str:
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
     @classmethod
     def load(cls, path: Path | str) -> "MutantLineSpans | None":
@@ -69,6 +75,7 @@ class MutantLineSpans:
         if data.get("version") != cls.format_version:
             return None
 
+        index.source_digest = data.get("source_digest")
         index.span_by_function_name = {name: LineSpan(start, end) for name, (start, end) in data["spans"].items()}
         return index
 
@@ -77,6 +84,7 @@ class MutantLineSpans:
             json.dump(
                 {
                     "version": self.format_version,
+                    **({"source_digest": self.source_digest} if self.source_digest is not None else {}),
                     "spans": {name: [span.start, span.end] for name, span in self.span_by_function_name.items()},
                 },
                 f,

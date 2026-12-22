@@ -1,4 +1,4 @@
-"""Mutant generation like in `mutmut run`: a change of the config that filters mutants between two runs."""
+"""Mutant generation like in `mutmut run`: changes to the source or config between runs."""
 
 import os
 import time
@@ -10,6 +10,7 @@ from mutmut.__main__ import MutantGenerationStats
 from mutmut.__main__ import _mutant_filters_changed
 from mutmut.__main__ import create_mutants
 from mutmut.configuration import reset_config
+from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.state import reset_state
 from mutmut.stats import save_stats
@@ -49,9 +50,64 @@ def _generate(config: str = "") -> tuple[MutantGenerationStats, int]:
 
 
 @pytest.mark.usefixtures("project")
-def test_unchanged_config_keeps_the_mutants():
+def test_unchanged_config_keeps_the_mutants(monkeypatch):
     assert _generate() == (MutantGenerationStats(mutated=1), 3)
+
+    def unexpected_check(*args):
+        pytest.fail("The default reuse path must not read the index or hash the source")
+
+    monkeypatch.setattr(MutantLineSpans, "load", unexpected_check)
+    monkeypatch.setattr(MutantLineSpans, "digest", unexpected_check)
     assert _generate() == (MutantGenerationStats(unmodified=1), 3)
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("initial", ["", "verify_source_contents = true"])
+def test_verify_source_contents_detects_a_same_size_edit_with_restored_mtime(initial):
+    verify = "verify_source_contents = true"
+    assert _generate(initial) == (MutantGenerationStats(mutated=1), 3)
+    assert _generate(initial) == (MutantGenerationStats(unmodified=1), 3)
+    before = SOURCE.stat()
+    SOURCE.write_text("def foo():\n    return 10000\n")
+    os.utime(SOURCE, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert SOURCE.stat().st_size == before.st_size
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 1)
+    assert _generate(verify) == (MutantGenerationStats(unmodified=1), 1)
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("damage", ["missing", "truncated", "stale"])
+def test_verification_does_not_trust_an_unusable_index(damage):
+    verify = "verify_source_contents = true"
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 3)
+    index = MutantLineSpans.load(SOURCE)
+    assert index is not None
+    if damage == "missing":
+        index.index_path.unlink()
+    elif damage == "truncated":
+        index.index_path.write_text("{")
+    else:
+        os.utime(index.index_path, (time.time() - 10,) * 2)
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 3)
+    assert _generate(verify) == (MutantGenerationStats(unmodified=1), 3)
+
+
+@pytest.mark.usefixtures("project")
+def test_enabling_source_verification_regenerates_once_and_disabling_it_keeps_the_mutants():
+    verify = "verify_source_contents = true"
+    assert _generate() == (MutantGenerationStats(mutated=1), 3)
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 3)
+    assert _generate(verify) == (MutantGenerationStats(unmodified=1), 3)
+    assert _generate() == (MutantGenerationStats(unmodified=1), 3)
+
+    # Regenerating with the check off must discard the previous digest.
+    before = SOURCE.stat()
+    SOURCE.write_text("def foo():\n    return 10000\n")
+    os.utime(SOURCE, (time.time() + 10,) * 2)
+    assert _generate() == (MutantGenerationStats(mutated=1), 1)
+    SOURCE.write_text("def foo():\n    return 1 + 2\n")
+    os.utime(SOURCE, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert _generate(verify) == (MutantGenerationStats(mutated=1), 3)
 
 
 @pytest.mark.usefixtures("project")
