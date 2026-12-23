@@ -420,6 +420,13 @@ timeout_constant = 0.5
         assert config.track_dependencies is True
         assert config.dependency_tracking_depth == -1
 
+    @pytest.mark.parametrize("value", ["0", "true", '"many"'])
+    def test_rejects_invalid_spawn_mutants_per_worker(self, in_tmp_dir: Path, value: str):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(f"[tool.mutmut]\nspawn_mutants_per_worker = {value}\n")
+        with pytest.raises(ValueError, match="Invalid spawn_mutants_per_worker value"):
+            _load_config()
+
     def test_rejects_unknown_mutation_type(self, in_tmp_dir: Path):
         (in_tmp_dir / "pyproject.toml").write_text("""
 [tool.mutmut]

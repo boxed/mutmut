@@ -243,6 +243,12 @@ def _load_config() -> Config:
         valid = [e.value for e in ForkServerWarmup]
         raise ValueError(f"Invalid forkserver_warmup value: {warmup_str!r}. Expected one of: {valid}") from None
 
+    spawn_mutants_per_worker = s("spawn_mutants_per_worker", 1)
+    if type(spawn_mutants_per_worker) is not int or spawn_mutants_per_worker < 1:
+        raise ValueError(
+            f"Invalid spawn_mutants_per_worker value: {spawn_mutants_per_worker!r}. Expected a whole number from 1."
+        )
+
     also_copy = (
         [Path(y) for y in s("also_copy", [])]
         + [
@@ -294,6 +300,7 @@ def _load_config() -> Config:
         process_isolation=process_isolation,
         forkserver_warmup=forkserver_warmup,
         max_forkserver_restarts=s("max_forkserver_restarts", 3),
+        spawn_mutants_per_worker=spawn_mutants_per_worker,
         preload_modules=s("preload_modules", []),
         preload_modules_file=s("preload_modules_file", None),
         log_to_file=s("log_to_file", False),
@@ -339,6 +346,8 @@ class Config:
     disable_mutation_types: list[str] = field(default_factory=list)
     do_not_mutate_node_patterns: list[str] = field(default_factory=list)
     record_all_killers: bool = False
+    # Only how a verdict is reached, like process_isolation, so it stays out of the fingerprint.
+    spawn_mutants_per_worker: int = 1
     preload_modules: list[str] = field(default_factory=list)
     # Only the clean run gets these, which decides whether the run goes on, so no verdict depends on them.
     pytest_add_cli_args_clean_run: list[str] = field(default_factory=list)
