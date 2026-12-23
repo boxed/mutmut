@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
+import tempfile
 from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
 from multiprocessing import get_context
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import NoReturn
 
 import coverage
 from coverage import CoverageData
@@ -90,6 +94,37 @@ def _gather_coverage_in_spawned_process(runner: TestRunner, source_files: Iterab
     return _gather_coverage_in_this_process(runner, source_files)
 
 
+@contextlib.contextmanager
+def _save_coverage_from_forked_children(cov: coverage.Coverage) -> Iterator[None]:
+    if not hasattr(os, "fork"):
+        yield
+        return
+
+    original_fork = os.fork
+    original_exit = os._exit
+
+    def fork_with_coverage() -> int:
+        pid = original_fork()
+        if pid == 0:
+
+            def save_and_exit(status: int) -> NoReturn:
+                try:
+                    cov.stop()
+                    cov.save()
+                finally:
+                    original_exit(status)
+
+            os._exit = save_and_exit
+        return pid
+
+    os.fork = fork_with_coverage
+    try:
+        yield
+    finally:
+        os.fork = original_fork
+        os._exit = original_exit
+
+
 def _gather_coverage_in_this_process(runner: TestRunner, source_files: Iterable[Path]) -> CoverageInfo:
     """The actual measurement. Pollutes the calling process; see gather_coverage."""
     # Run the tests and gather coverage. When mutants_dir lives outside the
@@ -101,21 +136,31 @@ def _gather_coverage_in_this_process(runner: TestRunner, source_files: Iterable[
         if resolved_mutants.is_dir() and not resolved_mutants.is_relative_to(Path.cwd().resolve())
         else None
     )
-    cov = coverage.Coverage(data_file=None, source=source)
-    runner.collect_main_test_coverage(cov)
+    with tempfile.TemporaryDirectory(prefix="mutmut-coverage-") as temp_dir:
+        cov = coverage.Coverage(data_file=str(Path(temp_dir) / ".coverage"), source=source)
+        cov.set_option("run:parallel", True)
+        with _save_coverage_from_forked_children(cov):
+            runner.collect_main_test_coverage(cov)
+        cov.save()
 
-    # Build mapping of filenames to covered lines
-    # The CoverageData object is a wrapper around sqlite, and this
-    # will make it more efficient to access the data
-    info = CoverageInfo()
-    coverage_data: CoverageData = cov.get_data()
+        # Build mapping of filenames to covered lines
+        # The CoverageData object is a wrapper around sqlite, and this
+        # will make it more efficient to access the data
+        info = CoverageInfo()
+        coverage_data: CoverageData = cov.get_data()
+        # Not cov.combine(): it renames the files as [coverage:paths] says.
+        for data_file in Path(temp_dir).iterdir():
+            if str(data_file) != coverage_data.data_filename():
+                child_data = CoverageData(basename=str(data_file))
+                child_data.read()
+                coverage_data.update(child_data)
 
-    for filename in source_files:
-        abs_filename = str((resolved_mutants / filename).resolve())
-        info.covered_lines[abs_filename] = set(coverage_data.lines(abs_filename) or [])
-        info.excluded_lines[abs_filename] = _excluded_lines(cov, abs_filename)
+        for filename in source_files:
+            abs_filename = str((resolved_mutants / filename).resolve())
+            info.covered_lines[abs_filename] = set(coverage_data.lines(abs_filename) or [])
+            info.excluded_lines[abs_filename] = _excluded_lines(cov, abs_filename)
 
-    return info
+        return info
 
 
 # Asks coverage.py which lines of this file are excluded from measurement.

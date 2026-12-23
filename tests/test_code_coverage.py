@@ -1,5 +1,6 @@
 import importlib
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -136,6 +137,90 @@ class TestGatherCoverageIsolatesTheCaller:
         # Not an exact match: which lines of an excluded statement get reported is a
         # coverage.py version detail. All this test needs is that they came back.
         assert 4 in info.excluded_lines[key]
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    def test_coverage_from_forked_children_is_merged(self, tmp_path, monkeypatch):
+        _minimal_project(tmp_path, monkeypatch)
+        (tmp_path / "mutants").mkdir()
+        (tmp_path / "mutants" / "forked.py").write_text("def parent():\n    return 1\n\ndef child():\n    return 2\n")
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatForks:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    import forked
+
+                    assert forked.parent() == 1
+                    pid = os.fork()
+                    if pid == 0:
+                        os._exit(0 if forked.child() == 2 else 1)
+                    assert os.waitpid(pid, 0)[1] == 0
+                return 0
+
+        info = gather_coverage(_RunnerThatForks(), [Path("forked.py")])
+
+        key = str((tmp_path / "mutants" / "forked.py").absolute())
+        assert info.covered_lines[key] == {1, 2, 4, 5}
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    def test_coverage_paths_config_does_not_rename_the_measured_files(self, tmp_path, monkeypatch):
+        """[paths] maps the files of other machines to local ones. Ours must keep the path we look them up by."""
+        _minimal_project(tmp_path, monkeypatch)
+        (tmp_path / ".coveragerc").write_text("[paths]\nsource =\n    src\n    */mutants\n")
+        for directory in ("src", "mutants"):  # coverage.py only renames to a file that exists
+            (tmp_path / directory).mkdir(exist_ok=True)
+            (tmp_path / directory / "forked_paths.py").write_text(
+                "def parent():\n    return 1\n\ndef child():\n    return 2\n"
+            )
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatForks:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    import forked_paths
+
+                    assert forked_paths.parent() == 1
+                    pid = os.fork()
+                    if pid == 0:
+                        os._exit(0 if forked_paths.child() == 2 else 1)
+                    assert os.waitpid(pid, 0)[1] == 0
+                return 0
+
+        info = gather_coverage(_RunnerThatForks(), [Path("forked_paths.py")])
+
+        key = str((tmp_path / "mutants" / "forked_paths.py").absolute())
+        assert info.covered_lines[key] == {1, 2, 4, 5}
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    def test_forked_child_exits_with_its_own_status_when_saving_coverage_fails(self, tmp_path, monkeypatch):
+        _minimal_project(tmp_path, monkeypatch)
+        (tmp_path / "mutants").mkdir()
+        (tmp_path / "mutants" / "forked_unsaved.py").write_text("def parent():\n    return 1\n")
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatForks:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                def fail_to_save() -> None:
+                    raise OSError("disk full")
+
+                with cov.collect():
+                    import forked_unsaved
+
+                    assert forked_unsaved.parent() == 1
+                    pid = os.fork()
+                    if pid == 0:
+                        cov.save = fail_to_save  # type: ignore[method-assign]
+                        try:
+                            os._exit(7)
+                        except OSError:
+                            os.kill(os.getpid(), signal.SIGKILL)  # The child must not get here.
+                    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 7
+                return 0
+
+        info = gather_coverage(_RunnerThatForks(), [Path("forked_unsaved.py")])
+
+        key = str((tmp_path / "mutants" / "forked_unsaved.py").absolute())
+        assert info.covered_lines[key] == {1, 2}
 
     def test_child_failure_is_reported_to_the_caller(self, tmp_path, monkeypatch):
         """A measurement that blows up must not look like empty coverage."""
