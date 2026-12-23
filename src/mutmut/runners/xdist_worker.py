@@ -18,12 +18,15 @@ for the lines of the mutated functions that each test runs (see ``mutmut.reachab
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from mutmut import configuration
+from mutmut.fork_stats import collect_fork_hits
+from mutmut.fork_stats import merge_fork_hits
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
 from mutmut.reachability import start_line_recorder
@@ -41,7 +44,14 @@ FUNCTION_DEPENDENCIES = "mutmut_function_dependencies"
 LINES_BY_FUNCTION = "mutmut_lines_by_function_and_test"
 
 
-class WorkerStatsCollector:
+class ForkStatsCollector:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_protocol(self) -> Iterator[None]:
+        with collect_fork_hits():
+            yield
+
+
+class WorkerStatsCollector(ForkStatsCollector):
     def __init__(self, workerinput: dict[str, Any], workeroutput: dict[str, Any]) -> None:
         self._prefix: str = workerinput[PREFIX]
         self._workeroutput = workeroutput
@@ -63,10 +73,11 @@ class WorkerStatsCollector:
     def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
         del nextitem
         test_name = strip_prefix(item.nodeid, prefix=self._prefix)
+        credit_line_hits(test_name, self._lines_by_function_and_test)
+        merge_fork_hits(test_name, self._lines_by_function_and_test)
         for function in state()._stats:
             self._tests_by_function[function].add(test_name)
         state()._stats.clear()
-        credit_line_hits(test_name, self._lines_by_function_and_test)
 
     def pytest_sessionfinish(self, session: Any) -> None:
         del session

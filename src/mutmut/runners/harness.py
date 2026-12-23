@@ -12,6 +12,7 @@ from typing import Any
 from mutmut.configuration import ForkServerWarmup
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.fork_stats import merge_fork_hits
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
 from mutmut.reachability import forget_line_data_of_tests
@@ -210,7 +211,7 @@ class PytestRunner(TestRunner):
         mutants_dir = get_mutants_dir()
         prefix = f"{mutants_dir.as_posix().rstrip('/')}/"
 
-        class StatsCollector:
+        class StatsCollector(xdist_worker.ForkStatsCollector):
             # noinspection PyMethodMayBeStatic
             def pytest_collection_finish(self, session: Any) -> None:
                 # Importing test and source modules during collection calls
@@ -230,10 +231,11 @@ class PytestRunner(TestRunner):
             def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
                 unused(nextitem)
                 test_name = strip_prefix(item.nodeid, prefix=prefix)
+                credit_line_hits(test_name, state().lines_by_function_and_test)
+                merge_fork_hits(test_name, state().lines_by_function_and_test)
                 for function in state()._stats:
                     state().tests_by_mangled_function_name[function].add(test_name)
                 state()._stats.clear()
-                credit_line_hits(test_name, state().lines_by_function_and_test)
 
             # noinspection PyMethodMayBeStatic
             def pytest_runtest_makereport(self, item: Any, call: Any) -> None:
