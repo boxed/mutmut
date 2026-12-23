@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import signal
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -11,7 +10,6 @@ from dataclasses import dataclass
 from dataclasses import field
 from multiprocessing import get_context
 from pathlib import Path
-from types import FrameType
 from typing import TYPE_CHECKING
 from typing import NoReturn
 
@@ -98,49 +96,34 @@ def _gather_coverage_in_spawned_process(runner: TestRunner, source_files: Iterab
 
 @contextlib.contextmanager
 def _save_coverage_from_forked_children(cov: coverage.Coverage) -> Iterator[None]:
-    """Make forked children save their coverage when they end with ``os._exit`` or SIGTERM.
+    """Make forked children save their coverage when they end with ``os._exit``.
 
-    SIGTERM is how ``multiprocessing.Pool`` ends its workers. `os._exit` is replaced before the tests
-    are imported, so that ``from os import _exit`` in a test gets the replacement too."""
+    It is replaced before the tests are imported, so that ``from os import _exit`` in a test gets the
+    replacement too.
+
+    A child that is ended by a signal, like the workers of a ``multiprocessing.Pool`` that is terminated,
+    saves nothing. A SIGTERM handler that saves would make some children hang: Python runs a handler
+    between two bytecodes, so when the signal comes just before a blocking call, the handler waits for
+    the call to return, and nothing ends the child."""
     if not hasattr(os, "fork"):
         yield
         return
 
     measuring_pid = os.getpid()
     original_exit = os._exit
-    active = True
-
-    def save() -> None:
-        cov.stop()
-        cov.save()
 
     def save_and_exit(status: int) -> NoReturn:
         try:
-            if active and os.getpid() != measuring_pid:
-                save()
+            if os.getpid() != measuring_pid:
+                cov.stop()
+                cov.save()
         finally:
             original_exit(status)
 
-    def save_and_terminate(signum: int, frame: FrameType | None) -> None:
-        try:
-            save()
-        finally:
-            # End by the signal, so the parent sees the exit status it expects.
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
-
-    def handle_sigterm_in_child() -> None:
-        # A handler of the tests' own stays: they may rely on what it does.
-        if active and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
-            signal.signal(signal.SIGTERM, save_and_terminate)
-
-    # Can't be unregistered, hence `active`.
-    os.register_at_fork(after_in_child=handle_sigterm_in_child)
     os._exit = save_and_exit
     try:
         yield
     finally:
-        active = False
         os._exit = original_exit
 
 

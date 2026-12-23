@@ -111,21 +111,11 @@ def _run_with_imported_fork(child):
 
 
 def _run_in_pool(child):
-    # Leaving the block ends the workers with SIGTERM.
+    # Closed and joined, the workers end by themselves. Leaving the block alone would terminate them.
     with multiprocessing.get_context("fork").Pool(1) as pool:
         assert pool.map(child, [1, 2]) == [2, 3]
-
-
-def _run_and_terminate(child):
-    reader, writer = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.write(writer, bytes([child(1)]))
-        while True:
-            signal.pause()
-    assert os.read(reader, 1) == b"\x02"
-    os.kill(pid, signal.SIGTERM)
-    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGTERM
+        pool.close()
+        pool.join()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
@@ -276,8 +266,8 @@ class TestGatherCoverageIsolatesTheCaller:
         assert 4 in info.excluded_lines[key]
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
-    @pytest.mark.parametrize("run_in_child", [_run_with_imported_fork, _run_in_pool, _run_and_terminate])
-    def test_coverage_of_every_kind_of_forked_child_is_merged(self, tmp_path, monkeypatch, run_in_child):
+    @pytest.mark.parametrize("run_in_child", [_run_with_imported_fork, _run_in_pool])
+    def test_coverage_of_forked_children_that_exit_is_merged(self, tmp_path, monkeypatch, run_in_child):
         _minimal_project(tmp_path, monkeypatch)
         name = f"child{run_in_child.__name__}"
         (tmp_path / "mutants").mkdir()
@@ -293,6 +283,22 @@ class TestGatherCoverageIsolatesTheCaller:
         info = gather_coverage(_RunnerThatForks(), [Path(f"{name}.py")])
 
         assert info.covered_lines[str((tmp_path / "mutants" / f"{name}.py").absolute())] == {1, 2}
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    def test_forked_child_has_no_sigterm_handler(self, tmp_path, monkeypatch):
+        """With a handler in Python, a child that is terminated just before it blocks would hang."""
+        _minimal_project(tmp_path, monkeypatch)
+
+        class _RunnerThatForks:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    pid = os.fork()
+                    if pid == 0:
+                        os._exit(0 if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else 1)
+                    assert os.waitpid(pid, 0)[1] == 0
+                return 0
+
+        gather_coverage(_RunnerThatForks(), [])
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
     def test_unreadable_data_file_of_a_child_is_skipped(self, tmp_path, monkeypatch):
