@@ -300,9 +300,11 @@ To enable this filtering, configure the `type_check_command` to output json resu
 .. code-block::
 
     # for pyrefly
-    type_check_command = ['pyrefly', 'check', '--output-format=json']
+    type_check_command = ['pyrefly', 'check', '--output-format=json', '--use-ignore-files=false']
     # for mypy
     type_check_command = ['mypy', 'your_source_dir', '--output', 'json', '--disable-error-code', 'unused-ignore']
+
+Without ``--use-ignore-files=false``, `pyrefly` skips the mutants when your ``.gitignore`` lists ``mutants/``.
 
 A mutant is filtered out when the type checker reports an error in the code of that mutant.
 An error that the function has in the same place without the mutation is not counted: it was
