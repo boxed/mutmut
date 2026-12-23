@@ -100,7 +100,6 @@ def test_the_measurement_leaves_the_modules_it_imported_loaded(tmp_path, monkeyp
         sys.modules.pop(name, None)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
 def _run_with_imported_fork(child):
     from os import _exit
     from os import fork
@@ -129,6 +128,7 @@ def _run_and_terminate(child):
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGTERM
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
 class TestGatherCoverageIsolatesTheCaller:
     """The other half of #528: dropping the eviction is only safe if the imports never land here."""
 
