@@ -258,6 +258,9 @@ def _load_config() -> Config:
             # in the working directory and above. Without a copy it finds the project directory,
             # and the tests import the code that is not mutated.
             Path("manage.py"),
+            # Without a copy, pyrefly finds the one of the project directory and checks the code
+            # that is not mutated.
+            Path("pyrefly.toml"),
         ]
         + list(Path(".").glob("test*.py"))
     )
