@@ -499,6 +499,9 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             exit(1)
 
     print("    done")
+    if state().copied_functions_not_tracked:
+        print("    Warning: a profiler was active during the stats run, so mutmut could not record which tests call")
+        print("    functions outside only_mutate. Mutants are not tested again when such a function changes.")
     if not tests:  # again, meaning all
         state().stats_time = process_time() - start_cpu_time
 

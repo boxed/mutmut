@@ -92,7 +92,10 @@ class CopiedFunctionStats:
                     record(frame.f_code, 0)
 
             if sys.getprofile() is not None:
-                raise RuntimeError("Cannot track copied functions while a profiler is active")
+                # Replacing it would break the profiler. The stats of the mutated functions don't need ours.
+                state().copied_functions_not_tracked = True
+                yield
+                return
             sys.setprofile(profile)
             try:
                 yield
