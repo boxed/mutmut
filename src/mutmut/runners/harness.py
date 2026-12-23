@@ -64,8 +64,11 @@ class TestRunner(ABC):
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         raise NotImplementedError()
 
-    def run_clean_tests(self, *, tests: Iterable[str]) -> int:
-        """Run the tests against the unmutated code, which only gates the run."""
+    def run_clean_tests(self, *, tests: Iterable[str], tests_left_out: Iterable[str] = ()) -> int:
+        """Run the tests against the unmutated code, which only gates the run.
+
+        A runner that cannot leave out tests may run ``tests_left_out`` too."""
+        unused(tests_left_out)
         return self.run_tests(mutant_name=None, tests=tests)
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
@@ -314,13 +317,12 @@ class PytestRunner(TestRunner):
             return 1
         return exit_code
 
-    def run_clean_tests(self, *, tests: Iterable[str]) -> int:
+    def run_clean_tests(self, *, tests: Iterable[str], tests_left_out: Iterable[str] = ()) -> int:
+        from mutmut.runners.xdist_worker import LeaveOutTests
+
+        pytest_args = self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_clean_run)
         with change_cwd(get_mutants_dir()):
-            return int(
-                self.execute_pytest(
-                    self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_clean_run)
-                )
-            )
+            return self.execute_pytest(pytest_args, plugins=[LeaveOutTests(tests_left_out)])
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
         with change_cwd(get_mutants_dir()), cov.collect():

@@ -358,6 +358,7 @@ def write_all_mutants_to_file(*, out: TextIOBase, source: str, filename: Path) -
     return mutated_file
 
 
+PYTEST_EXIT_TESTS_FAILED = 1
 PYTEST_EXIT_NO_TESTS_COLLECTED = 5
 
 
@@ -1515,11 +1516,16 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     set_mutant_under_test("")
     # The clean run and the forced fail test only gate the mutants tested below. When no
     # mutant will run a test, there is nothing to gate: a re-run with nothing changed skips both.
-    if mutant_names or _any_mutant_to_test(mutants, mutants_caught_by_type_checker):
+    tests_to_run = set() if mutant_names else _tests_for_pending_mutants(mutants, mutants_caught_by_type_checker)
+    if mutant_names or tests_to_run:
         with CatchOutput(spinner_title="Running clean tests") as output_catcher:
             tests = tests_for_mutant_names(mutant_names)
+            tests_left_out = set() if mutant_names else state().duration_by_test.keys() - tests_to_run
 
-            clean_test_exit_code = runner.run_clean_tests(tests=tests)
+            clean_test_exit_code = runner.run_clean_tests(tests=tests, tests_left_out=tests_left_out)
+            if tests_left_out and clean_test_exit_code in (PYTEST_EXIT_TESTS_FAILED, PYTEST_EXIT_NO_TESTS_COLLECTED):
+                # A test may only pass after one that was left out, so ask the whole suite.
+                clean_test_exit_code = runner.run_clean_tests(tests=tests)
             if clean_test_exit_code != 0:
                 output_catcher.dump_output()
                 print("Failed to run clean test")
@@ -1554,7 +1560,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     try:
         print("Running mutation testing")
 
-        # Now do mutation. _any_mutant_to_test() repeats which of these mutants run tests: keep them in step.
+        # Now do mutation. _tests_for_pending_mutants() repeats which of these mutants run tests: keep them in step.
         for mutation_data, mutant_name, result in mutants:
             mutant_name = mutant_name.replace("__init__.", "")
             tests = get_tests_to_run_for_mutant(mutation_data, mutant_name)
@@ -1633,20 +1639,17 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     return run_exit_code(exit_code_by_key.values(), interrupted=interrupted)
 
 
-def _any_mutant_to_test(
+def _tests_for_pending_mutants(
     mutants: list[tuple[SourceFileMutationData, str, int | None]],
     mutants_caught_by_type_checker: dict[str, FailedTypeCheckMutant],
-) -> bool:
-    """Whether `mutmut run` without mutant names will run tests: a mutant without a result has tests, as the loop picks them."""
+) -> set[str]:
+    """The tests `mutmut run` without mutant names will run: those of the mutants without a result, as the loop picks them."""
+    tests: set[str] = set()
     for mutation_data, mutant_name, result in mutants:
         mutant_name = mutant_name.replace("__init__.", "")
-        if (
-            result is None
-            and mutant_name not in mutants_caught_by_type_checker
-            and get_tests_to_run_for_mutant(mutation_data, mutant_name)
-        ):
-            return True
-    return False
+        if result is None and mutant_name not in mutants_caught_by_type_checker:
+            tests |= get_tests_to_run_for_mutant(mutation_data, mutant_name)
+    return tests
 
 
 def tests_for_mutant_names(mutant_names: tuple[str, ...] | list[str]) -> set[str]:

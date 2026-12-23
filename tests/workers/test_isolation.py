@@ -802,7 +802,7 @@ class _PrintingTestRunner:
         print("stats output from the child")
         return 0
 
-    def run_clean_tests(self, *, tests):
+    def run_clean_tests(self, *, tests, tests_left_out=()):
         print("clean output from the child")
         return 1
 
@@ -831,7 +831,7 @@ class _RecordingTestRunner:
         self._record()
         return 0
 
-    def run_clean_tests(self, *, tests):
+    def run_clean_tests(self, *, tests, tests_left_out=()):
         self._record()
         return 0
 

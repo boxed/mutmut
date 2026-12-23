@@ -424,8 +424,8 @@ class MutantRunner(ABC):
         """Run stats collection. Returns an exit code."""
 
     @abstractmethod
-    def run_clean_tests(self, tests: Iterable[str]) -> int:
-        """Run the clean (unmutated) tests. Returns an exit code."""
+    def run_clean_tests(self, tests: Iterable[str], tests_left_out: Iterable[str] = ()) -> int:
+        """Run the clean (unmutated) tests, or all but ``tests_left_out`` if none are named. Returns an exit code."""
 
     @abstractmethod
     def run_forced_fail(self) -> int:
@@ -940,9 +940,12 @@ class ForkServerRunner(MutantRunner):
 
         return result.exit_code
 
-    def run_clean_tests(self, tests: Iterable[str]) -> int:
+    def run_clean_tests(self, tests: Iterable[str], tests_left_out: Iterable[str] = ()) -> int:
         tests_list = list(tests)
-        return self._exit_code_from_child(lambda child_runner: child_runner.run_clean_tests(tests=tests_list))
+        left_out_list = list(tests_left_out)
+        return self._exit_code_from_child(
+            lambda child_runner: child_runner.run_clean_tests(tests=tests_list, tests_left_out=left_out_list)
+        )
 
     def run_forced_fail(self) -> int:
         return self._exit_code_from_child(lambda child_runner: child_runner.run_forced_fail())
@@ -1057,8 +1060,8 @@ class ForkRunner(MutantRunner):
         # Already in a clean process, so run stats directly without forking.
         return self.test_runner.run_stats(tests=tests or [])
 
-    def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_clean_tests(tests=tests)
+    def run_clean_tests(self, tests: Iterable[str], tests_left_out: Iterable[str] = ()) -> int:
+        return self.test_runner.run_clean_tests(tests=tests, tests_left_out=tests_left_out)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()
@@ -1214,8 +1217,8 @@ class SpawnRunner(MutantRunner):
     def collect_stats(self, tests: Iterable[str] | None) -> int:
         return self.test_runner.run_stats(tests=tests or [])
 
-    def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_clean_tests(tests=tests)
+    def run_clean_tests(self, tests: Iterable[str], tests_left_out: Iterable[str] = ()) -> int:
+        return self.test_runner.run_clean_tests(tests=tests, tests_left_out=tests_left_out)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()

@@ -38,7 +38,7 @@ We load mutation results from previous runs. Mutation results are loaded from ``
 Running clean tests
 ^^^^^^^^^^^^^^^^^^^
 
-This step verifies that the test setup works. We disable all mutants and run all tests. As the tests use the original versions, this *should* succeed.
+This step verifies that the test setup works. We disable all mutants and run the tests that the mutants tested below need. If one fails, we run all tests, since a test may rely on another one. As the tests use the original versions, this *should* succeed.
 
 This step and the next only gate the mutants that are tested. When there is none, such as on a re-run with nothing changed, both are skipped.
 

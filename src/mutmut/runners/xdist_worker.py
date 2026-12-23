@@ -13,11 +13,17 @@ hits land in the workers, where the controller's stats collector never sees them
 module credits them to each test as that collector would, and returns them in
 ``workeroutput``, which the controller merges in ``pytest_testnodedown``. The same goes
 for the lines of the mutated functions that each test runs (see ``mutmut.reachability``).
+
+PYTEST_DONT_REWRITE: the harness imports this module before pytest does, and pytest would warn about that.
 """
+
+from __future__ import annotations  # pytest 6.2.5 has no pytest.Config to evaluate.
 
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Generator
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +45,37 @@ PREFIX = "mutmut_prefix"
 TESTS_BY_FUNCTION = "mutmut_tests_by_mangled_function_name"
 FUNCTION_DEPENDENCIES = "mutmut_function_dependencies"
 LINES_BY_FUNCTION = "mutmut_lines_by_function_and_test"
+TESTS_LEFT_OUT = "mutmut_tests_left_out"
+
+
+class LeaveOutTests:
+    """Leaves tests out of a run. Naming the others would lose their order, and is slow when there are many."""
+
+    def __init__(self, tests: Iterable[str]) -> None:
+        self._tests = set(tests)
+
+    # Around all other hooks: one that picks tests by their position must see the same list as in the
+    # stats run, and pytest-xdist can change the ids.
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_collection_modifyitems(self, config: Any, items: list[Any]) -> Generator[None, Any, None]:
+        left_out = [item for item in items if item.nodeid in self._tests]
+        yield
+        still_there = set(items)
+        deselected = [item for item in left_out if item in still_there]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            not_needed = set(deselected)
+            items[:] = [item for item in items if item not in not_needed]
+
+    def pytest_sessionfinish(self, session: Any, exitstatus: int) -> None:
+        # With -x, pytest-xdist ends the run after a failed test as if it was interrupted.
+        if exitstatus == pytest.ExitCode.INTERRUPTED and session.testsfailed:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    # Under pytest-xdist the workers collect the tests, see pytest_configure() below.
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: Any) -> None:
+        node.workerinput[TESTS_LEFT_OUT] = sorted(self._tests)
 
 
 class WorkerStatsCollector:
@@ -93,8 +130,10 @@ def pytest_load_initial_conftests(early_config: pytest.Config, parser: pytest.Pa
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    workerinput = getattr(config, "workerinput", None)
-    if workerinput is None or PROJECT_ROOT not in workerinput:
+    workerinput = getattr(config, "workerinput", {})
+    if TESTS_LEFT_OUT in workerinput:
+        config.pluginmanager.register(LeaveOutTests(workerinput[TESTS_LEFT_OUT]), TESTS_LEFT_OUT)
+    if PROJECT_ROOT not in workerinput:
         return
     # The worker starts in the mutants directory, while mutmut loads its config from the project root.
     with change_cwd(workerinput[PROJECT_ROOT]):

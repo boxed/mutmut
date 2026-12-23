@@ -29,9 +29,9 @@ def my_lib_after_a_run(my_lib_run_once, tmp_path):
     return project_path
 
 
-def _rerun_with_gate_spies(project_path, monkeypatch) -> tuple[Mock, Mock]:
+def _rerun_with_gate_spies(project_path, monkeypatch, clean_exit_codes=(0,)) -> tuple[Mock, Mock]:
     """Run mutmut again, recording the clean run and the forced fail test instead of running them."""
-    run_clean_tests = Mock(return_value=0)
+    run_clean_tests = Mock(side_effect=clean_exit_codes)
     run_forced_fail = Mock(return_value=1)
     get_mutant_runner = mutmut.__main__.get_mutant_runner
 
@@ -58,15 +58,44 @@ def test_rerun_with_nothing_changed_skips_the_clean_run_and_the_forced_fail_test
     assert read_all_stats_for_project(my_lib_after_a_run) == results
 
 
-def test_rerun_after_a_change_runs_the_clean_run_and_the_forced_fail_test(my_lib_after_a_run, monkeypatch):
-    source = my_lib_after_a_run / "src" / "my_lib" / "__init__.py"
+def _change_fibonacci(project_path) -> None:
+    source = project_path / "src" / "my_lib" / "__init__.py"
     code = source.read_text()
     fibonacci = "def fibonacci(n: int) -> int:\n    if n <= 1:"
     assert code.count(fibonacci) == 1
     # The same for ints, but the function changed, so its mutants are tested again.
     source.write_text(code.replace(fibonacci, "def fibonacci(n: int) -> int:\n    if n < 2:"))
 
+
+def test_rerun_after_a_change_runs_the_clean_run_and_the_forced_fail_test(my_lib_after_a_run, monkeypatch):
+    _change_fibonacci(my_lib_after_a_run)
+
     run_clean_tests, run_forced_fail = _rerun_with_gate_spies(my_lib_after_a_run, monkeypatch)
 
     run_clean_tests.assert_called_once()
     run_forced_fail.assert_called_once()
+    # The clean run leaves out the tests that no mutant needs.
+    left_out = {test.partition("::")[2] for test in run_clean_tests.call_args.kwargs["tests_left_out"]}
+    assert "test_hello" in left_out
+    assert "test_fibonacci" not in left_out
+
+
+def test_rerun_asks_the_whole_suite_when_the_clean_run_fails_without_the_tests_left_out(
+    my_lib_after_a_run, monkeypatch
+):
+    _change_fibonacci(my_lib_after_a_run)
+
+    run_clean_tests, run_forced_fail = _rerun_with_gate_spies(my_lib_after_a_run, monkeypatch, clean_exit_codes=(1, 0))
+
+    assert [bool(call.kwargs.get("tests_left_out")) for call in run_clean_tests.call_args_list] == [True, False]
+    run_forced_fail.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "clean_exit_codes", [(1, 1), (2,)], ids=["the whole suite fails too", "the clean run is interrupted"]
+)
+def test_rerun_stops_when(my_lib_after_a_run, monkeypatch, clean_exit_codes):
+    _change_fibonacci(my_lib_after_a_run)
+
+    with pytest.raises(SystemExit):
+        _rerun_with_gate_spies(my_lib_after_a_run, monkeypatch, clean_exit_codes)

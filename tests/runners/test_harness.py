@@ -1,6 +1,8 @@
 """Tests for the incremental-stats bookkeeping in ``ListAllTestsResult``."""
 
 import json
+import subprocess
+import sys
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -280,3 +282,40 @@ class TestStatsRunUnderXdist:
         collector.pytest_runtest_logreport(SimpleNamespace(when="call", nodeid=nodeid, duration=4.0))
 
         assert state().duration_by_test[nodeid] == 0.25
+
+
+@pytest.mark.parametrize("clean_run_args", [[], ["-n", "2", "--dist", "loadgroup"]], ids=["serial", "xdist"])
+def test_the_clean_run_leaves_tests_out_and_keeps_the_order_of_the_others(tmp_path, clean_run_args):
+    """In a new process, since pytest imports the modules of a test session into this one."""
+    tests_dir = tmp_path / "mutants" / "tests"
+    tests_dir.mkdir()
+    (tmp_path / "mutants" / "pytest.ini").write_text("[pytest]\nfilterwarnings = error\n")
+    (tests_dir / "conftest.py").write_text(
+        "from pathlib import Path\n\nimport pytest\n\n\n"
+        "@pytest.hookimpl(trylast=True)\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    del items[1::3]  # Picks by position, so it must also see the tests left out.\n\n\n"
+        "def pytest_runtest_call(item):\n"
+        "    with open(Path(__file__).parent / 'ran.txt', 'a') as f:\n"
+        "        f.write(item.name + '\\n')\n"
+    )
+    names = ["test_slow", "test_deselected", "test_c", "test_a"]
+    group = "@pytest.mark.xdist_group('group')\n"  # pytest-xdist adds it to the id of the test.
+    tests = (f"{group}def {name}():\n    pass\n\n\n" for name in names)
+    (tests_dir / "test_mod.py").write_text("import pytest\n\n\n" + "".join(tests))
+    code = (
+        "from mutmut.configuration import config\n"
+        "from mutmut.runners.harness import PytestRunner\n"
+        f"config().pytest_add_cli_args_clean_run = {clean_run_args!r}\n"
+        "raise SystemExit(PytestRunner().run_clean_tests(tests=[], tests_left_out=['tests/test_mod.py::test_slow']))\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], cwd=tmp_path, check=True)
+
+    ran = (tests_dir / "ran.txt").read_text().split()
+    if clean_run_args:
+        ran.sort(key=names.index)  # Each worker runs some of them.
+    assert ran == ["test_c", "test_a"]
+
+    (tests_dir / "test_mod.py").write_text("def test_c():\n    assert False\n")
+    assert subprocess.run([sys.executable, "-c", code], cwd=tmp_path).returncode == 1
