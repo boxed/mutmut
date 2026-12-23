@@ -1,4 +1,5 @@
 import importlib
+import multiprocessing
 import os
 import signal
 import sys
@@ -100,6 +101,34 @@ def test_the_measurement_leaves_the_modules_it_imported_loaded(tmp_path, monkeyp
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+def _run_with_imported_fork(child):
+    from os import _exit
+    from os import fork
+
+    pid = fork()
+    if pid == 0:
+        _exit(child(1))
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 2
+
+
+def _run_in_pool(child):
+    # Leaving the block ends the workers with SIGTERM.
+    with multiprocessing.get_context("fork").Pool(1) as pool:
+        assert pool.map(child, [1, 2]) == [2, 3]
+
+
+def _run_and_terminate(child):
+    reader, writer = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.write(writer, bytes([child(1)]))
+        while True:
+            signal.pause()
+    assert os.read(reader, 1) == b"\x02"
+    os.kill(pid, signal.SIGTERM)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGTERM
+
+
 class TestGatherCoverageIsolatesTheCaller:
     """The other half of #528: dropping the eviction is only safe if the imports never land here."""
 
@@ -221,6 +250,70 @@ class TestGatherCoverageIsolatesTheCaller:
 
         key = str((tmp_path / "mutants" / "forked_unsaved.py").absolute())
         assert info.covered_lines[key] == {1, 2}
+
+    def test_relative_files_config_does_not_lose_the_measured_lines(self, tmp_path, monkeypatch):
+        """With relative_files, coverage.py stores paths that are not the ones we look files up by."""
+        _minimal_project(tmp_path, monkeypatch)
+        (tmp_path / ".coveragerc").write_text("[run]\nrelative_files = true\n")
+        (tmp_path / "mutants").mkdir()
+        (tmp_path / "mutants" / "relative.py").write_text(
+            "def used():\n    return 1\n\ndef unused():  # pragma: no cover\n    return 2\n"
+        )
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatRunsTheCode:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    import relative
+
+                    assert relative.used() == 1
+                return 0
+
+        info = gather_coverage(_RunnerThatRunsTheCode(), [Path("relative.py")])
+
+        key = str((tmp_path / "mutants" / "relative.py").absolute())
+        assert info.covered_lines[key] == {1, 2, 4}
+        assert 4 in info.excluded_lines[key]
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    @pytest.mark.parametrize("run_in_child", [_run_with_imported_fork, _run_in_pool, _run_and_terminate])
+    def test_coverage_of_every_kind_of_forked_child_is_merged(self, tmp_path, monkeypatch, run_in_child):
+        _minimal_project(tmp_path, monkeypatch)
+        name = f"child{run_in_child.__name__}"
+        (tmp_path / "mutants").mkdir()
+        (tmp_path / "mutants" / f"{name}.py").write_text("def child(x):\n    return x + 1\n")
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatForks:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    run_in_child(importlib.import_module(name).child)
+                return 0
+
+        info = gather_coverage(_RunnerThatForks(), [Path(f"{name}.py")])
+
+        assert info.covered_lines[str((tmp_path / "mutants" / f"{name}.py").absolute())] == {1, 2}
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    def test_unreadable_data_file_of_a_child_is_skipped(self, tmp_path, monkeypatch):
+        """A child that is killed while it saves can leave a file that is not a complete database."""
+        _minimal_project(tmp_path, monkeypatch)
+        (tmp_path / "mutants").mkdir()
+        (tmp_path / "mutants" / "broken_child.py").write_text("def parent():\n    return 1\n")
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatLeavesAFile:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    import broken_child
+
+                    assert broken_child.parent() == 1
+                Path(cov.config.data_file + ".broken").write_text("not a database")
+                return 0
+
+        info = gather_coverage(_RunnerThatLeavesAFile(), [Path("broken_child.py")])
+
+        assert info.covered_lines[str((tmp_path / "mutants" / "broken_child.py").absolute())] == {1, 2}
 
     def test_child_failure_is_reported_to_the_caller(self, tmp_path, monkeypatch):
         """A measurement that blows up must not look like empty coverage."""
