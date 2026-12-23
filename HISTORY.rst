@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
 * Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
 * Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
 * Add a ``do_not_mutate_node_patterns`` config. Its regexes skip the smallest node of the syntax tree that contains a match: ``'\bhelp='`` skips one argument of a call, and ``'logger\.\w+\('`` skips a whole call. ``do_not_mutate_patterns`` skips every expression on a matched line (`#713`)

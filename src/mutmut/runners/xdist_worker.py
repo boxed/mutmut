@@ -18,20 +18,27 @@ for the lines of the mutated functions that each test runs (see ``mutmut.reachab
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
+from types import CodeType
+from types import FrameType
 from typing import Any
 
 import pytest
 
 from mutmut import configuration
+from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
+from mutmut.reachability import get_monitoring
 from mutmut.reachability import start_line_recorder
 from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
 from mutmut.stats import format_line_ranges
 from mutmut.utils.file_utils import change_cwd
 from mutmut.utils.file_utils import mutated_source_paths
+from mutmut.utils.file_utils import walk_source_files
+from mutmut.utils.format_utils import get_mutant_name
 from mutmut.utils.format_utils import strip_prefix
 
 PROJECT_ROOT = "mutmut_project_root"
@@ -41,7 +48,62 @@ FUNCTION_DEPENDENCIES = "mutmut_function_dependencies"
 LINES_BY_FUNCTION = "mutmut_lines_by_function_and_test"
 
 
-class WorkerStatsCollector:
+class CopiedFunctionStats:
+    """Credit calls in unmodified copies to the same test as trampoline hits."""
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtestloop(self) -> Iterator[None]:
+        # Both the serial stats runner and xdist workers run inside the mutants directory.
+        cfg = configuration.config()
+        owners: dict[str, dict[int, str]] = {}
+        if cfg.only_mutate:
+            for path in walk_source_files():
+                if not cfg._should_include_for_mutation(path):
+                    lines: dict[int, str] = {}
+                    compute_function_hashes(path.read_bytes(), first_lines=lines)
+                    owners[str(path.resolve())] = {line: get_mutant_name(path, key) for line, key in lines.items()}
+        if not owners:
+            yield
+            return
+
+        def record(code: CodeType, offset: int) -> Any:
+            lines = owners.get(code.co_filename)
+            if lines and (key := lines.get(code.co_firstlineno)):
+                state()._stats.add(key)
+                return None
+            return monitoring.DISABLE if monitoring else None
+
+        monitoring = get_monitoring()
+        tool = next((i for i in (3, 4) if monitoring and monitoring.get_tool(i) is None), None)
+        if monitoring is not None and tool is not None:
+            monitoring.use_tool_id(tool, "mutmut-copied-functions")
+            try:
+                monitoring.register_callback(tool, monitoring.events.PY_START, record)
+                monitoring.set_events(tool, monitoring.events.PY_START)
+                yield
+            finally:
+                monitoring.set_events(tool, 0)
+                monitoring.register_callback(tool, monitoring.events.PY_START, None)
+                monitoring.free_tool_id(tool)
+        else:
+            # Python 3.10 and 3.11 have no sys.monitoring.
+            def profile(frame: FrameType, event: str, arg: object) -> None:
+                if event == "call":
+                    record(frame.f_code, 0)
+
+            if sys.getprofile() is not None:
+                # Replacing it would break the profiler. The stats of the mutated functions don't need ours.
+                state().copied_functions_not_tracked = True
+                yield
+                return
+            sys.setprofile(profile)
+            try:
+                yield
+            finally:
+                sys.setprofile(None)
+
+
+class WorkerStatsCollector(CopiedFunctionStats):
     def __init__(self, workerinput: dict[str, Any], workeroutput: dict[str, Any]) -> None:
         self._prefix: str = workerinput[PREFIX]
         self._workeroutput = workeroutput
