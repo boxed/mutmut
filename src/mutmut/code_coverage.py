@@ -108,9 +108,11 @@ def _save_coverage_from_forked_children(cov: coverage.Coverage) -> Iterator[None
         if pid == 0:
 
             def save_and_exit(status: int) -> NoReturn:
-                cov.stop()
-                cov.save()
-                original_exit(status)
+                try:
+                    cov.stop()
+                    cov.save()
+                finally:
+                    original_exit(status)
 
             os._exit = save_and_exit
         return pid
@@ -140,13 +142,18 @@ def _gather_coverage_in_this_process(runner: TestRunner, source_files: Iterable[
         with _save_coverage_from_forked_children(cov):
             runner.collect_main_test_coverage(cov)
         cov.save()
-        cov.combine()
 
         # Build mapping of filenames to covered lines
         # The CoverageData object is a wrapper around sqlite, and this
         # will make it more efficient to access the data
         info = CoverageInfo()
         coverage_data: CoverageData = cov.get_data()
+        # Not cov.combine(): it renames the files as [coverage:paths] says.
+        for data_file in Path(temp_dir).iterdir():
+            if str(data_file) != coverage_data.data_filename():
+                child_data = CoverageData(basename=str(data_file))
+                child_data.read()
+                coverage_data.update(child_data)
 
         for filename in source_files:
             abs_filename = str((resolved_mutants / filename).resolve())
