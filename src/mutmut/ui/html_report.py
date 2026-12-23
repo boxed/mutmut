@@ -32,6 +32,7 @@ STATUS_ORDER = (
     "timeout",
     "suspicious",
     "segfault",
+    "pytest error",
     "not checked",
     "check was interrupted by user",
     "skipped",
@@ -45,6 +46,7 @@ STATUS_DESCRIPTIONS = {
     "timeout": "The tests did not finish in time.",
     "suspicious": "The test run ended with an unexpected exit code.",
     "segfault": "The test run crashed.",
+    "pytest error": "Pytest itself failed with an internal error.",
     "not checked": "Not checked in the last mutmut run.",
     "check was interrupted by user": "The check was interrupted.",
     "skipped": "Skipped.",
@@ -78,7 +80,7 @@ pre, code { font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .lineno { color: var(--muted); min-width: 4em; padding-right: 1em; text-align: right; user-select: none; }
 .status-survived { background: var(--survived); }
 .status-no-tests { background: var(--no-tests); }
-.status-timeout, .status-suspicious, .status-segfault, .status-not-checked,
+.status-timeout, .status-suspicious, .status-segfault, .status-pytest-error, .status-not-checked,
 .status-check-was-interrupted-by-user, .status-skipped { background: var(--other); }
 .status-killed, .status-caught-by-type-check { background: var(--killed); }
 .mutants { margin: 0 0 4px 5em; white-space: normal; }
@@ -208,6 +210,7 @@ SUMMARY_COLUMNS = [
     ("timeout", "Timeout"),
     ("suspicious", "Suspicious"),
     ("segfault", "Segfault"),
+    ("pytest_error", "Pytest error"),
     ("check_was_interrupted_by_user", "Interrupted"),
     ("skipped", "Skipped"),
     ("not_checked", "Not checked"),

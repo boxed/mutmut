@@ -15,13 +15,14 @@ from mutmut.mutation.data import SourceFileMutationData
 from mutmut.state import state
 from mutmut.ui.terminal import print_status
 
+PYTEST_EXIT_INTERNAL_ERROR = 3
 SUSPICIOUS_EXIT_CODE = 35
 
 status_by_exit_code = defaultdict(
     lambda: "suspicious",
     {
         1: "killed",
-        3: "killed",  # internal error in pytest means a kill
+        PYTEST_EXIT_INTERNAL_ERROR: "pytest error",
         0: "survived",
         5: "no tests",
         2: "check was interrupted by user",
@@ -51,6 +52,7 @@ emoji_by_status = {
     "not checked": "?",
     "killed": "🎉",
     "segfault": "💥",
+    "pytest error": "🚨",
 }
 
 exit_code_to_emoji = {exit_code: emoji_by_status[status] for exit_code, status in status_by_exit_code.items()}
@@ -66,6 +68,7 @@ run_exit_code_by_status = {
     "timeout": 4,
     "suspicious": 8,
     "segfault": 16,
+    "pytest error": 32,
     # the run did not get a result for the mutant
     "not checked": 1,
     "check was interrupted by user": 1,
@@ -92,6 +95,7 @@ class Stat:
     timeout: int
     check_was_interrupted_by_user: int
     segfault: int
+    pytest_error: int
     caught_by_type_check: int
 
 
@@ -119,15 +123,18 @@ def calculate_summary_stats(source_file_mutation_data_by_path: dict[str, SourceF
         timeout=sum(x.timeout for x in stats),
         check_was_interrupted_by_user=sum(x.check_was_interrupted_by_user for x in stats),
         segfault=sum(x.segfault for x in stats),
+        pytest_error=sum(x.pytest_error for x in stats),
         caught_by_type_check=sum(x.caught_by_type_check for x in stats),
     )
 
 
 def _format(s: Stat) -> str:
     line = f"{(s.total - s.not_checked)}/{s.total}  🎉 {s.killed} 🫥 {s.no_tests}  ⏰ {s.timeout}  🤔 {s.suspicious}  🙁 {s.survived}  🔇 {s.skipped}  🧙 {s.caught_by_type_check}"
-    # rare, so only shown when there is one
+    # rare, so only shown when there are any
     if s.segfault:
         line += f"  💥 {s.segfault}"
+    if s.pytest_error:
+        line += f"  🚨 {s.pytest_error}"
     return line
 
 

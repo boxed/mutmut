@@ -40,6 +40,7 @@ def test_junitxml_reports_mutant_statuses(tmp_path: Path, monkeypatch: pytest.Mo
             "foo.x_foo__mutmut_4": 35,
             "foo.x_foo__mutmut_5": 33,
             "foo.x_foo__mutmut_6": 34,
+            "foo.x_foo__mutmut_7": 3,
         },
     )
 
@@ -54,9 +55,9 @@ def test_junitxml_reports_mutant_statuses(tmp_path: Path, monkeypatch: pytest.Mo
 
     assert result.exit_code == 0
     root = ElementTree.fromstring(result.output)
-    assert root.attrib["tests"] == "6"
+    assert root.attrib["tests"] == "7"
     assert root.attrib["failures"] == "2"
-    assert root.attrib["errors"] == "1"
+    assert root.attrib["errors"] == "2"
     testsuite = root.find("testsuite")
     assert testsuite is not None
     assert testsuite.attrib["skipped"] == "2"

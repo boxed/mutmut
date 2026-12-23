@@ -12,7 +12,7 @@ from mutmut.stats import status_by_exit_code
     "exit_codes, expected",
     [
         ([], 0),
-        ([1, 3], 0),  # killed
+        ([1], 0),  # killed
         ([37], 0),  # caught by type check
         ([34], 0),  # skipped
         ([0], 2),  # survived
@@ -24,11 +24,12 @@ from mutmut.stats import status_by_exit_code
         ([99], 8),  # an exit code mutmut doesn't know is suspicious
         ([-11], 16),  # segfault
         ([-9], 16),
+        ([3], 32),  # pytest error
         ([None], 1),  # not checked
         ([2], 1),  # check was interrupted by user
         ([1, 0, 36], 6),
         ([0, 33, 0], 2),
-        ([1, 0, 36, 35, -11, None], 31),
+        ([1, 0, 36, 35, -11, 3, None], 63),
     ],
 )
 def test_run_exit_code(exit_codes, expected):
@@ -45,7 +46,7 @@ def test_run_exit_code_covers_every_status():
     assert set(run_exit_code_by_status) == set(status_by_exit_code.values())
 
 
-@pytest.mark.parametrize("code", [0, 2, 6, 31])
+@pytest.mark.parametrize("code", [0, 2, 6, 63])
 def test_run_exits_with_the_code_only_with_exit_code_flag(monkeypatch, code):
     calls = []
 

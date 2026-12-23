@@ -173,6 +173,8 @@ def run_result_browser(*, show_killed: bool) -> None:
                         )
                     case "segfault":
                         description = f"Segfault ({exit_code=}): Running pytest with this mutant segfaulted."
+                    case "pytest error":
+                        description = f"Pytest error ({exit_code=}): Pytest itself failed with an internal error with this mutant."
                     case "suspicious":
                         description = (
                             f"Unknown ({exit_code=}): Running pytest with this mutant resulted in an unknown exit code."

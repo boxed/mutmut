@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -106,6 +107,53 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
     for path in config().source_paths:
         if isdir(path):
             remove_files_missing_from_source(path, mutants_dir / path)
+
+
+def _package_dir(path: Path) -> Path | None:
+    """The outermost package that the module at `path` is in, or None for a top-level module."""
+    package = None
+    for parent in path.parents:
+        if not (parent / "__init__.py").is_file():
+            break
+        package = parent
+    return package
+
+
+def incomplete_packages_message() -> str | None:
+    """Explain how to configure mutmut when `source_paths` names single modules of a package and
+    other modules of that package are missing from the mutants directory. None if none are missing.
+
+    Such a package can still work, e.g. when the tests import nothing but the named modules, so
+    this is an explanation for a run that failed and not a check of the config."""
+    mutants_dir = get_mutants_dir()
+    source_paths: list[str] = []
+    only_mutate: list[str] = []
+    missing: list[str] = []
+    for path in config().source_paths:
+        package = _package_dir(path) if isfile(path) else None
+        missing_from_package = (
+            [p.as_posix() for p in sorted(package.rglob("*.py")) if not (mutants_dir / p).exists()] if package else []
+        )
+        missing += [p for p in missing_from_package if p not in missing]
+        source_path = f"{package.as_posix()}/" if package and missing_from_package else path.as_posix()
+        if source_path not in source_paths:
+            source_paths.append(source_path)
+        only_mutate.append(f"{path.as_posix()}/*" if isdir(path) else path.as_posix())
+
+    if not missing:
+        return None
+
+    examples = ", ".join(missing[:3]) + (f" and {len(missing) - 3} more" if len(missing) > 3 else "")
+    return (
+        "source_paths names single files inside a package, and mutmut copies only what source_paths names.\n"
+        f"The rest of the package is missing from {mutants_dir.as_posix()}/, so the tests may be unable to import it: {examples}\n"
+        "To mutate only some files of a package, set source_paths to the package and list the files in only_mutate:\n"
+        "\n"
+        f"    source_paths = {json.dumps(source_paths)}\n"
+        f"    only_mutate = {json.dumps(only_mutate)}\n"
+        "\n"
+        "(This is the pyproject.toml syntax. In setup.cfg, put each path on a line of its own.)"
+    )
 
 
 def copy_also_copy_files() -> None:

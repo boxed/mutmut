@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import sys
+import tempfile
 from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
 from multiprocessing import get_context
 from pathlib import Path
+from types import FrameType
 from typing import TYPE_CHECKING
+from typing import NoReturn
 
 import coverage
 from coverage import CoverageData
@@ -90,6 +96,54 @@ def _gather_coverage_in_spawned_process(runner: TestRunner, source_files: Iterab
     return _gather_coverage_in_this_process(runner, source_files)
 
 
+@contextlib.contextmanager
+def _save_coverage_from_forked_children(cov: coverage.Coverage) -> Iterator[None]:
+    """Make forked children save their coverage when they end with ``os._exit`` or SIGTERM.
+
+    SIGTERM is how ``multiprocessing.Pool`` ends its workers. `os._exit` is replaced before the tests
+    are imported, so that ``from os import _exit`` in a test gets the replacement too."""
+    if not hasattr(os, "fork"):
+        yield
+        return
+
+    measuring_pid = os.getpid()
+    original_exit = os._exit
+    active = True
+
+    def save() -> None:
+        cov.stop()
+        cov.save()
+
+    def save_and_exit(status: int) -> NoReturn:
+        try:
+            if active and os.getpid() != measuring_pid:
+                save()
+        finally:
+            original_exit(status)
+
+    def save_and_terminate(signum: int, frame: FrameType | None) -> None:
+        try:
+            save()
+        finally:
+            # End by the signal, so the parent sees the exit status it expects.
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+    def handle_sigterm_in_child() -> None:
+        # A handler of the tests' own stays: they may rely on what it does.
+        if active and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, save_and_terminate)
+
+    # Can't be unregistered, hence `active`.
+    os.register_at_fork(after_in_child=handle_sigterm_in_child)
+    os._exit = save_and_exit
+    try:
+        yield
+    finally:
+        active = False
+        os._exit = original_exit
+
+
 def _gather_coverage_in_this_process(runner: TestRunner, source_files: Iterable[Path]) -> CoverageInfo:
     """The actual measurement. Pollutes the calling process; see gather_coverage."""
     # Run the tests and gather coverage. When mutants_dir lives outside the
@@ -101,21 +155,35 @@ def _gather_coverage_in_this_process(runner: TestRunner, source_files: Iterable[
         if resolved_mutants.is_dir() and not resolved_mutants.is_relative_to(Path.cwd().resolve())
         else None
     )
-    cov = coverage.Coverage(data_file=None, source=source)
-    runner.collect_main_test_coverage(cov)
+    with tempfile.TemporaryDirectory(prefix="mutmut-coverage-", ignore_cleanup_errors=True) as temp_dir:
+        cov = coverage.Coverage(data_file=str(Path(temp_dir) / ".coverage"), source=source)
+        cov.set_option("run:parallel", True)
+        # The lines are looked up by absolute path below.
+        cov.set_option("run:relative_files", False)
+        with _save_coverage_from_forked_children(cov):
+            runner.collect_main_test_coverage(cov)
+        cov.save()
 
-    # Build mapping of filenames to covered lines
-    # The CoverageData object is a wrapper around sqlite, and this
-    # will make it more efficient to access the data
-    info = CoverageInfo()
-    coverage_data: CoverageData = cov.get_data()
+        # Build mapping of filenames to covered lines
+        # The CoverageData object is a wrapper around sqlite, and this
+        # will make it more efficient to access the data
+        info = CoverageInfo()
+        coverage_data: CoverageData = cov.get_data()
+        # Not cov.combine(): it renames the files as [coverage:paths] says.
+        for data_file in Path(temp_dir).iterdir():
+            if str(data_file) != coverage_data.data_filename():
+                child_data = CoverageData(basename=str(data_file))
+                # A child that was killed while it saved leaves an incomplete file.
+                with contextlib.suppress(CoverageException):
+                    child_data.read()
+                    coverage_data.update(child_data)
 
-    for filename in source_files:
-        abs_filename = str((resolved_mutants / filename).resolve())
-        info.covered_lines[abs_filename] = set(coverage_data.lines(abs_filename) or [])
-        info.excluded_lines[abs_filename] = _excluded_lines(cov, abs_filename)
+        for filename in source_files:
+            abs_filename = str((resolved_mutants / filename).resolve())
+            info.covered_lines[abs_filename] = set(coverage_data.lines(abs_filename) or [])
+            info.excluded_lines[abs_filename] = _excluded_lines(cov, abs_filename)
 
-    return info
+        return info
 
 
 # Asks coverage.py which lines of this file are excluded from measurement.

@@ -70,6 +70,7 @@ from mutmut.runners.harness import killers_dir
 from mutmut.runners.harness import killers_file
 from mutmut.runners.harness import read_killers
 from mutmut.state import state
+from mutmut.stats import PYTEST_EXIT_INTERNAL_ERROR
 from mutmut.stats import calculate_summary_stats
 from mutmut.stats import emoji_by_status
 from mutmut.stats import load_config_fingerprint
@@ -83,6 +84,7 @@ from mutmut.ui.html_report import write_html_report
 from mutmut.ui.terminal import print_status
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
+from mutmut.utils.file_utils import incomplete_packages_message
 from mutmut.utils.file_utils import setup_source_paths
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.file_utils import walk_source_files
@@ -362,7 +364,6 @@ def write_all_mutants_to_file(*, out: TextIOBase, source: str, filename: Path) -
     return mutated_file
 
 
-PYTEST_EXIT_INTERNAL_ERROR = 3
 PYTEST_EXIT_NO_TESTS_COLLECTED = 5
 
 
@@ -452,6 +453,13 @@ def cli() -> None:
     pass
 
 
+def _print_incomplete_packages_message() -> None:
+    message = incomplete_packages_message()
+    if message:
+        print()
+        print(message)
+
+
 def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = None) -> None:
     if tests is None:
         tests = []  # Meaning all...
@@ -466,6 +474,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
         if collect_stats_exit_code != 0:
             output_catcher.dump_output()
             print(f"failed to collect stats. runner returned {collect_stats_exit_code}")
+            _print_incomplete_packages_message()
             exit(1)
         copied_function_keys = _copied_function_keys()
         num_associated_tests = sum(
@@ -486,6 +495,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             print(
                 "If some of the mutated code should be covered by the executed tests, consider opening an issue (with a MRE if possible)."
             )
+            _print_incomplete_packages_message()
             exit(1)
 
     print("    done")
@@ -1075,6 +1085,7 @@ def save_cicd_stats(source_file_mutation_data_by_path: dict[str, SourceFileMutat
                 timeout=s.timeout,
                 check_was_interrupted_by_user=s.check_was_interrupted_by_user,
                 segfault=s.segfault,
+                pytest_error=s.pytest_error,
             ),
             f,
             indent=4,
@@ -1121,7 +1132,7 @@ _ILLEGAL_XML_CHARACTERS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 def create_junitxml_report(*, suspicious_policy: str, untested_policy: str) -> str:
     """The results of the last run as JUnit XML, with one test case per mutant.
 
-    A survived mutant is a failure, and a timeout, a segfault or an interrupted check is an
+    A survived mutant is a failure, and a timeout, a segfault, a pytest error or an interrupted check is an
     error; both carry the diff of the mutant. The policies say what a suspicious mutant and a
     mutant without a result are: "ignore" (a passed test case), "skipped", "error" or "failure".
     """
@@ -1143,7 +1154,7 @@ def create_junitxml_report(*, suspicious_policy: str, untested_policy: str) -> s
             status = status_by_exit_code[exit_code]
             if status == "survived":
                 outcome = "failure"
-            elif status in ("timeout", "segfault", "check was interrupted by user"):
+            elif status in ("timeout", "segfault", "pytest error", "check was interrupted by user"):
                 outcome = "error"
             elif status == "suspicious":
                 outcome = suspicious_policy
@@ -1428,7 +1439,8 @@ elif "mutmut.__main__" not in sys.modules:
     is_flag=True,
     default=False,
     help="Make the exit code say what the run found: 2 if a mutant survived or has no tests, 4 if one timed out, "
-    "8 if one is suspicious, 16 if one segfaulted, OR-ed together. 1 means mutmut failed or was stopped.",
+    "8 if one is suspicious, 16 if one segfaulted, 32 if one made pytest itself fail, OR-ed together. "
+    "1 means mutmut failed or was stopped.",
 )
 @click.argument("mutant_names", required=False, nargs=-1)
 def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None, exit_code: bool) -> None:

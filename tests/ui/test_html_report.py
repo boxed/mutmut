@@ -296,6 +296,7 @@ def test_index_counts_each_status_and_links_to_the_file(project: Path):
         "Timeout": "1",
         "Suspicious": "0",
         "Segfault": "0",
+        "Pytest error": "0",
         "Interrupted": "1",
         "Skipped": "0",
         "Not checked": "0",
@@ -394,6 +395,7 @@ def test_mutation_score_matches_the_badge():
         timeout=1,
         check_was_interrupted_by_user=0,
         segfault=0,
+        pytest_error=0,
         caught_by_type_check=0,
     )
     # (killed + timeout) / (total - skipped), as in `mutmut badge`
