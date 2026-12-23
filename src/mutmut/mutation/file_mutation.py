@@ -30,6 +30,7 @@ from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.mutators import OPERATORS_TYPE
 from mutmut.mutation.mutators import code_removing_operators
 from mutmut.mutation.mutators import mutation_operators
+from mutmut.mutation.mutators import operator_keywords
 from mutmut.mutation.mutators import operator_swap_op
 from mutmut.mutation.pragma_handling import IgnoredCode
 from mutmut.mutation.pragma_handling import get_ignored_lines
@@ -231,6 +232,22 @@ class _MatchPatternUnaryCollector(cst.CSTVisitor):
         return True
 
 
+class _BreakCollector(cst.CSTVisitor):
+    """Collect the `break` statements that cannot become a `return`.
+
+    `return` is a syntax error inside an `except*` block and inside a class body, also in a
+    loop there, where `break` is allowed. A function defined inside can return again."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: list[cst.Break] = []
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        if isinstance(node, cst.Break):
+            self.nodes.append(node)
+        return not isinstance(node, cst.FunctionDef)
+
+
 class MutationVisitor(cst.CSTVisitor):
     """Iterate through all nodes in the module and create mutations for them.
 
@@ -264,6 +281,7 @@ class MutationVisitor(cst.CSTVisitor):
         self.ignored_functions: set[str] = set()
         self._enum_creation_hooks: set[cst.FunctionDef] = set()
         self._match_pattern_unary_ops: set[int] = set()
+        self._breaks_that_cannot_return: set[int] = set()
         # names that `typing.Protocol` is imported as (`Protocol`, or an alias), and that its modules are imported as
         self._protocol_names: set[str] = set()
         self._protocol_module_names: set[str] = set()
@@ -279,6 +297,11 @@ class MutationVisitor(cst.CSTVisitor):
             node.pattern.visit(collector)
             self._match_pattern_unary_ops.update(map(id, collector.nodes))
 
+        if isinstance(node, cst.ExceptStarHandler | cst.ClassDef):
+            break_collector = _BreakCollector()
+            node.body.visit(break_collector)
+            self._breaks_that_cannot_return.update(map(id, break_collector.nodes))
+
         if self._should_mutate_node(node):
             self._create_mutations(node)
 
@@ -293,6 +316,8 @@ class MutationVisitor(cst.CSTVisitor):
                 if operator is operator_swap_op and id(node) in self._match_pattern_unary_ops:
                     # Swapping -/+ inside a match-case pattern can produce
                     # invalid syntax (e.g. `case -2` becomes `case +2`).
+                    continue
+                if operator is operator_keywords and id(node) in self._breaks_that_cannot_return:
                     continue
                 for mutated_node in operator(node):
                     if self._removes_ignored_code(node, mutated_node):
