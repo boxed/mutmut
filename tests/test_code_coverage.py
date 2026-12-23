@@ -137,6 +137,30 @@ class TestGatherCoverageIsolatesTheCaller:
         # coverage.py version detail. All this test needs is that they came back.
         assert 4 in info.excluded_lines[key]
 
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+    def test_coverage_from_forked_children_is_merged(self, tmp_path, monkeypatch):
+        _minimal_project(tmp_path, monkeypatch)
+        (tmp_path / "mutants").mkdir()
+        (tmp_path / "mutants" / "forked.py").write_text("def parent():\n    return 1\n\ndef child():\n    return 2\n")
+        monkeypatch.syspath_prepend(str(tmp_path / "mutants"))
+
+        class _RunnerThatForks:
+            def collect_main_test_coverage(self, cov: coverage.Coverage) -> int:
+                with cov.collect():
+                    import forked
+
+                    assert forked.parent() == 1
+                    pid = os.fork()
+                    if pid == 0:
+                        os._exit(0 if forked.child() == 2 else 1)
+                    assert os.waitpid(pid, 0)[1] == 0
+                return 0
+
+        info = gather_coverage(_RunnerThatForks(), [Path("forked.py")])
+
+        key = str((tmp_path / "mutants" / "forked.py").absolute())
+        assert info.covered_lines[key] == {1, 2, 4, 5}
+
     def test_child_failure_is_reported_to_the_caller(self, tmp_path, monkeypatch):
         """A measurement that blows up must not look like empty coverage."""
         _minimal_project(tmp_path, monkeypatch)
