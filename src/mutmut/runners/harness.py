@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib
+import json
 import os
 from abc import ABC
 from collections import defaultdict
@@ -124,10 +127,63 @@ def killers_file(mutant_name: str) -> Path:
 
 def read_killers(mutant_name: str) -> list[str] | None:
     """Every test that killed the mutant, or None when it was not recorded."""
-    path = killers_file(mutant_name)
-    if not path.exists():
+    try:
+        text = killers_file(mutant_name).read_text(encoding="utf-8")
+    except (OSError, ValueError):  # not recorded, a name too long for a file name, or not UTF-8
         return None
-    return [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [line for line in text.splitlines() if line]
+
+
+def describe_killers(mutant_name: str, first_failure: str | None, *, limit: int | None = None) -> str | None:
+    """What ``show`` and ``browse`` say about the tests that killed a mutant, or None when nothing was recorded."""
+    if killers := read_killers(mutant_name):
+        if limit is not None and len(killers) > limit:
+            killers = [*killers[:limit], f"and {len(killers) - limit} more"]
+        return f"killed by: {', '.join(killers)}"
+    if first_failure:
+        # A test ID can hold line breaks and other characters that would garble the output.
+        printable = "".join(char if char.isprintable() else repr(char)[1:-1] for char in first_failure)
+        return f"first failing test: {printable}"
+    return None
+
+
+def first_failure_file(mutant_name: str) -> Path:
+    """Where the process that tests a mutant leaves the first failing test, for the main process to take.
+
+    Named by a hash, as a mutant's name can be too long for a file name or differ from another only in case.
+    """
+    return get_mutants_dir() / ".first-failures" / hashlib.sha256(mutant_name.encode()).hexdigest()
+
+
+def take_first_failure(mutant_name: str) -> str | None:
+    """Read and delete what ``first_failure_file`` holds, or None when there is nothing to read."""
+    path = first_failure_file(mutant_name)
+    try:
+        test: str = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+    except (OSError, ValueError):  # no test failed, or the process died while writing
+        return None
+    return test
+
+
+class _FirstFailureRecorder:
+    """Notes the first test that fails against a mutant, which with ``-x`` is the one the run stops at."""
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+        self.test: str | None = None
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        if report.failed and self.test is None:
+            self.test = strip_prefix(report.nodeid, prefix=self.prefix)
+
+    def save(self, path: Path) -> None:
+        if self.test is None:
+            return
+        # Best effort: an exception here would replace the mutant's verdict with "suspicious".
+        with contextlib.suppress(Exception):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.test), encoding="utf-8")
 
 
 class _KillerCollector:
@@ -285,6 +341,7 @@ class PytestRunner(TestRunner):
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         import_failure: ImportFailureCollector | None = None
         killer_collector: _KillerCollector | None = None
+        first_failure: _FirstFailureRecorder | None = None
         plugins: list[object] = []
         pytest_args = self._pytest_args_regular_run(tests)
         if mutant_name is not None:
@@ -297,6 +354,9 @@ class PytestRunner(TestRunner):
                 plugins.append(killer_collector)
                 # --maxfail=0 (no limit) replaces -x, and also overrides an -x in the project's addopts.
                 pytest_args = ["--maxfail=0" if arg == "-x" else arg for arg in pytest_args]
+            else:
+                first_failure = _FirstFailureRecorder(prefix=f"{get_mutants_dir().as_posix().rstrip('/')}/")
+                plugins.append(first_failure)
 
         with change_cwd(get_mutants_dir()):
             try:
@@ -310,6 +370,9 @@ class PytestRunner(TestRunner):
         if killer_collector is not None and exit_code != PYTEST_EXIT_INTERNAL_ERROR:
             assert mutant_name is not None
             killer_collector.save(killers_file(mutant_name))
+        if first_failure is not None:
+            assert mutant_name is not None
+            first_failure.save(first_failure_file(mutant_name))
         if import_failure is not None and import_failure.import_failed:
             return 1
         return exit_code
