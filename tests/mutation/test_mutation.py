@@ -42,6 +42,7 @@ from mutmut.configuration import ProcessIsolation
 from mutmut.core import MutmutProgrammaticFailException
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
+from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.diff_apply import apply_mutant
 from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.file_mutation import compute_function_hashes
@@ -477,6 +478,64 @@ match x:
         compile(mutant, "<mutant>", "exec")
     # Other mutants (case drop, number bump, body changes) are unaffected.
     assert any("case -3" in mutant for mutant in mutants)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            """
+def foo():
+    try:
+        bar()
+    except* ValueError as group:
+        for error in group.exceptions:
+            if error.args:
+                break
+            continue
+""",
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="except* needs Python 3.11"),
+            id="except*",
+        ),
+        pytest.param(
+            """
+def foo():
+    class Bar:
+        for x in range(3):
+            if x:
+                break
+            continue
+""",
+            id="class body",
+        ),
+    ],
+)
+def test_break_does_not_become_return_where_return_is_a_syntax_error(source):
+    # `ast.parse` accepts these, only compiling the module finds the error.
+    mutated_code = mutated_module(source)
+
+    compile(mutated_code, "<mutated>", "exec")
+    assert "return" not in mutated_code
+    # `continue` still becomes `break`
+    assert mutated_code.count("continue") < mutated_code.count("break")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* needs Python 3.11")
+def test_break_becomes_return_in_a_function_inside_except_star():
+    source = """
+def foo():
+    try:
+        bar()
+    except* ValueError:
+        def baz():
+            while True:
+                break
+"""
+
+    mutated_code = mutated_module(source)
+
+    compile(mutated_code, "<mutated>", "exec")
+    assert "return" in mutated_code
 
 
 def test_basic_class():
@@ -3201,6 +3260,8 @@ class TestSourceFileMutationDataLoad:
         data.meta_path = self._meta_path(tmp_path)
         data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 1}
         data.durations_by_key = {"mymod.x_foo__mutmut_1": 0.5}
+        data.source_span_by_key = {"mymod.x_foo__mutmut_1": SourceSpan(2, 4, 2, 9)}
+        data.removed_span_by_key = {"mymod.x_foo__mutmut_1": SourceSpan(2, 0, 3, 0)}
         data.save()
 
         reloaded = SourceFileMutationData(path="mymod.py")
@@ -3208,6 +3269,9 @@ class TestSourceFileMutationDataLoad:
         reloaded.load()
         assert reloaded.exit_code_by_key == {"mymod.x_foo__mutmut_1": 1}
         assert reloaded.durations_by_key == {"mymod.x_foo__mutmut_1": 0.5}
+        assert reloaded.source_span_by_key == data.source_span_by_key
+        assert reloaded.removed_span_by_key == data.removed_span_by_key
+        assert reloaded.source_span_by_key["mymod.x_foo__mutmut_1"].start_line == 2
 
     def test_missing_meta_file_is_fine(self, tmp_path):
         data = SourceFileMutationData(path="mymod.py")

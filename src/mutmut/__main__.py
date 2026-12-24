@@ -52,6 +52,7 @@ from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.diff_apply import get_diffs_for_mutants
 from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
+from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.trampoline import set_dependency_tracking_depth
@@ -240,6 +241,11 @@ def create_file_mutants(path: Path) -> FileMutationResult:
             return create_mutants_for_file(path, output_path)
         else:
             shutil.copy(path, output_path)
+            if not config()._should_include_for_mutation(path):
+                hashes = compute_function_hashes(output_path.read_bytes())
+                return FileMutationResult(
+                    ignored=True, current_hashes={get_mutant_name(path, key): h for key, h in hashes.items()}
+                )
             return FileMutationResult(ignored=True)
     except Exception as e:
         return FileMutationResult(error=e)
@@ -470,7 +476,12 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             print(f"failed to collect stats. runner returned {collect_stats_exit_code}")
             _print_incomplete_packages_message()
             exit(1)
-        num_associated_tests = sum(len(tests) for tests in state().tests_by_mangled_function_name.values())
+        copied_function_keys = _copied_function_keys()
+        num_associated_tests = sum(
+            len(tests)
+            for function, tests in state().tests_by_mangled_function_name.items()
+            if function not in copied_function_keys
+        )
         if num_associated_tests == 0:
             output_catcher.dump_output()
             print(
@@ -488,6 +499,9 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             exit(1)
 
     print("    done")
+    if state().copied_functions_not_tracked:
+        print("    Warning: a profiler was active during the stats run, so mutmut could not record which tests call")
+        print("    functions outside only_mutate. Mutants are not tested again when such a function changes.")
     if not tests:  # again, meaning all
         state().stats_time = process_time() - start_cpu_time
 
@@ -497,6 +511,19 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
 
     set_line_source_hashes(get_function_sources_by_key(walk_mutatable_files()))
     save_stats()
+
+
+def _copied_function_keys() -> set[str]:
+    """The stats keys for source files copied because ``only_mutate`` excludes them."""
+    cfg = config()
+    if not cfg.only_mutate:
+        return set()
+    copied_modules = {
+        get_module_from_key(get_mutant_name(path, ""))
+        for path in walk_source_files()
+        if not cfg._should_include_for_mutation(path)
+    }
+    return {key for key in state().tests_by_mangled_function_name if get_module_from_key(key) in copied_modules}
 
 
 def _cleanup_stale_stats() -> None:
@@ -1288,7 +1315,7 @@ def _check_test_to_mutant_associations(
     This check exits with an actionable message instead of producing the silent
     all-No-Tests outcome.
     """
-    recorded = set(state().tests_by_mangled_function_name.keys())
+    recorded = set(state().tests_by_mangled_function_name) - _copied_function_keys()
     if not recorded:
         # No hits at all - the existing zero-check in run_stats_collection
         # already covers this path; nothing to add here.

@@ -211,7 +211,7 @@ class PytestRunner(TestRunner):
         mutants_dir = get_mutants_dir()
         prefix = f"{mutants_dir.as_posix().rstrip('/')}/"
 
-        class StatsCollector(xdist_worker.ForkStatsCollector):
+        class StatsCollector(xdist_worker.CopiedFunctionStats, xdist_worker.ForkStatsCollector):
             # noinspection PyMethodMayBeStatic
             def pytest_collection_finish(self, session: Any) -> None:
                 # Importing test and source modules during collection calls
