@@ -1,10 +1,10 @@
 import json
 from collections.abc import Mapping
 from collections.abc import Sequence
-from dataclasses import astuple
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from typing import NamedTuple
 
 from mutmut.configuration import get_mutants_dir
 
@@ -17,8 +17,7 @@ class LineSpan:
     end: int
 
 
-@dataclass(frozen=True)
-class SourceSpan:
+class SourceSpan(NamedTuple):
     """A range of code in a source file, as libcst reports it.
 
     Lines are 1-based and columns 0-based. The end column is exclusive."""
@@ -149,20 +148,20 @@ class SourceFileMutationData:
         assert not meta, f"Meta file {self.meta_path} constains unexpected keys: {set(meta.keys())}"
 
     def save(self) -> None:
-        with open(self.meta_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "exit_code_by_key": self.exit_code_by_key,
-                    "hash_by_function_name": self.hash_by_function_name,
-                    "type_check_error_by_key": self.type_check_error_by_key,
-                    "durations_by_key": self.durations_by_key,
-                    "estimated_durations_by_key": self.estimated_time_of_tests_by_mutant,
-                    "source_span_by_key": {k: astuple(v) for k, v in self.source_span_by_key.items()},
-                    "removed_span_by_key": {k: astuple(v) for k, v in self.removed_span_by_key.items()},
-                },
-                f,
-                indent=4,
-            )
+        # Called for every mutant with the results of its whole file, so its speed matters. Only
+        # json.dumps() without indent uses the C encoder on all Python versions.
+        meta = json.dumps(
+            {
+                "exit_code_by_key": self.exit_code_by_key,
+                "hash_by_function_name": self.hash_by_function_name,
+                "type_check_error_by_key": self.type_check_error_by_key,
+                "durations_by_key": self.durations_by_key,
+                "estimated_durations_by_key": self.estimated_time_of_tests_by_mutant,
+                "source_span_by_key": self.source_span_by_key,
+                "removed_span_by_key": self.removed_span_by_key,
+            }
+        )
+        self.meta_path.write_text(meta, encoding="utf-8")
 
     def shadowed_by_key(self) -> dict[str, str]:
         """Find the mutants that are shadowed by a surviving mutant that removes their code.

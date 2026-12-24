@@ -42,6 +42,7 @@ from mutmut.configuration import ProcessIsolation
 from mutmut.core import MutmutProgrammaticFailException
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
+from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.diff_apply import apply_mutant
 from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.file_mutation import compute_function_hashes
@@ -3259,6 +3260,8 @@ class TestSourceFileMutationDataLoad:
         data.meta_path = self._meta_path(tmp_path)
         data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 1}
         data.durations_by_key = {"mymod.x_foo__mutmut_1": 0.5}
+        data.source_span_by_key = {"mymod.x_foo__mutmut_1": SourceSpan(2, 4, 2, 9)}
+        data.removed_span_by_key = {"mymod.x_foo__mutmut_1": SourceSpan(2, 0, 3, 0)}
         data.save()
 
         reloaded = SourceFileMutationData(path="mymod.py")
@@ -3266,6 +3269,9 @@ class TestSourceFileMutationDataLoad:
         reloaded.load()
         assert reloaded.exit_code_by_key == {"mymod.x_foo__mutmut_1": 1}
         assert reloaded.durations_by_key == {"mymod.x_foo__mutmut_1": 0.5}
+        assert reloaded.source_span_by_key == data.source_span_by_key
+        assert reloaded.removed_span_by_key == data.removed_span_by_key
+        assert reloaded.source_span_by_key["mymod.x_foo__mutmut_1"].start_line == 2
 
     def test_missing_meta_file_is_fine(self, tmp_path):
         data = SourceFileMutationData(path="mymod.py")
