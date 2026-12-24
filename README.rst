@@ -195,7 +195,7 @@ directories and files to `also_copy` in your `setup.cfg`:
         conftest.py
 
 These are always copied when they exist: `tests/`, `test/`, `test*.py`, `setup.cfg`,
-`pyproject.toml`, `manage.py`, and the lock files `uv.lock`, `poetry.lock`,
+`pyproject.toml`, `manage.py`, `pyrefly.toml`, and the lock files `uv.lock`, `poetry.lock`,
 `Pipfile.lock` and `pdm.lock`.
 
 
