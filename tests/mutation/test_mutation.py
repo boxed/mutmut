@@ -1,3 +1,4 @@
+import codecs
 import dataclasses
 import os
 import pathlib
@@ -1379,6 +1380,24 @@ def test_apply_mutant_to_overloaded_function(
     apply_mutant(mutant_name)
 
     assert (tmp_path / "test.py").read_text() == OVERLOAD_SOURCE.replace(original_line, mutated_line)
+
+
+@pytest.mark.parametrize("bom", [b"", codecs.BOM_UTF8], ids=["no bom", "bom"])
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_apply_mutant_keeps_line_endings_and_bom(
+    newline: bytes, bom: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Only the mutated function changes, not the line endings or the byte order mark of the file."""
+    monkeypatch.chdir(tmp_path)
+    source = 'def foo(a):\n    """Multi\n    line"""\n    return a + 1\n\n\ndef bar():\n    pass\n'
+    mutant_names = write_mutants_dir(tmp_path, source, write_line_spans=True)
+    path = tmp_path / "test.py"
+    original = bom + source.encode().replace(b"\n", newline)
+    path.write_bytes(original)
+
+    apply_mutant(mutant_names[0])
+
+    assert path.read_bytes() == original.replace(b"a + 1", b"a - 1")
 
 
 def test_from_future_still_first():
