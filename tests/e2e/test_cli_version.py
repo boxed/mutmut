@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -13,6 +15,21 @@ def test_cli_version():
 
     assert result.exit_code == 0
     assert __version__ in result.output
+
+
+def test_cli_help_in_empty_directory(tmp_path: Path):
+    # Importing the CLI entry point must not require a project to mutate,
+    # so --help works before any configuration is discovered.
+    result = subprocess.run(
+        [sys.executable, "-m", "mutmut", "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Usage:" in result.stdout
+    assert "run" in result.stdout
 
 
 def test_mutation_score_to_hex_color_gradient_endpoints():
