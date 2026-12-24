@@ -68,7 +68,12 @@ mutant, streaming results back over a length-prefixed pipe. That extra generatio
 for test setups that are not fork-safe, where inheriting the main process would hang or
 crash the workers. ``SpawnRunner`` is for Windows, which cannot fork: it starts a new
 Python process per mutant (``src/mutmut/workers/spawn_worker.py``), hands it the mutant
-and its tests on stdin, and reads the verdict from its exit code.
+and its tests on stdin, and reads the verdict from its exit code. With
+``spawn_mutants_per_worker``, ``WarmSpawnRunner`` first shows each mutant to a worker that
+tests many of them (``src/mutmut/workers/warm_worker.py``). Since those share a process,
+such a worker only reports a kill that it has confirmed by switching the mutant off and on
+again, with the project's state put back in between (``project_state.py``). Every other
+mutant goes to ``SpawnRunner``.
 
 The runner also owns the surrounding test operations (stats collection, clean tests,
 forced fail, test listing) so that, under ``forkserver``, those too can run in short-lived
