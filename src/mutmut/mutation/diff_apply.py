@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import functools
 from collections.abc import Callable
 from collections.abc import Iterator
@@ -31,6 +32,17 @@ def read_mutants_module(path: Path | str) -> cst.Module:
 def read_orig_module(path: Path | str) -> cst.Module:
     with open(path, encoding="utf-8") as f:
         return cst.parse_module(f.read())
+
+
+def source_file_format(path: Path | str) -> tuple[str, str | None]:
+    """The encoding and line ending to write a source file back with, so that they stay as they are.
+
+    :return: A tuple of (encoding, newline). The newline is None, meaning the platform's own,
+        if the file has no line ending or mixes several."""
+    encoding = "utf-8-sig" if Path(path).read_bytes().startswith(codecs.BOM_UTF8) else "utf-8"
+    with open(path, encoding=encoding) as f:
+        f.read()
+    return encoding, f.newlines if isinstance(f.newlines, str) else None
 
 
 def functions_and_methods(
@@ -291,6 +303,7 @@ def apply_mutant(mutant_name: str) -> None:
     orig_function_name = orig_function_name.rpartition(".")[-1]
 
     orig_module = read_orig_module(path)
+    encoding, newline = source_file_format(path)
 
     original_function = find_function(
         orig_module, orig_function_name, class_name, mutation_data.source_span_by_key.get(mutant_name)
@@ -312,5 +325,5 @@ def apply_mutant(mutant_name: str) -> None:
 
     new_module: cst.Module = orig_module.deep_replace(original_function, mutant_function)  # type: ignore[arg-type]
 
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding=encoding, newline=newline) as f:
         f.write(new_module.code)

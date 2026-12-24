@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Fix ``mutmut apply`` changing the line endings of the whole file (CRLF became LF, and on Windows LF became CRLF) and dropping a UTF-8 byte order mark (`#738`)
 * Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
 * Faster ``mutmut run`` for source files with many mutants: mutmut writes the results of a file after each of its mutants, which now takes about a quarter of the time. The ``.meta`` files in the mutants directory are no longer indented
 * Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
