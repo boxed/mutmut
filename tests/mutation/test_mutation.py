@@ -479,6 +479,64 @@ match x:
     assert any("case -3" in mutant for mutant in mutants)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            """
+def foo():
+    try:
+        bar()
+    except* ValueError as group:
+        for error in group.exceptions:
+            if error.args:
+                break
+            continue
+""",
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="except* needs Python 3.11"),
+            id="except*",
+        ),
+        pytest.param(
+            """
+def foo():
+    class Bar:
+        for x in range(3):
+            if x:
+                break
+            continue
+""",
+            id="class body",
+        ),
+    ],
+)
+def test_break_does_not_become_return_where_return_is_a_syntax_error(source):
+    # `ast.parse` accepts these, only compiling the module finds the error.
+    mutated_code = mutated_module(source)
+
+    compile(mutated_code, "<mutated>", "exec")
+    assert "return" not in mutated_code
+    # `continue` still becomes `break`
+    assert mutated_code.count("continue") < mutated_code.count("break")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* needs Python 3.11")
+def test_break_becomes_return_in_a_function_inside_except_star():
+    source = """
+def foo():
+    try:
+        bar()
+    except* ValueError:
+        def baz():
+            while True:
+                break
+"""
+
+    mutated_code = mutated_module(source)
+
+    compile(mutated_code, "<mutated>", "exec")
+    assert "return" in mutated_code
+
+
 def test_basic_class():
     source = """
 class Foo:

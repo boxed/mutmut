@@ -48,6 +48,7 @@ Unreleased
 * Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
 * Document how to use mutmut with Django (`#456`, `#503`, `#504`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
+* Fix ``mutmut run`` stopping with ``SyntaxError: 'break', 'continue' and 'return' cannot appear in an except* block`` when a function has a loop with ``break`` inside ``except*``. ``break`` is no longer mutated to ``return`` there, nor in a loop in the body of a class defined inside a function
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
 * Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)
 * Faster "Generating mutants" when files have not changed since the last run, and for files that are not mutated: they are handled without starting a worker process. Under the spawn start method, the only one on Windows, every worker started a new Python that imported all of mutmut (`#703`)
