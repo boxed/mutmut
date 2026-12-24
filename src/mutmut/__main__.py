@@ -66,9 +66,10 @@ from mutmut.reachability import set_line_source_hashes
 from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import collected_test_names
+from mutmut.runners.harness import describe_killers
 from mutmut.runners.harness import killers_dir
 from mutmut.runners.harness import killers_file
-from mutmut.runners.harness import read_killers
+from mutmut.runners.harness import take_first_failure
 from mutmut.state import state
 from mutmut.stats import PYTEST_EXIT_INTERNAL_ERROR
 from mutmut.stats import calculate_summary_stats
@@ -1417,6 +1418,11 @@ def _register_mutant_result(
     )
     mutation_data.exit_code_by_key[result.mutant_name] = result.exit_code
     mutation_data.durations_by_key[result.mutant_name] = result.duration
+    first_failure = take_first_failure(result.mutant_name)
+    if first_failure and status_by_exit_code[result.exit_code] == "killed":
+        mutation_data.first_failing_test_by_key[result.mutant_name] = first_failure
+    else:
+        mutation_data.first_failing_test_by_key.pop(result.mutant_name, None)
     mutation_data.save()
 
 
@@ -1617,6 +1623,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
                 drain_one_result()
 
             mutation_data_by_mutant_name[mutant_name] = mutation_data
+            take_first_failure(mutant_name)  # an interrupted run can leave one, which is not about this run
             runner.submit(mutant_name, list(tests), cpu_time_limit_s, estimated_time_of_tests)
 
         runner.signal_work_complete()
@@ -1730,10 +1737,12 @@ def export_html(paths: tuple[Path, ...], output: Path, show_killed: bool) -> Non
 @click.argument("mutant_name")
 def show(mutant_name: str) -> None:
     m = find_mutant(mutant_name)
-    print(f"# {mutant_name}: {status_by_exit_code[m.exit_code_by_key[mutant_name]]}")
-    killers = read_killers(mutant_name)
-    if killers:
-        print(f"# killed by: {', '.join(killers)}")
+    status = status_by_exit_code[m.exit_code_by_key[mutant_name]]
+    print(f"# {mutant_name}: {status}")
+    # A changed function resets its verdicts, but what was recorded stays until its mutants are tested again.
+    first_failure = m.first_failing_test_by_key.get(mutant_name)
+    if status == "killed" and (killers := describe_killers(mutant_name, first_failure)):
+        print(f"# {killers}")
     print(get_diff_for_mutant(mutant_name, path=m.path))
     return
 

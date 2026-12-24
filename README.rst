@@ -82,6 +82,10 @@ and `mutmut badge` turns them into a mutation score.
 To work with the results, use `mutmut browse` where you can see the mutants,
 retest them when you've updated your tests.
 
+For a killed mutant, `mutmut show <mutant>` and `mutmut browse --show-killed` name
+the first test that failed, which is where its run stopped. Other tests may catch it
+too, see `Record every killing test`_.
+
 When a mutant that removes code, like ``x = foo(a)`` -> ``x = None``, survives,
 `browse` hides the other mutants inside that code, because they are shadowed by
 it. Press `s` to show them.
@@ -329,8 +333,9 @@ each one that fails:
     record_all_killers=true
 
 Killed mutants then take longer, since every covering test runs. Killing tests are stored per mutant in
-``mutants/killers/``, and are not recorded for a mutant that timed out or crashed. ``mutmut show <mutant>`` prints the
-killing tests.
+``mutants/killers/``, and are not recorded for a mutant that timed out or crashed. ``mutmut show <mutant>`` and
+``mutmut browse --show-killed`` show the killing tests. Mutants that already have a result are not tested again, so for them
+you still see only the first failing test until you retest them.
 
 
 Enable debug output (increase verbosity)

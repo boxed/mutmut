@@ -12,6 +12,7 @@ from rich.text import Text
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.diff_apply import apply_mutant
 from mutmut.mutation.diff_apply import get_diff_for_mutant
+from mutmut.runners.harness import describe_killers
 from mutmut.stats import Stat
 from mutmut.stats import collect_stat
 from mutmut.stats import emoji_by_status
@@ -154,6 +155,9 @@ def run_result_browser(*, show_killed: bool) -> None:
                 match status:
                     case "killed":
                         description = f"Killed ({exit_code=}): Mutant caused a test to fail 🎉"
+                        first_failure = source_file_mutation_data.first_failing_test_by_key.get(mutant_name)
+                        if killers := describe_killers(mutant_name, first_failure, limit=5):
+                            description += f"\n {killers}"
                     case "survived":
                         description = f"Survived ({exit_code=}): No test detected this mutant. {view_tests_description}"
                     case "skipped":
@@ -199,7 +203,8 @@ def run_result_browser(*, show_killed: bool) -> None:
                     description += (
                         f"\n Shadowed by {self.shadowed_by_key[mutant_name]}, which removes this code and survived."
                     )
-                description_view.update(f"\n {description}\n")
+                # Text, not str: brackets in a test ID or a type error are not console markup
+                description_view.update(Text(f"\n {description}\n"))
 
                 diff_view: Static = self.query_one("#diff_view")  # type: ignore[assignment]
                 diff_view.update("<loading code diff...>")

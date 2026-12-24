@@ -4,6 +4,8 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Say which test killed a mutant: ``mutmut show <mutant>`` and ``mutmut browse`` name the first test that failed, without ``record_all_killers`` too. Results of earlier runs say it once the mutant is tested again. ``browse`` also lists the tests recorded with ``record_all_killers`` (`#444`)
+* Fix ``mutmut browse`` reading brackets in a type checker error, such as ``list[str]``, as console markup and dropping them
 * Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
 * Faster ``mutmut run`` for source files with many mutants: mutmut writes the results of a file after each of its mutants, which now takes about a quarter of the time. The ``.meta`` files in the mutants directory are no longer indented
 * Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
