@@ -46,6 +46,7 @@ Unreleased
 * Explain how to use ``only_mutate`` when the stats run fails and ``source_paths`` names a single file inside a package, whose other modules are then not copied (`#723`)
 * Fix ``mutate_only_covered_lines`` leaving out mutants on lines that only run in a child process that a test forks, such as a ``multiprocessing.Process``. The workers of a ``multiprocessing.Pool`` count only after ``close()`` and ``join()``, since leaving its ``with`` block terminates them (`#730`)
 * Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
+* Document that Hypothesis tests in a class do not work with ``process_isolation = "fork"``, and what to do
 * Document how to use mutmut with Django (`#456`, `#503`, `#504`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
 * Fix ``mutmut run`` stopping with ``SyntaxError: 'break', 'continue' and 'return' cannot appear in an except* block`` when a function has a loop with ``break`` inside ``except*``. ``break`` is no longer mutated to ``return`` there, nor in a loop in the body of a class defined inside a function

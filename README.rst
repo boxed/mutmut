@@ -886,6 +886,21 @@ Use ``mutmut.is_mutmut_generated_name`` to skip them:
     ]
 
 
+Hypothesis
+----------
+
+With ``process_isolation = "fork"``, the default on Linux and macOS, a ``@given``
+test that is a method of a class does not work. Mutmut runs a test several times in
+the same process, pytest creates a new instance of the class each time, and
+Hypothesis fails the test for that with ``called from multiple different executors``.
+The clean test run fails, and from the next ``mutmut run`` on every mutant of the code
+the test covers is reported as killed.
+
+Make the test a function outside the class, or use ``process_isolation = "forkserver"``
+(see `Process isolation`_). When you switch to ``forkserver``, delete the ``mutants/``
+directory once to get rid of the wrong results.
+
+
 Django
 ------
 
