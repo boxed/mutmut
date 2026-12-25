@@ -49,9 +49,10 @@ def build_mutants_dict_and_name(
         # not ``Class.name``: a metaclass can refuse to give out names it does not know
         return f"_mutmut_get_class_attribute({class_name}, {name!r})"
 
-    lines = [f"{mutants_dict_name}['_mutmut_orig'] = {create_reference(mangled_name + '_orig')}"]
-    for mutant_name in mutants:
-        lines.append(f"{mutants_dict_name}['{mutant_name}'] = {create_reference(mutant_name)}")
+    lines = [f"{mutants_dict_name}['{mutant_name}'] = {create_reference(mutant_name)}" for mutant_name in mutants]
+    # The original comes last: the trampoline takes it as the sign that the dict is complete, and
+    # from then on keeps the function it finds for the active mutant.
+    lines.append(f"{mutants_dict_name}['_mutmut_orig'] = {create_reference(mangled_name + '_orig')}")
 
     return _mark_generated("\n".join(lines))
 
