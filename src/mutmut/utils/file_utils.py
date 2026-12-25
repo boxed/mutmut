@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.mutation.data import SourceFileMutationData
 
 
 @contextmanager
@@ -69,6 +70,8 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
     ``mutate_only_covered_lines`` measures coverage on, with lines that are not those of the
     source. A Python file as old as its source may also be mutated code, written in the same
     tick of a coarse file system clock, so it is copied again as well.
+
+    A file whose mutants are not complete is copied again too, so that it is mutated again.
     """
     if not target_path.exists():
         return False
@@ -79,7 +82,24 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
         return False
     if source_mtime == target_mtime:
         return source_path.suffix != ".py"
-    return source_mtime < target_mtime
+    if source_mtime > target_mtime:
+        return False
+    return not config().should_mutate(source_path) or _mutants_are_complete(source_path, target_mtime)
+
+
+def _mutants_are_complete(source_path: Path, mutants_mtime: float) -> bool:
+    """Whether the results, which are saved after the mutants, are there and not older.
+
+    Otherwise an earlier run may have been stopped while it wrote one of the two files. This runs
+    for every source file, so it reads only the end of the results: a JSON object that was cut off
+    does not end with a brace, except by a rare coincidence.
+    """
+    try:
+        with open(SourceFileMutationData(path=source_path).meta_path, "rb") as f:
+            f.seek(-1, os.SEEK_END)  # an OSError if the file is empty
+            return f.read() == b"}" and os.fstat(f.fileno()).st_mtime >= mutants_mtime
+    except OSError:
+        return False
 
 
 def copy_src_dir(*, copy_python_files_again: bool = False) -> None:

@@ -338,9 +338,9 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
     data.removed_span_by_key = {
         get_mutant_name(filename, name): span for name, span in mutated_file.removed_span_by_mutant_name.items()
     }
-    data.save()
-
     MutantLineSpans(path=filename, span_by_function_name=mutated_file.line_span_by_function_name).save()
+    # Save this last, it marks the mutants of the file as complete.
+    data.save()
 
     current_hashes_qualified = {get_mutant_name(filename, func): h for func, h in hash_by_function_name.items()}
     changed_functions_qualified = {get_mutant_name(filename, func) for func in changed}

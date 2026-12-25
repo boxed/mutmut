@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import mutmut.utils.file_utils
+from mutmut.mutation.data import SourceFileMutationData
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
 
@@ -13,7 +14,9 @@ from mutmut.utils.file_utils import copy_src_dir
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cfg = SimpleNamespace(also_copy=[Path("tests/")], source_paths=[Path("src")])
+    cfg = SimpleNamespace(
+        also_copy=[Path("tests/")], source_paths=[Path("src")], should_mutate=lambda path: path.suffix == ".py"
+    )
     monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_a.py").write_text("def test_a(): pass\n")
@@ -121,7 +124,9 @@ def test_copy_newer_than_its_source_is_kept(project):
     Path("src/data.json").write_text("[1]")
     copy_src_dir()
     Path("mutants/src/mod.py").write_text("mutated code of x = 1\n")
+    SourceFileMutationData(path="src/mod.py").save()
     set_mtime("mutants/src/mod.py", 10)
+    set_mtime("mutants/src/mod.py.meta", 10)
     Path("mutants/src/data.json").write_text("written by a test")
 
     copy_src_dir()
