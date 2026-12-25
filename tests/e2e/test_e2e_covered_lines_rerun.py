@@ -113,3 +113,23 @@ def test_rerun_after_a_change_of_disable_mutation_types_gives_the_mutants_of_a_r
 
     assert from_scratch.keys() == {"covered_pkg.thing.x_helper__mutmut_1"}
     assert rerun == from_scratch
+
+
+def test_verify_source_contents_refreshes_the_copy_before_measuring_coverage(tmp_path: Path):
+    project = make_project(tmp_path)
+    (project / "pyproject.toml").write_text(
+        PYPROJECT.replace("[tool.mutmut]", "[tool.mutmut]\nverify_source_contents = true")
+    )
+    source = project / "covered_pkg" / "thing.py"
+    before = source.stat()
+    assert run_mutmut(project).keys() == {"covered_pkg.thing.x_helper__mutmut_1"}
+
+    source.write_text(SOURCE.replace("a - b", "a - 2"))
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    (project / "tests" / "test_thing.py").write_text(TEST_OF_BOTH)
+    rerun = run_mutmut(project)
+
+    shutil.rmtree(project / "mutants")
+    from_scratch = run_mutmut(project)
+    assert any("x_other" in key for key in from_scratch)
+    assert rerun == from_scratch

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.mutation.data import MutantLineSpans
 
 
 @contextmanager
@@ -79,6 +80,13 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
         return False
     if source_mtime == target_mtime:
         return source_path.suffix != ".py"
+    if source_mtime < target_mtime and config().verify_source_contents and source_path.suffix == ".py":
+        # Check before coverage runs. A missing digest (including the first opt-in)
+        # means we cannot establish which source produced the generated file.
+        index = MutantLineSpans.load(source_path)
+        if index is None or index.source_digest is None or target_mtime > index.index_path.stat().st_mtime:
+            return False
+        return index.source_digest == index.digest(source_path.read_text(encoding="utf-8"))
     return source_mtime < target_mtime
 
 
@@ -101,6 +109,10 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
             shutil.copytree(source_path, target_path, copy_function=_copy_file)
         else:
             target_path.parent.mkdir(exist_ok=True, parents=True)
+            # A plain copy has no generated spans or source digest. Invalidate the
+            # index first, even with verification off, in case generation is interrupted.
+            if source_path.suffix == ".py" and target_path.parent.resolve().is_relative_to(mutants_dir.resolve()):
+                target_path.with_suffix(".py.spans").unlink(missing_ok=True)
             # copy mtime, so we later know that when source_mtime == target_mtime, the file is not (yet) mutated.
             _copy_file(source_path, target_path)
 

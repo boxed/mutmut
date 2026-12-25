@@ -13,7 +13,7 @@ from mutmut.utils.file_utils import copy_src_dir
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cfg = SimpleNamespace(also_copy=[Path("tests/")], source_paths=[Path("src")])
+    cfg = SimpleNamespace(also_copy=[Path("tests/")], source_paths=[Path("src")], verify_source_contents=False)
     monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_a.py").write_text("def test_a(): pass\n")
