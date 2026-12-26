@@ -89,3 +89,108 @@ def test_stats_include_calls_before_child_exit(tmp_path: Path, stats_args: str) 
         "age.x_fork_in_function__mutmut_2": 1,
         "age.x_fork_in_function__mutmut_3": 1,
     }
+
+
+CHILD_CLOSES_INHERITED_FILES = """\
+import os
+from age import adult
+
+
+def test_child(tmp_path):
+    output = tmp_path / "output.txt"
+    pid = os.fork()
+    if not pid:
+        status = 1
+        try:
+            os.closerange(3, 256)
+            # Like a daemon, the child gets the descriptors it closed for files of its own.
+            files = [os.open(output, os.O_CREAT | os.O_WRONLY | os.O_APPEND) for _ in range(40)]
+            if adult(18):
+                os.write(files[0], b"data")
+                status = 0
+        finally:
+            os._exit(status)
+    assert os.waitpid(pid, 0)[1] == 0
+    assert output.read_text() == "data"
+"""
+
+CHILD_MOCKS_OS_WRITE = """\
+import os
+from unittest import mock
+from age import adult
+
+
+def test_child():
+    pid = os.fork()
+    if not pid:
+        status = 1
+        try:
+            with mock.patch("os.write", side_effect=OSError):
+                status = 0 if adult(18) else 1
+        finally:
+            os._exit(status)
+    assert os.waitpid(pid, 0)[1] == 0
+"""
+
+
+def _run_mutmut(project: Path) -> dict[str, int]:
+    result = subprocess.run(
+        [sys.executable, "-m", "mutmut", "run", "--max-children", "1"],
+        cwd=project,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    exit_codes: dict[str, int] = json.loads((project / "mutants" / "src" / "age.py.meta").read_text())[
+        "exit_code_by_key"
+    ]
+    return exit_codes
+
+
+def _make_project(project: Path, tests: str, config: str = "") -> None:
+    (project / "src").mkdir()
+    (project / "tests").mkdir()
+    (project / "pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config}')
+    (project / "src" / "age.py").write_text("def adult(age):\n    return age >= 18\n")
+    (project / "tests" / "test_age.py").write_text(tests)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+@pytest.mark.parametrize(
+    "tests", [CHILD_CLOSES_INHERITED_FILES, CHILD_MOCKS_OS_WRITE], ids=["closes inherited files", "mocks os.write"]
+)
+def test_recording_hits_does_not_disturb_the_child(tmp_path: Path, tests: str) -> None:
+    _make_project(tmp_path, tests)
+
+    assert _run_mutmut(tmp_path) == {"age.x_adult__mutmut_1": 1, "age.x_adult__mutmut_2": 1}
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_changed_helper_that_only_a_child_calls_retests_the_mutants(tmp_path: Path) -> None:
+    """The helper is outside `only_mutate`, so it is copied and has no trampoline to record the call."""
+    _make_project(
+        tmp_path,
+        "import os\n"
+        "from age import adult\n"
+        "from helper import limit\n\n"
+        "def test_child():\n"
+        "    pid = os.fork()\n"
+        "    if not pid:\n"
+        "        status = 1\n"
+        "        try:\n"
+        "            status = 0 if adult(limit()) else 1\n"
+        "        finally:\n"
+        "            os._exit(status)\n"
+        "    assert os.waitpid(pid, 0)[1] == 0\n",
+        'only_mutate = ["src/age.py"]\n',
+    )
+    helper = tmp_path / "src" / "helper.py"
+    helper.write_text("def limit():\n    return 18\n")
+    assert set(_run_mutmut(tmp_path).values()) == {1}
+
+    # Another size, so that Python cannot reuse the bytecode when both edits are in the same second.
+    helper.write_text("def limit():\n    return 1000\n")
+
+    assert set(_run_mutmut(tmp_path).values()) == {0}
