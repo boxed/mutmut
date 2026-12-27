@@ -794,6 +794,22 @@ and the mutants of every function that shares a test with a changed or
 deleted function, since that test can now pass or fail differently.
 Those tests are also run again to record which functions they reach now,
 so a function that a changed function newly calls gets its tests.
+
+Mutmut hashes every Python source file to find those that changed, so an edit
+is also found if a tool set the old modification time of the file again. In a
+project where reading all source files is slow, for example on a network drive,
+this option makes mutmut read only the files whose status change time
+(``ctime``), modification time, size or inode changed:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    check_only_ctime = true  # default: false
+
+This relies on the file system updating the ``ctime`` on every change. It has
+no effect on Windows, which has no such time.
+
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.

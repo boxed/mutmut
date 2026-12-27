@@ -299,6 +299,7 @@ def _load_config() -> Config:
         cache_invalidation_exclude=s("cache_invalidation_exclude", []),
         on_dependency_change=s("on_dependency_change", "warn"),
         use_git_change_detection=s("use_git_change_detection", True),
+        check_only_ctime=s("check_only_ctime", False),
         process_isolation=process_isolation,
         forkserver_warmup=forkserver_warmup,
         max_forkserver_restarts=s("max_forkserver_restarts", 3),
@@ -356,6 +357,8 @@ class Config:
     # Only the stats run gets these, for running it under pytest-xdist; selecting tests is
     # pytest_add_cli_args_test_selection's job, so these stay out of the fingerprint.
     pytest_add_cli_args_stats_run: list[str] = field(default_factory=list)
+    # Only how changed source files are found, so it stays out of the fingerprint.
+    check_only_ctime: bool = False
 
     def config_fingerprint(self) -> dict[str, str]:
         """Hash the config fields that can change cached mutant *results*, grouped so the

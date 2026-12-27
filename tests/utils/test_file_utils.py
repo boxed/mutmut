@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
+import mutmut.mutation.source_index
 import mutmut.utils.file_utils
+from mutmut.mutation.source_index import SourceIndex
+from mutmut.mutation.source_index import SourceVersion
+from mutmut.mutation.source_index import digest_of_source
+from mutmut.mutation.source_index import stat_of_source
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
 
@@ -13,8 +18,9 @@ from mutmut.utils.file_utils import copy_src_dir
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cfg = SimpleNamespace(also_copy=[Path("tests/")], source_paths=[Path("src")])
+    cfg = SimpleNamespace(also_copy=[Path("tests/")], source_paths=[Path("src")], check_only_ctime=False)
     monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
+    monkeypatch.setattr(mutmut.mutation.source_index, "config", lambda: cfg)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_a.py").write_text("def test_a(): pass\n")
     (tmp_path / "tests" / "test_b.py").write_text("def test_b(): pass\n")
@@ -122,6 +128,10 @@ def test_copy_newer_than_its_source_is_kept(project):
     copy_src_dir()
     Path("mutants/src/mod.py").write_text("mutated code of x = 1\n")
     set_mtime("mutants/src/mod.py", 10)
+    source = Path("src/mod.py")
+    index = SourceIndex.load()
+    index.set(source, SourceVersion(digest_of_source(source.read_bytes()), stat_of_source(source)))
+    index.save()
     Path("mutants/src/data.json").write_text("written by a test")
 
     copy_src_dir()
@@ -211,8 +221,9 @@ def test_copy_outside_mutants_dir_is_not_pruned(tmp_path, monkeypatch):
     own_file = project_dir / "shared" / "own.py"
     own_file.write_text("y = 2\n")
     monkeypatch.chdir(project_dir)
-    cfg = SimpleNamespace(also_copy=[Path("../shared")], source_paths=[Path("src")])
+    cfg = SimpleNamespace(also_copy=[Path("../shared")], source_paths=[Path("src")], check_only_ctime=False)
     monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
+    monkeypatch.setattr(mutmut.mutation.source_index, "config", lambda: cfg)
     monkeypatch.setattr(mutmut.utils.file_utils, "get_mutants_dir", lambda: Path("mutants"))
 
     copy_also_copy_files()
