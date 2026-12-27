@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import traceback
+import warnings
 from abc import ABC
 from abc import abstractmethod
 from collections.abc import Callable
@@ -68,6 +69,13 @@ T = TypeVar("T")
 _TIMEOUT_EXIT_CODE = 36
 # Windows reports a crashed process as an NTSTATUS error code, all of which are at least this.
 _FIRST_NTSTATUS_ERROR = 0xC0000000
+
+# A mutant that a warm worker has not killed by then goes to a new process. That is about what
+# starting the process takes, so a mutant that slow tests reach costs little more than without warm workers.
+_SECONDS_IN_WARM_WORKER = 1.0
+
+# How long a warm worker without work gets to finish pytest's session before it is killed.
+_SECONDS_TO_END = 10.0
 
 
 def _captured_output() -> str:
@@ -1173,17 +1181,20 @@ class SpawnRunner(MutantRunner):
                 pid = self._exited_pids.get(timeout=1.0)
             except Empty:
                 continue
-            job = self._running.pop(pid)
-            if self._accepting_work:
-                self._idle.append(self._start_worker())
+            return self._result_of_exited(pid)
 
-            exit_code = job.process.returncode
-            if job.timed_out:
-                exit_code = _TIMEOUT_EXIT_CODE
-            elif exit_code >= _FIRST_NTSTATUS_ERROR:
-                exit_code = -11  # Reported as "segfault", like a SIGSEGV death on POSIX.
-            duration = (datetime.now() - job.start_time).total_seconds()
-            return MutantResult(mutant_name=job.mutant_name, exit_code=exit_code, duration=duration)
+    def _result_of_exited(self, pid: int) -> MutantResult:
+        job = self._running.pop(pid)
+        if self._accepting_work:
+            self._idle.append(self._start_worker())
+
+        exit_code = job.process.returncode
+        if job.timed_out:
+            exit_code = _TIMEOUT_EXIT_CODE
+        elif exit_code >= _FIRST_NTSTATUS_ERROR:
+            exit_code = -11  # Reported as "segfault", like a SIGSEGV death on POSIX.
+        duration = (datetime.now() - job.start_time).total_seconds()
+        return MutantResult(mutant_name=job.mutant_name, exit_code=exit_code, duration=duration)
 
     def pending_count(self) -> int:
         return len(self._running) + len(self._no_tests_results)
@@ -1224,6 +1235,256 @@ class SpawnRunner(MutantRunner):
         return self.test_runner.list_all_tests()
 
 
+@dataclass
+class _WarmJob:
+    mutant_name: str
+    tests: list[str]
+    cpu_time_limit: int
+    estimated_time: float
+    start_time: datetime
+
+
+@dataclass
+class _WarmWorker:
+    process: subprocess.Popen[str]
+    job: _WarmJob | None = None
+    job_seconds: float = 0.0
+    deadline: float = 0.0
+    is_ready: bool = False
+    mutants_tested: int = 0
+
+
+class WarmSpawnRunner(SpawnRunner):
+    """SpawnRunner that first shows each mutant to a warm worker, which tests many mutants.
+
+    A warm worker (``warm_worker``) has pytest imported and the tests collected. Its mutants
+    share a process, so it is only believed when it proves a kill. SpawnRunner tests every
+    other mutant in a new process.
+    """
+
+    def __init__(
+        self, *, max_workers: int, test_runner: TestRunner, mutants_per_worker: int, debug: bool = False
+    ) -> None:
+        super().__init__(max_workers=max_workers, test_runner=test_runner, debug=debug)
+        self.mutants_per_worker = mutants_per_worker
+        self._warm: dict[int, _WarmWorker] = {}
+        self._ending: list[subprocess.Popen[str]] = []
+        # A process with a message of that warm worker, or with None when it has ended. Not its
+        # pid, which the OS may have given to a new worker by the time the event is handled.
+        self._events: Queue[tuple[subprocess.Popen[str], dict[str, bool] | None]] = Queue()
+        self._kills = 0
+        self._lost_workers = 0
+        self._refused: set[str] = set()
+        self._missed_kills = 0
+
+    def _warm_workers_pay_off(self) -> bool:
+        """False once too many died or hung, or hardly any mutant that is killed is killed by them."""
+        # A new one has to collect all tests again. A missed kill only costs the time of a few tests.
+        too_many_lost = self._lost_workers > self._kills // 10 + self.max_workers
+        too_many_missed = self._missed_kills > 10 * (self._kills + self.max_workers)
+        return not (too_many_lost or too_many_missed)
+
+    def _warn_if_they_do_not(self) -> None:
+        if not self._warm_workers_pay_off():
+            warnings.warn(
+                "spawn_mutants_per_worker does not work for these tests (debug = true shows their output)."
+                " Using a new process per mutant."
+            )
+
+    def _start_warm_worker(self) -> _WarmWorker:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "mutmut.workers.warm_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None if self.debug else subprocess.DEVNULL,
+            encoding="utf-8",
+        )
+        Thread(target=self._read_messages, args=(process,), daemon=True).start()
+        worker = self._warm[process.pid] = _WarmWorker(process)
+        return worker
+
+    def _read_messages(self, process: subprocess.Popen[str]) -> None:
+        assert process.stdout is not None
+        with process.stdout:
+            try:
+                for line in process.stdout:
+                    self._events.put((process, json.loads(line)))
+            except ValueError:  # Something else wrote there, such as a sitecustomize module.
+                process.kill()
+        self._report_exit(process)
+
+    def _report_exit(self, process: subprocess.Popen[str]) -> None:
+        process.wait()
+        self._events.put((process, None))
+
+    @staticmethod
+    def _send_warm_job(process: subprocess.Popen[str], line: str) -> None:
+        assert process.stdin is not None
+        try:
+            process.stdin.write(line)
+            process.stdin.flush()
+        except (OSError, ValueError):
+            pass  # The worker died or was killed, which _read_messages reports.
+
+    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
+        quick_tests, seconds = self._quick_tests(tests)
+        if not quick_tests or not self._warm_workers_pay_off():
+            super().submit(mutant_name, tests, cpu_time_limit, estimated_time)
+            return
+        worker = next((w for w in self._warm.values() if w.job is None), None) or self._start_warm_worker()
+        worker.job = _WarmJob(mutant_name, tests, cpu_time_limit, estimated_time, start_time=datetime.now())
+        worker.job_seconds = seconds
+        self._set_deadline(worker)
+        job = {
+            "mutant_name": mutant_name,
+            "tests": quick_tests,
+            "seconds": _SECONDS_IN_WARM_WORKER,
+            # Tight, since a mutant that hangs is tested again with the real time limit.
+            "seconds_per_call": 2 + 5 * seconds,
+        }
+        line = json.dumps(job) + "\n"
+        # In a thread for the same reason as in SpawnRunner.submit().
+        Thread(target=self._send_warm_job, args=(worker.process, line), daemon=True).start()
+
+    @staticmethod
+    def _quick_tests(tests: list[str]) -> tuple[list[str], float]:
+        """The fastest tests, as many as a warm worker has time for, and how long they take."""
+        quick_tests: list[str] = []
+        seconds = 0.0
+        for test in sorted(tests, key=lambda test_name: state().duration_by_test[test_name]):
+            if seconds + state().duration_by_test[test] > _SECONDS_IN_WARM_WORKER:
+                break
+            seconds += state().duration_by_test[test]
+            quick_tests.append(test)
+        return quick_tests, seconds
+
+    def _set_deadline(self, worker: _WarmWorker) -> None:
+        cfg = config()
+        # A ready worker runs the tests up to three times. Before that it collects all tests, which may take long.
+        seconds = 3 * worker.job_seconds if worker.is_ready else sum(state().duration_by_test.values())
+        worker.deadline = time.monotonic() + (seconds + cfg.timeout_constant) * cfg.timeout_multiplier
+
+    def _busy(self) -> int:
+        return len(self._running) + sum(worker.job is not None for worker in self._warm.values())
+
+    def has_capacity(self) -> bool:
+        return self._busy() < self.max_workers
+
+    def pending_count(self) -> int:
+        return self._busy() + len(self._no_tests_results)
+
+    def _test_in_new_process(self, job: _WarmJob) -> None:
+        super().submit(job.mutant_name, job.tests, job.cpu_time_limit, job.estimated_time)
+        # The time in the warm worker counts too.
+        next(reversed(self._running.values())).start_time = job.start_time
+
+    def _lose(self, worker: _WarmWorker) -> None:
+        """Go on without a warm worker that died or hangs."""
+        del self._warm[worker.process.pid]
+        worker.process.kill()
+        self._close_stdin(worker.process)
+        if worker.job is None:
+            return
+        self._lost_workers += 1
+        self._test_in_new_process(worker.job)
+        self._warn_if_they_do_not()
+
+    def _dismiss(self, worker: _WarmWorker) -> None:
+        """Let an idle warm worker end by itself, so that it removes its temporary files."""
+        del self._warm[worker.process.pid]
+        self._close_stdin(worker.process)
+        self._ending = [process for process in self._ending if process.poll() is None]
+        if len(self._ending) >= self.max_workers:
+            self._ending.pop(0).kill()  # It hangs.
+        self._ending.append(worker.process)
+
+    @staticmethod
+    def _close_stdin(process: subprocess.Popen[str]) -> None:
+        def close() -> None:
+            assert process.stdin is not None
+            try:
+                process.stdin.close()
+            except OSError:
+                pass  # The process has died, with a job that it did not read.
+
+        # Closing waits for a write that is still blocked, as long as a process the tests started holds the pipe.
+        Thread(target=close, daemon=True).start()
+
+    def wait_for_result(self, timeout: float | None = None) -> MutantResult:
+        if self._no_tests_results:
+            return self._no_tests_results.pop(0)
+        if not self._busy():
+            raise ChildProcessError("No mutant is being tested")
+
+        while True:
+            self._kill_timed_out_workers()
+            for worker in list(self._warm.values()):
+                if worker.job is not None and worker.deadline <= time.monotonic():
+                    self._lose(worker)
+            try:
+                process, message = self._events.get(timeout=1.0)
+            except Empty:
+                continue
+            job = self._running.get(process.pid)
+            if job is not None and job.process is process:
+                result = self._result_of_exited(process.pid)
+                if result.mutant_name in self._refused:
+                    self._refused.remove(result.mutant_name)
+                    self._missed_kills += result.exit_code == 1
+                    self._warn_if_they_do_not()
+                return result
+            worker_or_none = self._warm.get(process.pid)
+            if worker_or_none is not None and worker_or_none.process is process:
+                killed = self._handle_message(worker_or_none, message)
+                if killed is not None:
+                    return killed
+
+    def _handle_message(self, worker: _WarmWorker, message: dict[str, bool] | None) -> MutantResult | None:
+        if message is None:
+            self._lose(worker)
+            return None
+        if "ready" in message:
+            worker.is_ready = True
+            self._set_deadline(worker)
+            return None
+        job, worker.job = worker.job, None
+        assert job is not None
+        worker.mutants_tested += 1
+        if worker.mutants_tested >= self.mutants_per_worker:
+            self._dismiss(worker)
+        if not message["killed"]:
+            self._refused.add(job.mutant_name)
+            self._test_in_new_process(job)
+            return None
+        self._kills += 1
+        duration = (datetime.now() - job.start_time).total_seconds()
+        return MutantResult(mutant_name=job.mutant_name, exit_code=1, duration=duration)
+
+    def stop_all_workers(self) -> None:
+        super().stop_all_workers()
+        for process in self._ending:
+            process.kill()
+        for worker in self._warm.values():
+            worker.process.kill()
+            self._close_stdin(worker.process)
+        self._warm.clear()
+
+    def shutdown(self) -> None:
+        self._accepting_work = False
+        while self._busy():
+            self.wait_for_result()
+        self._stop_idle_workers()
+        for worker in list(self._warm.values()):
+            self._dismiss(worker)
+        deadline = time.monotonic() + _SECONDS_TO_END
+        for process in self._ending:
+            try:
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
 def get_mutant_runner(max_workers: int = 1) -> MutantRunner:
     """Create a MutantRunner based on the configured ``process_isolation``.
 
@@ -1246,6 +1507,14 @@ def get_mutant_runner(max_workers: int = 1) -> MutantRunner:
         )
 
     if config().process_isolation == ProcessIsolation.SPAWN:
+        # A warm worker stops at the first test that fails, so it cannot record all killers.
+        if config().spawn_mutants_per_worker > 1 and not config().record_all_killers:
+            return WarmSpawnRunner(
+                max_workers=max_workers,
+                test_runner=PytestRunner(),
+                mutants_per_worker=config().spawn_mutants_per_worker,
+                debug=config().debug,
+            )
         return SpawnRunner(max_workers=max_workers, test_runner=PytestRunner(), debug=config().debug)
 
     pytest_runner = PytestRunner()

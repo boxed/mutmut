@@ -221,6 +221,14 @@ do_not_mutate = ["**/migrations/*"]
         assert reader("source_paths", []) == ["src", "lib"]
         assert reader("do_not_mutate", []) == ["**/migrations/*"]
 
+    def test_wraps_bare_string_for_list_option(self, in_tmp_dir: Path):
+        (in_tmp_dir / "pyproject.toml").write_text("""
+[tool.mutmut]
+source_paths = "src"
+""")
+        reader = _config_reader()
+        assert reader("source_paths", []) == ["src"]
+
     def test_returns_default_for_missing_key(self, in_tmp_dir: Path):
         (in_tmp_dir / "pyproject.toml").write_text("""
 [tool.mutmut]
@@ -419,6 +427,13 @@ timeout_constant = 0.5
         assert config.do_not_mutate_node_patterns == []
         assert config.track_dependencies is True
         assert config.dependency_tracking_depth == -1
+
+    @pytest.mark.parametrize("value", ["0", "true", '"many"'])
+    def test_rejects_invalid_spawn_mutants_per_worker(self, in_tmp_dir: Path, value: str):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(f"[tool.mutmut]\nspawn_mutants_per_worker = {value}\n")
+        with pytest.raises(ValueError, match="Invalid spawn_mutants_per_worker value"):
+            _load_config()
 
     def test_rejects_unknown_mutation_type(self, in_tmp_dir: Path):
         (in_tmp_dir / "pyproject.toml").write_text("""
