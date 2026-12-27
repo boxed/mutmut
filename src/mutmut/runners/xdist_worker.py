@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from mutmut import configuration
+from mutmut import fork_stats
 from mutmut.fork_stats import collect_fork_hits
 from mutmut.fork_stats import merge_fork_hits
 from mutmut.mutation.file_mutation import compute_function_hashes
@@ -79,6 +80,8 @@ class CopiedFunctionStats:
             lines = owners.get(code.co_filename)
             if lines and (key := lines.get(code.co_firstlineno)):
                 state()._stats.add(key)
+                if fork_stats.child is not None:
+                    fork_stats.child.record(key, None)
                 return None
             return monitoring.DISABLE if monitoring else None
 
