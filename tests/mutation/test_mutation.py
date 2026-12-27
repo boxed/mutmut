@@ -481,6 +481,30 @@ match x:
 
 
 @pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        ("0: a, 1: b", ["0: a, 2: b"]),
+        ("-1: a, -2: b", ["-1: a, -3: b"]),
+        ("'id': a, 'ID': b", ["'XXidXX': a, 'ID': b", "'id': a, 'XXIDXX': b"]),
+        ("True: a, False: b", []),
+        ("0: a, 2: b", ["1: a, 2: b", "0: a, 3: b"]),
+    ],
+)
+def test_match_case_does_not_duplicate_a_mapping_key(keys, expected):
+    # `ast.parse` accepts these, only compiling the module finds the error.
+    source = f"""
+match x:
+    case {{{keys}}}:
+        pass""".strip()
+
+    mutants = mutants_for_source(source)
+
+    for mutant in mutants:
+        compile(mutant, "<mutant>", "exec")
+    assert mutants == [source.replace(keys, mutated_keys) for mutated_keys in expected]
+
+
+@pytest.mark.parametrize(
     "source",
     [
         pytest.param(
