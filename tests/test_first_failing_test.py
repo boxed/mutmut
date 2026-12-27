@@ -87,9 +87,13 @@ def _run_again(monkeypatch, name, test_file, old, new):
     _run([name], None)
 
 
-@pytest.mark.parametrize("process_isolation", ["fork", "forkserver", "spawn"])
-def test_show_names_the_first_failing_test(tmp_path, monkeypatch, process_isolation):
+@pytest.mark.parametrize(
+    ("process_isolation", "mutants_per_worker"), [("fork", 1), ("forkserver", 1), ("spawn", 1), ("spawn", 2)]
+)
+def test_show_names_the_first_failing_test(tmp_path, monkeypatch, process_isolation, mutants_per_worker):
     name, test_file, killer = _add_project(tmp_path, monkeypatch, process_isolation=process_isolation)
+    with (tmp_path / "pyproject.toml").open("a") as settings:
+        settings.write(f"spawn_mutants_per_worker = {mutants_per_worker}\n")
 
     _run([name], None)
 

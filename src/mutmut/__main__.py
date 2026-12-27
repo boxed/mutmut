@@ -1436,7 +1436,7 @@ def _register_mutant_result(
     )
     mutation_data.exit_code_by_key[result.mutant_name] = result.exit_code
     mutation_data.durations_by_key[result.mutant_name] = result.duration
-    first_failure = take_first_failure(result.mutant_name)
+    first_failure = result.first_failing_test or take_first_failure(result.mutant_name)
     if first_failure and status_by_exit_code[result.exit_code] == "killed":
         mutation_data.first_failing_test_by_key[result.mutant_name] = first_failure
     else:

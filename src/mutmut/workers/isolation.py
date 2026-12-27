@@ -349,6 +349,7 @@ class MutantResult:
     mutant_name: str
     exit_code: int
     duration: float
+    first_failing_test: str | None = None  # Warm workers can send the test with the verdict.
 
 
 class RunningWorker(NamedTuple):
@@ -1271,7 +1272,7 @@ class WarmSpawnRunner(SpawnRunner):
         self._ending: list[subprocess.Popen[str]] = []
         # A process with a message of that warm worker, or with None when it has ended. Not its
         # pid, which the OS may have given to a new worker by the time the event is handled.
-        self._events: Queue[tuple[subprocess.Popen[str], dict[str, bool] | None]] = Queue()
+        self._events: Queue[tuple[subprocess.Popen[str], dict[str, bool | str | None] | None]] = Queue()
         self._kills = 0
         self._lost_workers = 0
         self._refused: set[str] = set()
@@ -1439,7 +1440,7 @@ class WarmSpawnRunner(SpawnRunner):
                 if killed is not None:
                     return killed
 
-    def _handle_message(self, worker: _WarmWorker, message: dict[str, bool] | None) -> MutantResult | None:
+    def _handle_message(self, worker: _WarmWorker, message: dict[str, bool | str | None] | None) -> MutantResult | None:
         if message is None:
             self._lose(worker)
             return None
@@ -1452,13 +1453,14 @@ class WarmSpawnRunner(SpawnRunner):
         worker.mutants_tested += 1
         if worker.mutants_tested >= self.mutants_per_worker:
             self._dismiss(worker)
-        if not message["killed"]:
+        killed_by = message["killed_by"]
+        if not isinstance(killed_by, str):
             self._refused.add(job.mutant_name)
             self._test_in_new_process(job)
             return None
         self._kills += 1
         duration = (datetime.now() - job.start_time).total_seconds()
-        return MutantResult(mutant_name=job.mutant_name, exit_code=1, duration=duration)
+        return MutantResult(mutant_name=job.mutant_name, exit_code=1, duration=duration, first_failing_test=killed_by)
 
     def stop_all_workers(self) -> None:
         super().stop_all_workers()
