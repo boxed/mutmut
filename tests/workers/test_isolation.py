@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,6 +30,7 @@ from mutmut.workers.isolation import ForkServerCrashError
 from mutmut.workers.isolation import ForkServerRunner
 from mutmut.workers.isolation import RunningWorker
 from mutmut.workers.isolation import SpawnRunner
+from mutmut.workers.isolation import WarmSpawnRunner
 from mutmut.workers.isolation import get_mutant_runner
 from mutmut.workers.isolation import recv_message
 from mutmut.workers.isolation import run_in_fork
@@ -570,6 +572,18 @@ class TestGetMutantRunner:
         assert isinstance(runner, SpawnRunner)
         assert runner.max_workers == 3
 
+    @pytest.mark.parametrize(
+        ("mutants_per_worker", "record_all_killers", "expected"),
+        [(1, False, SpawnRunner), (50, False, WarmSpawnRunner), (50, True, SpawnRunner)],
+    )
+    def test_uses_warm_workers_when_asked_and_possible(
+        self, in_project_dir, monkeypatch, mutants_per_worker, record_all_killers, expected
+    ):
+        monkeypatch.setattr(config(), "process_isolation", ProcessIsolation.SPAWN)
+        monkeypatch.setattr(config(), "spawn_mutants_per_worker", mutants_per_worker)
+        monkeypatch.setattr(config(), "record_all_killers", record_all_killers)
+        assert type(get_mutant_runner(3)) is expected
+
     def test_rejects_zero_workers(self, in_project_dir):
         with pytest.raises(ValueError, match="at least 1"):
             get_mutant_runner(0)
@@ -674,6 +688,302 @@ def test_crashes_the_interpreter():
         names = {runner.wait_for_result().mutant_name for _ in range(2)}
         assert names == {"mod.x_foo__mutmut_1", "mod.x_foo__mutmut_2"}
         assert runner.has_capacity()
+
+
+class TestWarmSpawnRunner:
+    """Runs real worker processes, whose tests look up which mutant is active instead of calling mutated code."""
+
+    TESTS = """
+import contextvars
+import os
+import sys
+import time
+
+import pytest
+
+level = contextvars.ContextVar("level", default=1)
+
+def is_active(number):
+    return os.environ["MUTANT_UNDER_TEST"] == f"mod.x_foo__mutmut_{number}"
+
+def test_passes():
+    pass
+
+def test_kills_1():
+    assert not is_active(1)
+
+def test_kills_2():
+    assert not is_active(2)
+
+def test_fails_with_and_without_a_mutant():
+    assert False
+
+def test_passes_once_per_process():
+    # Stands for state outside the project, which a warm worker cannot put back.
+    sys.runs = getattr(sys, "runs", 0) + 1
+    assert sys.runs == 1
+
+def test_hangs():
+    if is_active(1):
+        time.sleep(600)
+
+def test_exits():
+    if is_active(1):
+        os._exit(3)
+
+def test_is_slow():
+    time.sleep(1.1)
+
+def test_leaves_a_context_variable_behind():
+    if is_active(1):
+        level.set(2)
+
+def test_kills_2_if_the_context_variable_was_left_behind():
+    assert not (is_active(2) and level.get() == 2)
+
+@pytest.fixture(scope="module")
+def raises_at_the_end():
+    yield
+    assert not is_active(1)
+
+def test_with_a_fixture_that_raises_at_the_end(raises_at_the_end):
+    pass
+
+def test_is_skipped_without_a_mutant():
+    if not os.environ["MUTANT_UNDER_TEST"]:
+        pytest.skip()
+    assert is_active(2)
+
+@pytest.fixture
+def slow_fixture():
+    time.sleep(2.5)
+
+def test_kills_1_after_a_slow_fixture(slow_fixture):
+    assert not is_active(1)
+
+def test_kills_1_after_a_moment():
+    time.sleep(0.5)
+    assert not is_active(1)
+"""
+
+    @pytest.fixture
+    def make_runner(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "mutants" / "tests").mkdir(parents=True)
+        (tmp_path / "mutants" / "tests" / "test_sample.py").write_text(self.TESTS)
+        reset_config()
+        reset_state()
+        runners = []
+
+        def make(max_workers=1, mutants_per_worker=100):
+            runner = WarmSpawnRunner(
+                max_workers=max_workers, test_runner=object(), mutants_per_worker=mutants_per_worker
+            )
+            runner.started = {}
+            for kind, name in (("warm", "_start_warm_worker"), ("new", "_start_worker")):
+                runner.started[kind] = Mock(wraps=getattr(runner, name))
+                monkeypatch.setattr(runner, name, runner.started[kind])
+            runners.append(runner)
+            return runner
+
+        yield make
+        for runner in runners:
+            runner.stop_all_workers()
+            runner.shutdown()
+
+    @staticmethod
+    def _submit(runner, number, *test_names):
+        for i, test_name in enumerate(test_names):
+            state().duration_by_test[f"tests/test_sample.py::{test_name}"] = i / 1000  # They run in this order.
+        runner.submit(
+            f"mod.x_foo__mutmut_{number}",
+            [f"tests/test_sample.py::{test_name}" for test_name in test_names],
+            cpu_time_limit=1,
+            estimated_time=0.0,
+        )
+
+    def _exit_code(self, runner, number, *test_names):
+        self._submit(runner, number, *test_names)
+        result = runner.wait_for_result()
+        assert result.mutant_name == f"mod.x_foo__mutmut_{number}"
+        return result.exit_code
+
+    def test_one_worker_kills_many_mutants(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_passes", "test_kills_1") == 1
+        assert self._exit_code(runner, 2, "test_passes", "test_kills_2") == 1
+        assert (runner.started["warm"].call_count, runner.started["new"].call_count) == (1, 0)
+
+    def test_a_mutant_that_survives_is_tested_again_in_a_new_process(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_passes", "test_kills_2") == 0
+        assert runner.started["warm"].call_count == 1
+        assert runner.started["new"].call_count >= 1
+
+    def test_a_failure_that_the_mutant_does_not_decide_is_not_believed(self, make_runner):
+        """The first mutant uses up the one time that the test passes in a process."""
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_passes_once_per_process") == 0
+        assert self._exit_code(runner, 2, "test_passes_once_per_process") == 0
+        assert runner.started["warm"].call_count == 1
+
+    @pytest.mark.parametrize(
+        ("test_name", "exit_code"),
+        [
+            ("test_fails_with_and_without_a_mutant", 1),
+            ("test_does_not_exist", 35),
+            ("test_exits", 3),
+            ("test_with_a_fixture_that_raises_at_the_end", 1),
+        ],
+    )
+    def test_gives_the_exit_code_of_a_new_process(self, make_runner, test_name, exit_code):
+        assert self._exit_code(make_runner(), 1, test_name) == exit_code
+
+    def test_a_hanging_mutant_is_a_timeout_and_the_next_one_gets_another_worker(self, make_runner, monkeypatch):
+        monkeypatch.setattr(config(), "timeout_multiplier", 1.0)
+        monkeypatch.setattr(config(), "timeout_constant", 5.0)
+        # Without any durations the limit of a starting worker would be these 5 s too.
+        state().duration_by_test["tests/test_sample.py::test_of_another_mutant"] = 60.0
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_hangs") == 36
+        assert self._exit_code(runner, 2, "test_kills_2") == 1
+        assert runner.started["warm"].call_count == 2
+
+    def test_a_mutant_leaves_no_context_variable_behind(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_leaves_a_context_variable_behind") == 0
+        assert self._exit_code(runner, 2, "test_kills_2_if_the_context_variable_was_left_behind") == 0
+        assert runner.started["warm"].call_count == 1
+
+    def test_a_kill_needs_a_test_that_passes_without_the_mutant(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_is_skipped_without_a_mutant") == 1
+        assert runner.started["new"].call_count >= 1
+
+    def test_a_slow_fixture_is_not_taken_for_a_test_that_hangs(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_kills_1_after_a_slow_fixture") == 1
+        assert self._exit_code(runner, 2, "test_kills_2") == 1
+        assert runner.started["warm"].call_count == 1
+
+    def test_a_fixture_that_raises_at_the_end_does_not_end_the_worker(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_with_a_fixture_that_raises_at_the_end", "test_kills_1") == 1
+        assert self._exit_code(runner, 2, "test_kills_2") == 1
+        assert runner.started["warm"].call_count == 1
+
+    def test_a_mutant_that_slow_tests_reach_is_left_to_a_new_process(self, make_runner):
+        """The warm worker has no verdict after a second, so it does not get to the test that kills."""
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_is_slow", "test_kills_1") == 1
+        assert runner.started["new"].call_count >= 1
+
+    def test_works_with_the_pytest_xdist_options_of_the_project(self, make_runner, tmp_path):
+        (tmp_path / "mutants" / "pytest.ini").write_text("[pytest]\naddopts = -n 2\n")
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_kills_1") == 1
+        assert (runner.started["warm"].call_count, runner.started["new"].call_count) == (1, 0)
+
+    def test_a_worker_tests_no_more_mutants_than_configured(self, make_runner):
+        runner = make_runner(mutants_per_worker=2)
+        for _ in range(3):
+            assert self._exit_code(runner, 1, "test_kills_1") == 1
+        assert runner.started["warm"].call_count == 2
+
+    def test_uses_new_processes_only_when_warm_workers_do_not_work(self, make_runner, tmp_path, capfd):
+        """A warm worker collects every test, which this project does not allow."""
+        (tmp_path / "mutants" / "conftest.py").write_text(
+            "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+            "    if len(items) > 1:\n        pytest.exit('Too many tests')\n"
+        )
+        (tmp_path / "pyproject.toml").write_text("[tool.mutmut]\ndebug = true\n")
+        runner = make_runner()
+        runner.debug = True
+        assert self._exit_code(runner, 1, "test_kills_1") == 1
+        with pytest.warns(UserWarning, match="spawn_mutants_per_worker does not work"):
+            assert self._exit_code(runner, 1, "test_kills_1") == 1
+        assert self._exit_code(runner, 2, "test_kills_1") == 0
+        assert runner.started["warm"].call_count == 2
+        assert "Too many tests" in capfd.readouterr().err
+
+    def test_works_when_a_conftest_replaces_threads(self, make_runner, tmp_path):
+        """As gevent's monkey.patch_all() does: a thread that waits then blocks the whole process."""
+        (tmp_path / "mutants" / "conftest.py").write_text(
+            "import threading\nimport time\n\nthreading.Thread.start = lambda self: time.sleep(600)\n"
+        )
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_kills_1") == 1
+        assert (runner.started["warm"].call_count, runner.started["new"].call_count) == (1, 0)
+
+    def test_uses_new_processes_only_when_warm_workers_miss_the_kills(self, make_runner):
+        runner = make_runner()
+        runner._missed_kills = 10
+        with pytest.warns(UserWarning, match="spawn_mutants_per_worker does not work"):
+            assert self._exit_code(runner, 1, "test_is_skipped_without_a_mutant") == 1
+        assert self._exit_code(runner, 1, "test_kills_1") == 1
+        assert runner.started["new"].call_count >= 2
+
+    def test_works_when_a_conftest_freezes_the_time(self, make_runner, tmp_path):
+        """As freezegun does: it replaces time.monotonic in each module, but not for other threads."""
+        (tmp_path / "mutants" / "conftest.py").write_text(
+            "import sys\nimport threading\nimport time\n\nreal = time.monotonic\n\n\n"
+            "def frozen():\n    return 0.0 if threading.current_thread() is threading.main_thread() else real()\n\n\n"
+            "for name, value in list(vars(sys.modules['__main__']).items()):\n"
+            "    if value is real:\n        setattr(sys.modules['__main__'], name, frozen)\n"
+        )
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_kills_1_after_a_moment") == 1
+        assert (runner.started["warm"].call_count, runner.started["new"].call_count) == (1, 0)
+
+    def test_debug_shows_why_tests_fail(self, make_runner, tmp_path, capfd):
+        (tmp_path / "pyproject.toml").write_text("[tool.mutmut]\ndebug = true\n")
+        runner = make_runner()
+        runner.debug = True
+        assert self._exit_code(runner, 1, "test_kills_1") == 1
+        assert runner.started["new"].call_count == 0
+        runner.shutdown()
+        assert "AssertionError" in capfd.readouterr().err
+
+    def test_stops_workers_that_are_ending(self, make_runner):
+        runner = make_runner()
+        hanging = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        runner._ending.append(hanging)
+        runner.stop_all_workers()
+        assert hanging.wait(timeout=5) != 0
+
+    def test_lets_its_workers_end_and_remove_their_temporary_files(self, make_runner, tmp_path, monkeypatch):
+        monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(tmp_path))
+        (tmp_path / "mutants" / "tests" / "test_sample.py").write_text(
+            "import os\n\n\ndef test_writes(tmp_path):\n    (tmp_path / 'file').write_text('x')\n"
+            "    assert not os.environ['MUTANT_UNDER_TEST']\n"
+        )
+        runner = make_runner()
+        assert self._exit_code(runner, 1, "test_writes") == 1
+        (worker,) = runner._warm.values()
+
+        runner.shutdown()
+
+        assert worker.process.returncode == 0
+        assert not list(tmp_path.glob("pytest-of-*/pytest-0/test_writes*"))
+
+    def test_runs_no_more_than_max_workers_at_once(self, make_runner):
+        runner = make_runner(max_workers=2)
+        self._submit(runner, 1, "test_kills_1")
+        assert runner.has_capacity()
+        self._submit(runner, 2, "test_passes")
+        assert not runner.has_capacity()
+        assert runner.pending_count() == 2
+        results = {(result := runner.wait_for_result()).mutant_name: result.exit_code for _ in range(2)}
+        assert results == {"mod.x_foo__mutmut_1": 1, "mod.x_foo__mutmut_2": 0}
+        assert runner.pending_count() == 0
+
+    def test_a_mutant_without_tests_needs_no_worker(self, make_runner):
+        runner = make_runner()
+        assert self._exit_code(runner, 1) == 33
+        assert (runner.started["warm"].call_count, runner.started["new"].call_count) == (0, 0)
+        with pytest.raises(ChildProcessError):
+            runner.wait_for_result()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX pipes required")

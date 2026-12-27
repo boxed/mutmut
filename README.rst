@@ -406,7 +406,8 @@ the other two.
     this the slowest strategy. Mutmut starts the next worker ahead of time so
     that part of that cost is paid while it waits for a mutant. A mutant that
     runs too long is stopped by wall-clock time only; there is no CPU-time
-    limit as with the fork-based strategies.
+    limit as with the fork-based strategies. See ``spawn_mutants_per_worker``
+    below for a faster variant.
 
 **Which one should you use?** Start with ``fork``. Switch to ``forkserver`` if
 your run hangs, crashes, or gives results you cannot reproduce by running the
@@ -414,6 +415,38 @@ tests by hand, and your test setup touches something known to be fork-unsafe,
 such as ``gevent.monkey.patch_all()``, ``grpc``, or ``torch``. It is also the
 better choice if you simply do not want your session-scoped setup living in the
 process that forks mutants.
+
+
+Testing several mutants per spawned process
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With ``process_isolation = "spawn"``, starting Python and collecting the tests
+usually takes longer than testing the mutant. ``spawn_mutants_per_worker`` lets a
+worker do that once and then test up to that many mutants:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    spawn_mutants_per_worker = 100  # default: 1
+
+Mutants that share a process could affect each other's results, so mutmut only
+trusts such a worker with a kill, and only when the same test fails with the
+mutant, passes without it, and fails with it again. Between these runs it puts the
+Python state of your project back to what it was after the tests were collected.
+Every other mutant is tested again in a process of its own, as without this option.
+
+The fewer mutants survive, the more this saves. A small project, or one with slow
+fixtures or many surviving mutants, may even get slower, so compare both. Each worker
+collects the whole test suite, which needs more memory.
+
+State that mutmut cannot put back, such as files, the contents of NumPy arrays, or what
+the standard library or another library keeps for itself, can still make a mutant count
+as killed that survives on its own. If a kill looks wrong, set the option to 1 and run
+``mutmut run <mutant>``.
+
+Mutmut ignores this option when ``record_all_killers`` is on, and goes back to one
+process per mutant when these workers keep dying or miss most kills. The option needs pytest 7 or later.
 
 
 Tuning what the fork server preloads
