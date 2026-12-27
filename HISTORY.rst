@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Treat a bare string for a list config in ``pyproject.toml`` (such as ``source_paths = "src"``) as a one-item list, like ``setup.cfg``, instead of iterating it character by character
 * Say which test killed a mutant: ``mutmut show <mutant>`` and ``mutmut browse`` name the first test that failed, without ``record_all_killers`` too. Results of earlier runs say it once the mutant is tested again. ``browse`` also lists the tests recorded with ``record_all_killers`` (`#444`)
 * Fix ``mutmut browse`` reading brackets in a type checker error, such as ``list[str]``, as console markup and dropping them
 * Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
