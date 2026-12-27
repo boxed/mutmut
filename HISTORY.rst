@@ -5,7 +5,9 @@ Unreleased
 ~~~~~~~~~~
 
 * Fix ``mutmut apply`` changing the line endings of the whole file (CRLF became LF, and on Windows LF became CRLF) and dropping a UTF-8 byte order mark (`#738`)
+* Treat a bare string for a list config in ``pyproject.toml`` (such as ``source_paths = "src"``) as a one-item list, like ``setup.cfg``, instead of iterating it character by character
 * Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
+* Faster ``mutmut run`` for source files with many mutants: mutmut writes the results of a file after each of its mutants, which now takes about a quarter of the time. The ``.meta`` files in the mutants directory are no longer indented
 * Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
 * Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
 * Add a ``do_not_mutate_node_patterns`` config. Its regexes skip the smallest node of the syntax tree that contains a match: ``'\bhelp='`` skips one argument of a call, and ``'logger\.\w+\('`` skips a whole call. ``do_not_mutate_patterns`` skips every expression on a matched line (`#713`)
@@ -49,6 +51,7 @@ Unreleased
 * Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
 * Document how to use mutmut with Django (`#456`, `#503`, `#504`)
 * Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
+* Fix ``mutmut run`` stopping with ``SyntaxError: 'break', 'continue' and 'return' cannot appear in an except* block`` when a function has a loop with ``break`` inside ``except*``. ``break`` is no longer mutated to ``return`` there, nor in a loop in the body of a class defined inside a function
 * Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
 * Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)
 * Faster "Generating mutants" when files have not changed since the last run, and for files that are not mutated: they are handled without starting a worker process. Under the spawn start method, the only one on Windows, every worker started a new Python that imported all of mutmut (`#703`)

@@ -107,6 +107,8 @@ def _config_reader() -> Callable[[str, Any], Any]:
                     result = config[key]
                 except KeyError:
                     return default
+                if isinstance(default, list) and isinstance(result, str):
+                    return [result]
                 return result
 
             return toml_conf
