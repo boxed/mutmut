@@ -221,6 +221,14 @@ do_not_mutate = ["**/migrations/*"]
         assert reader("source_paths", []) == ["src", "lib"]
         assert reader("do_not_mutate", []) == ["**/migrations/*"]
 
+    def test_wraps_bare_string_for_list_option(self, in_tmp_dir: Path):
+        (in_tmp_dir / "pyproject.toml").write_text("""
+[tool.mutmut]
+source_paths = "src"
+""")
+        reader = _config_reader()
+        assert reader("source_paths", []) == ["src"]
+
     def test_returns_default_for_missing_key(self, in_tmp_dir: Path):
         (in_tmp_dir / "pyproject.toml").write_text("""
 [tool.mutmut]
