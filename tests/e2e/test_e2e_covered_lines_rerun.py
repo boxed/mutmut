@@ -115,11 +115,8 @@ def test_rerun_after_a_change_of_disable_mutation_types_gives_the_mutants_of_a_r
     assert rerun == from_scratch
 
 
-def test_verify_source_contents_refreshes_the_copy_before_measuring_coverage(tmp_path: Path):
+def test_edit_with_the_old_mtime_refreshes_the_copy_before_measuring_coverage(tmp_path: Path):
     project = make_project(tmp_path)
-    (project / "pyproject.toml").write_text(
-        PYPROJECT.replace("[tool.mutmut]", "[tool.mutmut]\nverify_source_contents = true")
-    )
     source = project / "covered_pkg" / "thing.py"
     before = source.stat()
     assert run_mutmut(project).keys() == {"covered_pkg.thing.x_helper__mutmut_1"}

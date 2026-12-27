@@ -795,19 +795,20 @@ deleted function, since that test can now pass or fail differently.
 Those tests are also run again to record which functions they reach now,
 so a function that a changed function newly calls gets its tests.
 
-By default, mutmut reuses a generated file if it is newer than its source.
-If you restore files with their old timestamps, enable this check in
-``[tool.mutmut]`` to catch edits even when the file size stays the same:
+Mutmut hashes every Python source file to find those that changed, so an edit
+is also found if a tool set the old modification time of the file again. In a
+project where reading all source files is slow, for example on a network drive,
+this option makes mutmut read only the files whose status change time
+(``ctime``), modification time, size or inode changed:
 
 .. code-block:: toml
 
-    verify_source_contents = true
+    # pyproject.toml
+    [tool.mutmut]
+    check_only_ctime = true  # default: false
 
-Before reusing a generated file, mutmut then reads its ``.spans`` index
-and hashes the Python source. Files without a saved hash are regenerated
-once, including on the first run after you enable the check. The usual
-per-function rules still determine which mutants to test again. This
-setting does not validate Python's ``.pyc`` files.
+This relies on the file system updating the ``ctime`` on every change. It has
+no effect on Windows, which has no such time.
 
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
