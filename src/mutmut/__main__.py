@@ -21,6 +21,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
+from io import BytesIO
 from io import TextIOBase
 from io import TextIOWrapper
 from json import JSONDecodeError
@@ -55,6 +56,10 @@ from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.source_index import SourceIndex
+from mutmut.mutation.source_index import SourceVersion
+from mutmut.mutation.source_index import digest_of_source
+from mutmut.mutation.source_index import stat_of_source
 from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.reachability import drop_stale_line_data
@@ -142,6 +147,8 @@ class FileMutationResult:
     ignored: bool = False
     changed_functions: set[str] | None = None
     current_hashes: dict[str, str] | None = None
+    #: What the mutants were generated from
+    source_version: SourceVersion | None = None
 
 
 @dataclass
@@ -181,6 +188,10 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
     if not paths:
         return stats
 
+    source_index = SourceIndex.load()
+    source_index.forget(paths)
+    source_index.save()
+
     # A flag per file, set while a worker processes that file. It is in shared memory, so it
     # is still readable after a worker is killed, to report what that worker was working on.
     files_in_progress = RawArray(ctypes.c_bool, len(paths))
@@ -193,7 +204,7 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
         initargs=(files_in_progress, state()._covered_lines, state()._excluded_lines),
     )
     try:
-        futures = [executor.submit(_create_file_mutants_in_worker, i, path) for i, path in enumerate(paths)]
+        futures = {executor.submit(_create_file_mutants_in_worker, i, path): path for i, path in enumerate(paths)}
         for future in as_completed(futures):
             try:
                 result = future.result()
@@ -201,9 +212,12 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
                 in_progress = [path for path, flag in zip(paths, files_in_progress, strict=True) if flag]
                 raise MutantGenerationWorkerDiedException(in_progress) from e
             count(result)
+            if result.source_version:
+                source_index.set(futures[future], result.source_version)
     finally:
         # if we stop early, skip the files not yet handed to a worker
         executor.shutdown(cancel_futures=True)
+        source_index.save()
     return stats
 
 
@@ -293,8 +307,11 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
     if up_to_date is not None:
         return up_to_date
 
-    with open(filename, encoding="utf-8") as f:
-        source = f.read()
+    # Before reading, so that an edit in between makes the file look changed in the next run.
+    source_stat = stat_of_source(filename)
+    content = filename.read_bytes()
+    # Decode like open() does, with universal newlines.
+    source = TextIOWrapper(BytesIO(content), encoding="utf-8").read()
 
     with open(output_path, "w", encoding="utf-8") as out:
         try:
@@ -350,6 +367,7 @@ def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationRe
         warnings=warnings,
         changed_functions=changed_functions_qualified,
         current_hashes=current_hashes_qualified,
+        source_version=SourceVersion(digest_of_source(content), source_stat),
     )
 
 

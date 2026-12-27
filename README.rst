@@ -411,7 +411,8 @@ the other two.
     this the slowest strategy. Mutmut starts the next worker ahead of time so
     that part of that cost is paid while it waits for a mutant. A mutant that
     runs too long is stopped by wall-clock time only; there is no CPU-time
-    limit as with the fork-based strategies.
+    limit as with the fork-based strategies. See ``spawn_mutants_per_worker``
+    below for a faster variant.
 
 **Which one should you use?** Start with ``fork``. Switch to ``forkserver`` if
 your run hangs, crashes, or gives results you cannot reproduce by running the
@@ -419,6 +420,38 @@ tests by hand, and your test setup touches something known to be fork-unsafe,
 such as ``gevent.monkey.patch_all()``, ``grpc``, or ``torch``. It is also the
 better choice if you simply do not want your session-scoped setup living in the
 process that forks mutants.
+
+
+Testing several mutants per spawned process
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With ``process_isolation = "spawn"``, starting Python and collecting the tests
+usually takes longer than testing the mutant. ``spawn_mutants_per_worker`` lets a
+worker do that once and then test up to that many mutants:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    spawn_mutants_per_worker = 100  # default: 1
+
+Mutants that share a process could affect each other's results, so mutmut only
+trusts such a worker with a kill, and only when the same test fails with the
+mutant, passes without it, and fails with it again. Between these runs it puts the
+Python state of your project back to what it was after the tests were collected.
+Every other mutant is tested again in a process of its own, as without this option.
+
+The fewer mutants survive, the more this saves. A small project, or one with slow
+fixtures or many surviving mutants, may even get slower, so compare both. Each worker
+collects the whole test suite, which needs more memory.
+
+State that mutmut cannot put back, such as files, the contents of NumPy arrays, or what
+the standard library or another library keeps for itself, can still make a mutant count
+as killed that survives on its own. If a kill looks wrong, set the option to 1 and run
+``mutmut run <mutant>``.
+
+Mutmut ignores this option when ``record_all_killers`` is on, and goes back to one
+process per mutant when these workers keep dying or miss most kills. The option needs pytest 7 or later.
 
 
 Tuning what the fork server preloads
@@ -741,6 +774,23 @@ You can add and override pytest arguments:
     pytest_add_cli_args_stats_run = ["-n", "auto"]
 
 
+Tests that fork
+~~~~~~~~~~~~~~~
+
+If a pytest test uses ``os.fork()`` and waits for the child before teardown,
+mutmut credits the child's function calls to that test, even when the child
+uses ``os._exit()``. The parent only sees its own line numbers, so mutmut
+keeps the forking test for all mutants of the functions it calls, including
+the function that forks. Other tests retain their line filters.
+This also works in pytest-xdist workers.
+
+The child must inherit the running Python interpreter. Starting a new
+interpreter with ``subprocess`` or ``exec``, or sharing a worker across
+tests, falls outside this support. If an earlier run missed forked calls,
+move the existing ``mutants_dir`` (by default ``mutants/``) aside and run
+``mutmut run`` again to rebuild both the stats and cached results.
+
+
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -749,6 +799,22 @@ and the mutants of every function that shares a test with a changed or
 deleted function, since that test can now pass or fail differently.
 Those tests are also run again to record which functions they reach now,
 so a function that a changed function newly calls gets its tests.
+
+Mutmut hashes every Python source file to find those that changed, so an edit
+is also found if a tool set the old modification time of the file again. In a
+project where reading all source files is slow, for example on a network drive,
+this option makes mutmut read only the files whose status change time
+(``ctime``), modification time, size or inode changed:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    check_only_ctime = true  # default: false
+
+This relies on the file system updating the ``ctime`` on every change. It has
+no effect on Windows, which has no such time.
+
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.mutation.source_index import SourceIndex
 
 
 @contextmanager
@@ -60,7 +61,7 @@ def _copy_file(source: str | Path, destination: str | Path) -> None:
     # service in the project. Such a file cannot be copied, and reading one can block.
 
 
-def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
+def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: SourceIndex) -> bool:
     """Whether the copy of a source file in the mutants directory can stay as it is.
 
     A copy is as old as its source, and a file with mutants is newer. When the source is the
@@ -69,6 +70,9 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
     ``mutate_only_covered_lines`` measures coverage on, with lines that are not those of the
     source. A Python file as old as its source may also be mutated code, written in the same
     tick of a coarse file system clock, so it is copied again as well.
+
+    An edit can leave a Python source older than its mutants, e.g. when a tool sets the old
+    modification time again, so its content must also be what the mutants were generated from.
     """
     if not target_path.exists():
         return False
@@ -79,7 +83,7 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path) -> bool:
         return False
     if source_mtime == target_mtime:
         return source_path.suffix != ".py"
-    return source_mtime < target_mtime
+    return source_mtime < target_mtime and (source_path.suffix != ".py" or source_index.is_unchanged(source_path))
 
 
 def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
@@ -88,15 +92,20 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
     With `copy_python_files_again`, every Python file is copied again, like a changed one, so that
     it is mutated again. Mutmut does this after a change of the config that filters mutants."""
     mutants_dir = get_mutants_dir()
+    source_index = SourceIndex.load()
+    outdated: list[tuple[Path, Path]] = []
     for root, name in walk_all_files():
         source_path = Path(root) / name
         target_path = mutants_dir / root / name
-
-        if _copy_is_up_to_date(source_path, target_path) and not (
-            copy_python_files_again and source_path.suffix == ".py"
+        if (copy_python_files_again and source_path.suffix == ".py") or not _copy_is_up_to_date(
+            source_path, target_path, source_index
         ):
-            continue
+            outdated.append((source_path, target_path))
 
+    source_index.forget(source_path for source_path, _ in outdated)
+    source_index.save()
+
+    for source_path, target_path in outdated:
         if isdir(source_path):
             shutil.copytree(source_path, target_path, copy_function=_copy_file)
         else:

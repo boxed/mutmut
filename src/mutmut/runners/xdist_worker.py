@@ -27,6 +27,9 @@ from typing import Any
 import pytest
 
 from mutmut import configuration
+from mutmut import fork_stats
+from mutmut.fork_stats import collect_fork_hits
+from mutmut.fork_stats import merge_fork_hits
 from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
@@ -46,6 +49,13 @@ PREFIX = "mutmut_prefix"
 TESTS_BY_FUNCTION = "mutmut_tests_by_mangled_function_name"
 FUNCTION_DEPENDENCIES = "mutmut_function_dependencies"
 LINES_BY_FUNCTION = "mutmut_lines_by_function_and_test"
+
+
+class ForkStatsCollector:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_protocol(self) -> Iterator[None]:
+        with collect_fork_hits():
+            yield
 
 
 class CopiedFunctionStats:
@@ -70,6 +80,8 @@ class CopiedFunctionStats:
             lines = owners.get(code.co_filename)
             if lines and (key := lines.get(code.co_firstlineno)):
                 state()._stats.add(key)
+                if fork_stats.child is not None:
+                    fork_stats.child.record(key, None)
                 return None
             return monitoring.DISABLE if monitoring else None
 
@@ -103,7 +115,7 @@ class CopiedFunctionStats:
                 sys.setprofile(None)
 
 
-class WorkerStatsCollector(CopiedFunctionStats):
+class WorkerStatsCollector(CopiedFunctionStats, ForkStatsCollector):
     def __init__(self, workerinput: dict[str, Any], workeroutput: dict[str, Any]) -> None:
         self._prefix: str = workerinput[PREFIX]
         self._workeroutput = workeroutput
@@ -125,10 +137,11 @@ class WorkerStatsCollector(CopiedFunctionStats):
     def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
         del nextitem
         test_name = strip_prefix(item.nodeid, prefix=self._prefix)
+        credit_line_hits(test_name, self._lines_by_function_and_test)
+        merge_fork_hits(test_name, self._lines_by_function_and_test)
         for function in state()._stats:
             self._tests_by_function[function].add(test_name)
         state()._stats.clear()
-        credit_line_hits(test_name, self._lines_by_function_and_test)
 
     def pytest_sessionfinish(self, session: Any) -> None:
         del session
