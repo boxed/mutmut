@@ -224,7 +224,8 @@ class PytestRunner(TestRunner):
                 discard_line_hits()
 
             # noinspection PyMethodMayBeStatic
-            def pytest_runtest_logstart(self, nodeid: str) -> None:
+            def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+                unused(location)
                 state().duration_by_test[nodeid] = 0
 
             # noinspection PyMethodMayBeStatic
