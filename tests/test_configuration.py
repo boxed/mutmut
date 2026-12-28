@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from mutmut.configuration import _config_reader
 from mutmut.configuration import _guess_source_paths
 from mutmut.configuration import _load_config
 from mutmut.configuration import config
+from mutmut.configuration import get_mutants_dir
 from mutmut.configuration import reset_config
 
 
@@ -47,6 +50,15 @@ class TestConfigSingleton:
         config2 = config()
         assert config1 is not config2
 
+    def test_patch_config_survives_reset(self, in_tmp_dir: Path, patch_config):
+        (in_tmp_dir / "src").mkdir()
+        command = ["mypy", "src", "--output", "json"]
+        patch_config("type_check_command", command)
+
+        reset_config()
+
+        assert config().type_check_command == command
+
 
 class TestProcessIsolationConfig:
     def _write_pyproject(self, in_tmp_dir: Path, body: str) -> None:
@@ -56,14 +68,32 @@ class TestProcessIsolationConfig:
     def test_defaults(self, in_tmp_dir: Path):
         self._write_pyproject(in_tmp_dir, "")
         cfg = config()
-        assert cfg.process_isolation == ProcessIsolation.FORK
+        expected = ProcessIsolation.SPAWN if sys.platform == "win32" else ProcessIsolation.FORK
+        assert cfg.process_isolation == expected
         assert cfg.forkserver_warmup == ForkServerWarmup.COLLECT
         assert cfg.max_forkserver_restarts == 3
+        assert cfg.preload_modules == []
         assert cfg.preload_modules_file is None
 
+    def test_preload_modules_list(self, in_tmp_dir: Path):
+        self._write_pyproject(in_tmp_dir, 'preload_modules = ["json", "decimal"]')
+        assert config().preload_modules == ["json", "decimal"]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Forking not supported on Windows")
     def test_forkserver_selected(self, in_tmp_dir: Path):
         self._write_pyproject(in_tmp_dir, 'process_isolation = "forkserver"')
         assert config().process_isolation == ProcessIsolation.FORKSERVER
+
+    def test_spawn_selected(self, in_tmp_dir: Path):
+        self._write_pyproject(in_tmp_dir, 'process_isolation = "spawn"')
+        assert config().process_isolation == ProcessIsolation.SPAWN
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Only Windows lacks os.fork")
+    @pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+    def test_forking_isolation_falls_back_to_spawn_on_windows(self, in_tmp_dir: Path, isolation: str):
+        self._write_pyproject(in_tmp_dir, f'process_isolation = "{isolation}"')
+        with pytest.warns(UserWarning, match="needs os.fork"):
+            assert _load_config().process_isolation == ProcessIsolation.SPAWN
 
     def test_invalid_process_isolation_raises(self, in_tmp_dir: Path):
         self._write_pyproject(in_tmp_dir, 'process_isolation = "bogus"')
@@ -190,6 +220,14 @@ do_not_mutate = ["**/migrations/*"]
         assert reader("max_stack_depth", -1) == 10
         assert reader("source_paths", []) == ["src", "lib"]
         assert reader("do_not_mutate", []) == ["**/migrations/*"]
+
+    def test_wraps_bare_string_for_list_option(self, in_tmp_dir: Path):
+        (in_tmp_dir / "pyproject.toml").write_text("""
+[tool.mutmut]
+source_paths = "src"
+""")
+        reader = _config_reader()
+        assert reader("source_paths", []) == ["src"]
 
     def test_returns_default_for_missing_key(self, in_tmp_dir: Path):
         (in_tmp_dir / "pyproject.toml").write_text("""
@@ -339,11 +377,14 @@ source_paths = ["src"]
 only_mutate=["**/foo.py"]
 do_not_mutate = ["**/test_*.py"]
 do_not_mutate_patterns = ['logger\.\w+\(']
+do_not_mutate_node_patterns = ['\bhelp=']
 pytest_add_cli_args = ["-x", "--tb=short"]
 pytest_add_cli_args_test_selection = ["--no-header"]
+pytest_add_cli_args_clean_run = ["-n", "auto"]
 also_copy = ["fixtures"]
 mutate_only_covered_lines = true
 type_check_command = ["mypy", "--strict"]
+disable_mutation_types = ["string.lower", "string.upper"]
 timeout_multiplier = 5.0
 timeout_constant = 0.5
 """)
@@ -357,11 +398,14 @@ timeout_constant = 0.5
         assert config.only_mutate == ["**/foo.py"]
         assert config.do_not_mutate == ["**/test_*.py"]
         assert config.do_not_mutate_patterns == [r"logger\.\w+\("]
+        assert config.do_not_mutate_node_patterns == [r"\bhelp="]
         assert config.pytest_add_cli_args == ["-x", "--tb=short"]
         assert config.pytest_add_cli_args_test_selection == ["--no-header"]
+        assert config.pytest_add_cli_args_clean_run == ["-n", "auto"]
         assert Path("fixtures") in config.also_copy
         assert config.mutate_only_covered_lines is True
         assert config.type_check_command == ["mypy", "--strict"]
+        assert config.disable_mutation_types == ["string.lower", "string.upper"]
         assert config.timeout_multiplier == 5.0
         assert config.timeout_constant == 0.5
 
@@ -379,8 +423,38 @@ timeout_constant = 0.5
         assert config.timeout_multiplier == 15.0
         assert config.timeout_constant == 1.0
         assert config.type_check_command == []
+        assert config.disable_mutation_types == []
+        assert config.do_not_mutate_node_patterns == []
         assert config.track_dependencies is True
         assert config.dependency_tracking_depth == -1
+
+    @pytest.mark.parametrize("value", ["0", "true", '"many"'])
+    def test_rejects_invalid_spawn_mutants_per_worker(self, in_tmp_dir: Path, value: str):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(f"[tool.mutmut]\nspawn_mutants_per_worker = {value}\n")
+        with pytest.raises(ValueError, match="Invalid spawn_mutants_per_worker value"):
+            _load_config()
+
+    def test_rejects_unknown_mutation_type(self, in_tmp_dir: Path):
+        (in_tmp_dir / "pyproject.toml").write_text("""
+[tool.mutmut]
+source_paths = ["src"]
+disable_mutation_types = ["string.typo"]
+""")
+        (in_tmp_dir / "src").mkdir()
+
+        with pytest.raises(ValueError, match=r"Unknown mutation type\(s\): string\.typo"):
+            _load_config()
+
+    def test_mutant_processes_do_not_import_libcst(self, in_tmp_dir: Path):
+        """Under process_isolation = "spawn" every mutant starts a new process, which imports these modules."""
+        (in_tmp_dir / "src").mkdir()
+        code = (
+            "import sys, mutmut.mutation.trampoline, mutmut.workers.spawn_worker, mutmut.configuration as c;"
+            " c.config(); print(sorted(m for m in sys.modules if m.split('.')[0] == 'libcst'))"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "[]"
 
     def test_also_copy_includes_defaults(self, in_tmp_dir: Path):
         (in_tmp_dir / "src").mkdir()
@@ -395,3 +469,92 @@ timeout_constant = 0.5
         assert Path("poetry.lock") in config.also_copy
         assert Path("Pipfile.lock") in config.also_copy
         assert Path("pdm.lock") in config.also_copy
+        assert Path("manage.py") in config.also_copy
+
+
+class TestMutantsDirConfig:
+    def test_defaults_to_mutants(self, in_tmp_dir: Path):
+        (in_tmp_dir / "src").mkdir()
+        cfg = _load_config()
+        assert cfg.mutants_dir == Path("mutants")
+        assert cfg.log_file_path == str(Path("mutants") / "mutmut-debug.log")
+        assert cfg.resolved_mutated_source_paths == [(in_tmp_dir / "mutants" / "src").resolve()]
+
+    def test_relative_mutants_dir_from_pyproject(self, in_tmp_dir: Path):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text('[tool.mutmut]\nmutants_dir = ".cache/mutmut"\n')
+        cfg = _load_config()
+        assert cfg.mutants_dir == Path(".cache/mutmut")
+        assert cfg.log_file_path == str(Path(".cache/mutmut") / "mutmut-debug.log")
+        assert cfg.resolved_mutated_source_paths == [(in_tmp_dir / ".cache/mutmut/src").resolve()]
+
+    def test_absolute_mutants_dir_from_setup_cfg(self, in_tmp_dir: Path, tmp_path_factory: pytest.TempPathFactory):
+        out_dir = tmp_path_factory.mktemp("external_mutants")
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "setup.cfg").write_text(f"[mutmut]\nmutants_dir = {out_dir}\n")
+        cfg = _load_config()
+        assert cfg.mutants_dir == out_dir
+        assert cfg.log_file_path == str(out_dir / "mutmut-debug.log")
+        assert cfg.resolved_mutated_source_paths == [(out_dir / "src").resolve()]
+
+    def test_explicit_log_file_path_overrides_mutants_dir_default(self, in_tmp_dir: Path):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(
+            '[tool.mutmut]\nmutants_dir = "build/mutants"\nlog_file_path = "custom.log"\n'
+        )
+        cfg = _load_config()
+        assert cfg.mutants_dir == Path("build/mutants")
+        assert cfg.log_file_path == "custom.log"
+
+    @pytest.mark.parametrize("bad_value", ["", "   ", ".", "./", "..", "../..", "/"])
+    def test_rejects_empty_root_or_ancestor_mutants_dir(self, in_tmp_dir: Path, bad_value: str):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(f'[tool.mutmut]\nmutants_dir = "{bad_value}"\n')
+        with pytest.raises(ValueError, match="Invalid mutants_dir value"):
+            _load_config()
+
+    @pytest.mark.parametrize("toml_literal", ["123", '["mutants"]'])
+    def test_rejects_non_string_mutants_dir(self, in_tmp_dir: Path, toml_literal: str):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(f"[tool.mutmut]\nmutants_dir = {toml_literal}\n")
+        with pytest.raises(ValueError, match="Invalid mutants_dir value"):
+            _load_config()
+
+    @pytest.mark.parametrize(
+        ("source_paths", "mutants_dir", "extra_config"),
+        [
+            ('["src"]', "src", ""),
+            ('["src"]', "src/mutants", ""),
+            ('["src/pkg"]', "src", ""),
+            ('["src"]', "tests", ""),
+            ('["src"]', "tests/mutants", ""),
+            ('["src"]', "fixtures/mutants", 'also_copy = ["fixtures"]\n'),
+            ('["src"]', "fixtures", 'also_copy = ["fixtures/data"]\n'),
+        ],
+    )
+    def test_rejects_mutants_dir_overlapping_source_or_also_copy(
+        self, in_tmp_dir: Path, source_paths: str, mutants_dir: str, extra_config: str
+    ):
+        (in_tmp_dir / "src" / "pkg").mkdir(parents=True)
+        (in_tmp_dir / "pyproject.toml").write_text(
+            f'[tool.mutmut]\nsource_paths = {source_paths}\nmutants_dir = "{mutants_dir}"\n{extra_config}'
+        )
+        with pytest.raises(ValueError, match="Invalid mutants_dir value"):
+            _load_config()
+
+    def test_allows_mutants_dir_sharing_name_prefix_with_source_path(self, in_tmp_dir: Path):
+        (in_tmp_dir / "src").mkdir()
+        (in_tmp_dir / "pyproject.toml").write_text(
+            '[tool.mutmut]\nsource_paths = ["src"]\nmutants_dir = "src_mutants"\n'
+        )
+        assert _load_config().mutants_dir == Path("src_mutants")
+
+    def test_get_mutants_dir_works_without_source_paths(self, in_tmp_dir: Path):
+        assert get_mutants_dir() == Path("mutants")
+        (in_tmp_dir / "pyproject.toml").write_text('[tool.mutmut]\nmutants_dir = "alt_mutants"\n')
+        assert get_mutants_dir() == Path("alt_mutants")
+
+    def test_get_mutants_dir_reads_loaded_config(self, in_tmp_dir: Path, patch_config):
+        (in_tmp_dir / "src").mkdir()
+        patch_config("mutants_dir", Path("patched_mutants"))
+        assert get_mutants_dir() == Path("patched_mutants")

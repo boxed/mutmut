@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import re
+from collections.abc import Iterator
+from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import libcst as cst
+from libcst.metadata import CodeRange
 from libcst.metadata import PositionProvider
+from libcst.metadata import WhitespaceInclusivePositionProvider
 
 from mutmut.configuration import config
+from mutmut.mutation.data import SourceSpan
 
 
 @dataclass
@@ -19,6 +25,8 @@ class IgnoredCode:
     no_mutate_lines: set[int]
     ignore_node_lines: set[int]
     ignore_pattern_lines: set[int]
+    #: The nodes selected by `do_not_mutate_node_patterns`
+    ignore_pattern_nodes: set[cst.CSTNode]
 
 
 def get_ignored_lines(
@@ -42,6 +50,7 @@ def get_ignored_lines(
         no_mutate_lines=pragma_visitor.no_mutate_lines,
         ignore_node_lines=ignore_node_lines,
         ignore_pattern_lines=lines_ignored_by_pattern,
+        ignore_pattern_nodes=get_nodes_ignored_by_pattern(source, metadata_wrapper),
     )
 
 
@@ -84,11 +93,64 @@ def get_lines_ignored_by_pattern(source: str) -> set[int]:
     matching_lines = set()
     for pattern in config().do_not_mutate_patterns:
         compiled_pattern = re.compile(pattern)
-        for i, line in enumerate(source.splitlines()):
+        for i, line in enumerate(_source_lines(source)):
             if compiled_pattern.search(line):
                 matching_lines.add(i + 1)
 
     return matching_lines
+
+
+def get_nodes_ignored_by_pattern(source: str, metadata_wrapper: cst.MetadataWrapper) -> set[cst.CSTNode]:
+    """Return the smallest node that contains each match of `do_not_mutate_node_patterns`.
+
+    The matched code decides how much is ignored: `help=` selects one argument of a call,
+    `logger.info(` the whole call, and `def main(` the whole function."""
+    lines = _source_lines(source)
+    matches: list[SourceSpan] = []
+    for pattern in config().do_not_mutate_node_patterns:
+        compiled_pattern = re.compile(pattern)
+        for i, line in enumerate(lines):
+            for match in compiled_pattern.finditer(line):
+                # Whitespace belongs to a neighbour node, like the indentation of an argument to
+                # the comma before it. With it, a match of `^\s*help=` would select the whole call.
+                start = match.end() - len(match.group().lstrip())
+                end = match.start() + len(match.group().rstrip())
+                if start < end:
+                    matches.append(SourceSpan(i + 1, start, i + 1, end))
+
+    if not matches:
+        return set()
+
+    # With its whitespace and comments, a node contains all of its children.
+    positions = metadata_wrapper.resolve(WhitespaceInclusivePositionProvider)
+
+    return set(_smallest_nodes(metadata_wrapper.module, matches, positions))
+
+
+def _smallest_nodes(
+    node: cst.CSTNode, spans: Sequence[SourceSpan], positions: Mapping[cst.CSTNode, CodeRange]
+) -> Iterator[cst.CSTNode]:
+    """Yield the smallest node inside `node` that contains each of `spans`.
+
+    For the spans that are in none of its children, this is `node` itself."""
+    spans_outside_children = len(spans)
+    for child in node.children:
+        position = positions.get(child)
+        if position is None:
+            continue
+        child_span = SourceSpan(position.start.line, position.start.column, position.end.line, position.end.column)
+        spans_in_child = [span for span in spans if child_span.contains(span)]
+        if spans_in_child:
+            spans_outside_children -= len(spans_in_child)
+            yield from _smallest_nodes(child, spans_in_child, positions)
+
+    if spans_outside_children:
+        yield node
+
+
+def _source_lines(source: str) -> list[str]:
+    """Split `source` into lines like Python and libcst, which `str.splitlines` does differently."""
+    return io.StringIO(source, newline=None).read().split("\n")
 
 
 class PragmaParseError(Exception):
@@ -211,8 +273,19 @@ class PragmaVisitor(cst.CSTVisitor):
             )
 
     def visit_SimpleStatementLine(self, node: cst.SimpleStatementLine) -> bool | None:
-        tok = _parse_pragma_token(node.trailing_whitespace.comment)
-        if tok is not None:
+        comment = node.trailing_whitespace.comment
+        if comment is not None and _parse_pragma_token(comment) is not None:
+            # On a multi-line statement the trailing comment sits on the last line,
+            # so mark the comment's own line as well as the line the statement starts on.
+            self.no_mutate_lines.add(self.get_metadata(PositionProvider, node).start.line)
+            self.no_mutate_lines.add(self.get_metadata(PositionProvider, comment).start.line)
+        return True
+
+    def visit_ParenthesizedWhitespace(self, node: cst.ParenthesizedWhitespace) -> bool | None:
+        # A comment ending a line inside brackets (a call, a literal, a parenthesized
+        # condition) belongs to this whitespace node, not to the statement's trailing
+        # whitespace, so visit_SimpleStatementLine never sees it.
+        if _parse_pragma_token(node.first_line.comment) == "bare":
             line = self.get_metadata(PositionProvider, node).start.line
             self.no_mutate_lines.add(line)
         return True

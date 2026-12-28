@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Any
+
+from mutmut.stats import format_line_ranges
+from mutmut.stats import parse_line_ranges
 
 
 @dataclass
@@ -21,6 +25,8 @@ class StatsResult:
     duration_by_test: dict[str, float]
     stats_time: float
     function_dependencies: dict[str, set[str]]
+    #: Lines of each mutated function that each test ran, see ``mutmut.reachability``
+    lines_by_function_and_test: dict[str, dict[str, set[int]]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a picklable dict (sets become lists)."""
@@ -30,6 +36,10 @@ class StatsResult:
             "duration_by_test": self.duration_by_test,
             "stats_time": self.stats_time,
             "function_dependencies": {k: list(v) for k, v in self.function_dependencies.items()},
+            "lines_by_function_and_test": {
+                function: {test: format_line_ranges(lines) for test, lines in lines_by_test.items()}
+                for function, lines_by_test in self.lines_by_function_and_test.items()
+            },
         }
 
     @classmethod
@@ -41,4 +51,8 @@ class StatsResult:
             duration_by_test=data["duration_by_test"],
             stats_time=data["stats_time"],
             function_dependencies={k: set(v) for k, v in data["function_dependencies"].items()},
+            lines_by_function_and_test={
+                function: {test: parse_line_ranges(lines) for test, lines in lines_by_test.items()}
+                for function, lines_by_test in data.get("lines_by_function_and_test", {}).items()
+            },
         )

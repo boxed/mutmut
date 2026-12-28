@@ -1,3 +1,9 @@
+import json
+import os
+import subprocess
+import sys
+
+import pytest
 from inline_snapshot import snapshot
 
 from tests.e2e.e2e_utils import run_mutmut_on_project
@@ -61,3 +67,50 @@ def test_mutate_only_covered_lines_result_snapshot():
             "mutants/src/mutate_only_covered_lines/omit_me.py.meta": {},
         }
     )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Forking not supported on Windows")
+def test_mutate_only_covered_lines_includes_forked_children(tmp_path):
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "tests").mkdir()
+    (project / "src" / "age.py").write_text(
+        "def native(age):\n    return age >= 18\n\ndef child_only(age):\n    return age >= 18\n"
+    )
+    (project / "tests" / "test_age.py").write_text(
+        "import os\n"
+        "from age import native, child_only\n"
+        "\n"
+        "def test_age():\n"
+        "    assert native(20)\n"
+        "    pid = os.fork()\n"
+        "    if not pid:\n"
+        "        os._exit(0 if child_only(18) else 1)\n"
+        "    assert os.waitpid(pid, 0)[1] == 0\n"
+    )
+    (project / "pyproject.toml").write_text(
+        "[tool.mutmut]\n"
+        'source_paths = ["src"]\n'
+        "mutate_only_covered_lines = true\n"
+        "\n"
+        "[tool.pytest.ini_options]\n"
+        'pythonpath = ["src"]\n'
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-m", "mutmut", "run", "--max-children", "1"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    meta = json.loads((project / "mutants" / "src" / "age.py.meta").read_text(encoding="utf-8"))
+    assert set(meta["exit_code_by_key"]) == {
+        "age.x_child_only__mutmut_1",
+        "age.x_child_only__mutmut_2",
+        "age.x_native__mutmut_1",
+        "age.x_native__mutmut_2",
+    }

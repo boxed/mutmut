@@ -16,16 +16,18 @@ libraries.
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
 import pickle
-import resource
 import select
 import signal
 import struct
+import subprocess
 import sys
 import time
 import traceback
+import warnings
 from abc import ABC
 from abc import abstractmethod
 from collections.abc import Callable
@@ -33,26 +35,55 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from queue import Empty
+from queue import Queue
+from threading import Thread
 from time import process_time
 from typing import Any
 from typing import NamedTuple
 from typing import TypeVar
+from typing import cast
 
 from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.models.results import StatsResult
 from mutmut.mutation.trampoline import set_mutant_under_test
+from mutmut.reachability import merge_line_data
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.runners.harness import PytestRunner
 from mutmut.runners.harness import TestRunner
 from mutmut.state import state
+from mutmut.stats import SUSPICIOUS_EXIT_CODE
 from mutmut.utils.logging_utils import get_log_file_path
 from mutmut.utils.logging_utils import get_logger
 from mutmut.utils.logging_utils import setup_file_logging
 from mutmut.utils.safe_setproctitle import safe_setproctitle as setproctitle
+from mutmut.workers.timeout import forget_timeout
 from mutmut.workers.timeout import register_timeout
 
+if sys.platform != "win32":
+    import resource
+
 T = TypeVar("T")
+
+# Reported for a mutant whose worker was killed for running too long ("timeout").
+_TIMEOUT_EXIT_CODE = 36
+# Windows reports a crashed process as an NTSTATUS error code, all of which are at least this.
+_FIRST_NTSTATUS_ERROR = 0xC0000000
+
+# A mutant that a warm worker has not killed by then goes to a new process. That is about what
+# starting the process takes, so a mutant that slow tests reach costs little more than without warm workers.
+_SECONDS_IN_WARM_WORKER = 1.0
+
+# How long a warm worker without work gets to finish pytest's session before it is killed.
+_SECONDS_TO_END = 10.0
+
+
+def _captured_output() -> str:
+    """Return the text collected by the active CatchOutput redirect, if any."""
+    strings = getattr(sys.stdout, "strings", None)
+    if strings is None:
+        strings = getattr(getattr(sys.stdout, "catcher", None), "strings", None)
+    return "".join(strings) if strings else ""
 
 
 def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
@@ -63,7 +94,57 @@ def _with_child_traceback(message: str, data: dict[str, Any] | None) -> str:
     return f"{message}\n\nTraceback from the child process:\n{child_traceback}"
 
 
-def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def _lead_own_process_group(pid: int) -> None:
+    """Make a forked mutant worker the leader of its own process group.
+
+    Both sides of the fork call this (the child with pid 0), so the group exists
+    before either relies on it. Processes the mutant's tests start join the group,
+    which lets ``_end_process_group`` find them after the worker has exited.
+    """
+    try:
+        os.setpgid(pid, 0)
+    except OSError:
+        pass  # The child has already exited.
+    if pid == 0:
+        # The new group is not the foreground group of the terminal, which stops such a process
+        # when it changes the terminal settings (SIGTTOU) or reads from it (SIGTTIN). A stopped
+        # worker never exits. Ignored, the settings change as before, and a read fails.
+        for sig in (signal.SIGTTOU, signal.SIGTTIN):
+            if signal.getsignal(sig) is signal.SIG_DFL:
+                signal.signal(sig, signal.SIG_IGN)
+
+
+def _drop_inherited_stop_handlers(*handlers: Any) -> None:
+    """Let SIGTERM/SIGHUP end a forked child again if it inherited one of ``handlers``.
+
+    Those handlers stop all of mutmut (or the whole fork server), not just the child.
+    Signals someone chose to ignore, such as nohup's SIGHUP, stay ignored.
+    """
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) in handlers:
+            signal.signal(sig, signal.SIG_DFL)
+
+
+def _end_process_group(pgid: int, sig: int = signal.SIGTERM) -> None:
+    """Signal whatever is left of a mutant worker's process group.
+
+    Workers end with ``os._exit()``, which skips atexit hooks, so process pools
+    started by tests (joblib/loky, multiprocessing) are never shut down and would
+    outlive every mutant. SIGTERM rather than SIGKILL lets their resource trackers
+    clean up shared memory when the workers' pipes close.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass  # Nothing is left in the group.
+
+
+def run_in_fork_with_result(
+    fn: Callable[..., Any],
+    *args: Any,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> Any:
     """Fork a child to run a function, return its result via pipe.
 
     The parent process stays clean - child's imports don't affect parent.
@@ -88,13 +169,24 @@ def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
         os.close(read_fd)
         try:
             result = fn(*args, **kwargs)
+            payload: dict[str, Any] = {"ok": True, "value": result}
+            if capture_output:
+                payload["output"] = _captured_output()
             with os.fdopen(write_fd, "wb") as f:
-                pickle.dump({"ok": True, "value": result}, f)
+                pickle.dump(payload, f)
             os._exit(0)
         except Exception as e:
             try:
                 with os.fdopen(write_fd, "wb") as f:
-                    pickle.dump({"ok": False, "error": str(e), "traceback": traceback.format_exc()}, f)
+                    pickle.dump(
+                        {
+                            "ok": False,
+                            "error": str(e),
+                            "traceback": traceback.format_exc(),
+                            "output": _captured_output(),
+                        },
+                        f,
+                    )
             except Exception:
                 pass
             os._exit(1)
@@ -123,10 +215,17 @@ def run_in_fork_with_result(fn: Callable[..., Any], *args: Any, **kwargs: Any) -
     if not data.get("ok"):
         raise ChildProcessError(_with_child_traceback(f"Child failed: {data.get('error', 'unknown')}", data))
 
+    if capture_output:
+        return data["value"], data.get("output", "")
     return data["value"]
 
 
-def run_in_fork(fn: Callable[..., int], *args: Any, **kwargs: Any) -> int:
+def run_in_fork(
+    fn: Callable[..., int],
+    *args: Any,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> Any:
     """Fork a child to run a function, return its exit code.
 
     Use for operations that only need pass/fail result (clean test, forced fail).
@@ -139,18 +238,40 @@ def run_in_fork(fn: Callable[..., int], *args: Any, **kwargs: Any) -> int:
     Returns:
         Exit code from the child process.
     """
+    output_read_fd: int | None = None
+    output_write_fd: int | None = None
+    if capture_output:
+        output_read_fd, output_write_fd = os.pipe()
+
     pid = os.fork()
     if pid == 0:
         # Child: run function and exit with its return code
+        if output_read_fd is not None:
+            os.close(output_read_fd)
         try:
             exit_code = fn(*args, **kwargs)
-            os._exit(exit_code if isinstance(exit_code, int) else 0)
         except Exception:
-            os._exit(1)
+            exit_code = 1
+        if output_write_fd is not None:
+            try:
+                os.write(output_write_fd, _captured_output().encode())
+            finally:
+                os.close(output_write_fd)
+        os._exit(exit_code if isinstance(exit_code, int) else 0)
 
-    # Parent waits for child
+    # Parent reads the output before waiting, so a large output cannot deadlock
+    # the child on the pipe buffer.
+    if output_write_fd is not None:
+        os.close(output_write_fd)
+    output = ""
+    if output_read_fd is not None:
+        with os.fdopen(output_read_fd, "rb") as output_file:
+            output = output_file.read().decode()
     _, status = os.waitpid(pid, 0)
-    return os.waitstatus_to_exitcode(status)
+    exit_code = os.waitstatus_to_exitcode(status)
+    if capture_output:
+        return exit_code, output
+    return exit_code
 
 
 # Pipe messaging. Length-prefixed frames read with raw os.read() rather than a
@@ -396,6 +517,7 @@ class ForkServerRunner(MutantRunner):
         pid = os.fork()
         if pid == 0:
             # Child: become the fork server.
+            _drop_inherited_stop_handlers(signal.default_int_handler)
             os.close(self.work_pipe_write)
             os.close(self.result_pipe_read)
             try:
@@ -529,17 +651,16 @@ class ForkServerRunner(MutantRunner):
         running: dict[int, ForkServerRunner.RunningChild] = {}
 
         def terminate(signum: int, frame: Any) -> None:
-            # The parent SIGTERMs us on Ctrl-C. Take the grandchildren down too,
-            # otherwise they are reparented to init and keep burning CPU until
-            # their RLIMIT_CPU fires.
+            # The parent SIGTERMs us on Ctrl-C, and a hangup reaches us directly.
+            # Take the grandchildren down too, otherwise they are reparented to
+            # init and keep burning CPU until their RLIMIT_CPU fires.
             for child_pid in list(running):
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _end_process_group(child_pid, signal.SIGKILL)
             os._exit(0)
 
         signal.signal(signal.SIGTERM, terminate)
+        if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:  # Keep running under nohup.
+            signal.signal(signal.SIGHUP, terminate)
 
         while True:
             self._reap_children(running, result_fd, forkserver_logger, sigchld_pipe_r, block=False)
@@ -577,6 +698,8 @@ class ForkServerRunner(MutantRunner):
             child_pid = os.fork()
             if child_pid == 0:
                 # Grandchild: run this mutant's tests under a CPU limit.
+                _lead_own_process_group(0)
+                _drop_inherited_stop_handlers(terminate)
                 worker_logger = get_logger(f"mutmut.forkserver.worker.{os.getpid()}")
                 worker_logger.debug(f"Starting {mutant_name} ({len(tests)} tests)")
 
@@ -589,11 +712,12 @@ class ForkServerRunner(MutantRunner):
                 try:
                     exit_code = test_runner.run_tests(mutant_name=mutant_name, tests=tests)
                 except Exception:
-                    exit_code = -1
+                    exit_code = SUSPICIOUS_EXIT_CODE
 
                 worker_logger.debug(f"Finished {mutant_name}: exit={exit_code}")
                 os._exit(exit_code)
 
+            _lead_own_process_group(child_pid)
             running[child_pid] = self.RunningChild(mutant_name, time.time(), wall_timeout)
             # A background thread sends SIGXCPU when the wall timeout expires.
             register_timeout(child_pid, wall_timeout)
@@ -633,16 +757,19 @@ class ForkServerRunner(MutantRunner):
                 return  # No children.
             if pid == 0:
                 return  # No more children ready.
+            # The pid is free for reuse now, so its wall timeout must not fire.
+            forget_timeout(pid)
 
             # Unknown pids (coverage helpers, pytest plugins, ...) are ignored.
             if pid not in running:
                 continue
 
             child = running.pop(pid)
+            _end_process_group(pid)
             exit_code = os.waitstatus_to_exitcode(status)
             duration = time.time() - child.start_time
             forkserver_logger.debug(f"Completed {child.mutant_name}: exit={exit_code} ({duration:.3f}s)")
-            send_message(result_fd, (child.mutant_name, exit_code))
+            send_message(result_fd, (child.mutant_name, exit_code, duration))
 
     def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
         if not tests:
@@ -653,9 +780,11 @@ class ForkServerRunner(MutantRunner):
 
         if self.work_pipe_write is None:
             raise RuntimeError("ForkServerRunner not started - call startup() first")
-        send_message(self.work_pipe_write, (mutant_name, list(tests), cpu_time_limit))
+        # Run fast tests first.
+        tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+        send_message(self.work_pipe_write, (mutant_name, tests_sorted, cpu_time_limit))
         self._pending.add(mutant_name)
-        self._pending_work[mutant_name] = (list(tests), cpu_time_limit, estimated_time, datetime.now())
+        self._pending_work[mutant_name] = (tests_sorted, cpu_time_limit, estimated_time, datetime.now())
 
     def has_capacity(self) -> bool:
         return len(self._pending) < self.max_workers
@@ -712,7 +841,7 @@ class ForkServerRunner(MutantRunner):
                 continue
 
             try:
-                mutant_name, exit_code = recv_message(self.result_pipe_read)
+                mutant_name, exit_code, duration = recv_message(self.result_pipe_read)
             except EOFError as err:
                 self._check_forkserver_alive()
                 raise ForkServerCrashError(exit_code=-1, lost_mutants=list(self._pending), crash_log=None) from err
@@ -720,7 +849,7 @@ class ForkServerRunner(MutantRunner):
             self._pending.discard(mutant_name)
             self._pending_work.pop(mutant_name, None)
 
-            return MutantResult(mutant_name=mutant_name, exit_code=exit_code, duration=0.0)
+            return MutantResult(mutant_name=mutant_name, exit_code=exit_code, duration=duration)
 
     def pending_count(self) -> int:
         # Queued no-test results are submitted work nobody has collected yet.
@@ -775,7 +904,10 @@ class ForkServerRunner(MutantRunner):
         def in_child() -> T:
             return operation(self.test_runner_class(**self.test_runner_args))
 
-        result: T = run_in_fork_with_result(in_child)
+        result: T
+        result, output = run_in_fork_with_result(in_child, capture_output=True)
+        if output:
+            sys.stdout.write(output)
         return result
 
     def _exit_code_from_child(self, operation: Callable[[TestRunner], int]) -> int:
@@ -784,7 +916,10 @@ class ForkServerRunner(MutantRunner):
         def in_child() -> int:
             return operation(self.test_runner_class(**self.test_runner_args))
 
-        return run_in_fork(in_child)
+        exit_code, output = cast(tuple[int, str], run_in_fork(in_child, capture_output=True))
+        if output:
+            sys.stdout.write(output)
+        return exit_code
 
     def collect_stats(self, tests: Iterable[str] | None) -> int:
         """Collect stats in a child, then merge what it measured back into state()."""
@@ -798,6 +933,7 @@ class ForkServerRunner(MutantRunner):
                 duration_by_test=dict(state().duration_by_test),
                 stats_time=state().stats_time or 0.0,
                 function_dependencies=dict(state().function_dependencies),
+                lines_by_function_and_test=state().lines_by_function_and_test,
             ).to_dict()
 
         result = StatsResult.from_dict(self._run_in_child(run_stats))
@@ -808,14 +944,13 @@ class ForkServerRunner(MutantRunner):
         state().stats_time = result.stats_time
         for k, v in result.function_dependencies.items():
             state().function_dependencies[k] = v
+        merge_line_data(state().lines_by_function_and_test, result.lines_by_function_and_test)
 
         return result.exit_code
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
         tests_list = list(tests)
-        return self._exit_code_from_child(
-            lambda child_runner: child_runner.run_tests(mutant_name=None, tests=tests_list)
-        )
+        return self._exit_code_from_child(lambda child_runner: child_runner.run_clean_tests(tests=tests_list))
 
     def run_forced_fail(self) -> int:
         return self._exit_code_from_child(lambda child_runner: child_runner.run_forced_fail())
@@ -853,6 +988,8 @@ class ForkRunner(MutantRunner):
         pid = os.fork()
         if pid == 0:
             # In the child.
+            _lead_own_process_group(0)
+            _drop_inherited_stop_handlers(signal.default_int_handler)
             set_mutant_under_test(mutant_name)
             setproctitle(f"mutmut: {mutant_name}")
 
@@ -867,10 +1004,14 @@ class ForkRunner(MutantRunner):
             if not self.debug:
                 sys.stdout = sys.stderr = open(os.devnull, "w")
 
-            result = self.test_runner.run_tests(mutant_name=mutant_name, tests=tests_sorted)
+            try:
+                result = self.test_runner.run_tests(mutant_name=mutant_name, tests=tests_sorted)
+            except Exception:
+                result = SUSPICIOUS_EXIT_CODE
             os._exit(result)
         else:
             # In the parent.
+            _lead_own_process_group(pid)
             cfg = config()
             wall_time_limit_s = (estimated_time + cfg.timeout_constant) * cfg.timeout_multiplier
             register_timeout(pid=pid, timeout_s=wall_time_limit_s)
@@ -884,9 +1025,16 @@ class ForkRunner(MutantRunner):
             return self._no_tests_results.pop(0)
 
         pid, wait_status = os.wait()
+        # Unknown pids are ignored, as in the fork server: processes started by the
+        # stats run in this process, or reparented to us when mutmut is PID 1.
+        while pid not in self._running:
+            pid, wait_status = os.wait()
         exit_code = os.waitstatus_to_exitcode(wait_status)
+        # The pid is free for reuse now, so its wall timeout must not fire.
+        forget_timeout(pid)
 
         worker = self._running.pop(pid)
+        _end_process_group(pid)
         duration = (datetime.now() - worker.start_time).total_seconds()
         return MutantResult(mutant_name=worker.mutant_name, exit_code=exit_code, duration=duration)
 
@@ -918,13 +1066,423 @@ class ForkRunner(MutantRunner):
         return self.test_runner.run_stats(tests=tests or [])
 
     def run_clean_tests(self, tests: Iterable[str]) -> int:
-        return self.test_runner.run_tests(mutant_name=None, tests=tests)
+        return self.test_runner.run_clean_tests(tests=tests)
 
     def run_forced_fail(self) -> int:
         return self.test_runner.run_forced_fail()
 
     def list_all_tests(self) -> ListAllTestsResult:
         return self.test_runner.list_all_tests()
+
+
+@dataclass
+class _SpawnedJob:
+    """A mutant being tested by a SpawnRunner worker process."""
+
+    process: subprocess.Popen[str]
+    mutant_name: str
+    start_time: datetime
+    deadline: float
+    timed_out: bool = False
+
+
+class SpawnRunner(MutantRunner):
+    """Runner that tests each mutant in a freshly started Python process.
+
+    Needs no os.fork(), so it is the one that works on Windows. A new process inherits
+    nothing, so each worker pays for the interpreter start, the pytest import and the
+    test collection itself. To hide part of that, a replacement worker is started as
+    soon as a result is collected, and imports pytest while it waits for its mutant.
+
+    There is no CPU-time limit here, only the wall-clock one.
+    """
+
+    def __init__(self, *, max_workers: int, test_runner: TestRunner, debug: bool = False) -> None:
+        self.max_workers = max_workers
+        self.test_runner = test_runner
+        self.debug = debug
+        self._accepting_work = True
+        self._idle: list[subprocess.Popen[str]] = []
+        self._running: dict[int, _SpawnedJob] = {}  # pid -> job
+        self._exited_pids: Queue[int] = Queue()
+        self._no_tests_results: list[MutantResult] = []
+
+    def startup(self) -> None:
+        """No-op: workers are started when there is work for them."""
+
+    def _start_worker(self) -> subprocess.Popen[str]:
+        output = None if self.debug else subprocess.DEVNULL
+        return subprocess.Popen(
+            [sys.executable, "-m", "mutmut.workers.spawn_worker"],
+            stdin=subprocess.PIPE,
+            stdout=output,
+            stderr=output,
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _send_job(process: subprocess.Popen[str], job: str) -> None:
+        assert process.stdin is not None
+        try:
+            process.stdin.write(job)
+            process.stdin.close()
+        except OSError:
+            pass  # The worker died while idle, or was killed. Its exit code is reported like any other result.
+
+    def _report_exit(self, process: subprocess.Popen[str]) -> None:
+        process.wait()
+        self._exited_pids.put(process.pid)
+
+    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
+        if not tests:
+            self._no_tests_results.append(MutantResult(mutant_name=mutant_name, exit_code=33, duration=0.0))
+            return
+
+        process = self._idle.pop() if self._idle else self._start_worker()
+        # Run fast tests first.
+        tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+        # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
+        job = json.dumps({"mutant_name": mutant_name, "tests": tests_sorted}) + "\n"
+        # A worker reads its job only once it has imported pytest. A job larger than the pipe
+        # buffer (4 KiB on Windows) would block this thread until then, and no other worker
+        # would get a job meanwhile.
+        Thread(target=self._send_job, args=(process, job), daemon=True).start()
+
+        cfg = config()
+        wall_time_limit_s = (estimated_time + cfg.timeout_constant) * cfg.timeout_multiplier
+        self._running[process.pid] = _SpawnedJob(
+            process=process,
+            mutant_name=mutant_name,
+            start_time=datetime.now(),
+            deadline=time.monotonic() + wall_time_limit_s,
+        )
+        Thread(target=self._report_exit, args=(process,), daemon=True).start()
+
+    def has_capacity(self) -> bool:
+        return len(self._running) < self.max_workers
+
+    def _kill_timed_out_workers(self) -> None:
+        now = time.monotonic()
+        for job in self._running.values():
+            if not job.timed_out and job.deadline <= now:
+                job.timed_out = True
+                job.process.kill()
+
+    def wait_for_result(self, timeout: float | None = None) -> MutantResult:
+        if self._no_tests_results:
+            return self._no_tests_results.pop(0)
+        if not self._running:
+            raise ChildProcessError("No mutant is being tested")
+
+        while True:
+            self._kill_timed_out_workers()
+            try:
+                # A blocked Queue.get() cannot be interrupted by Ctrl-C on Windows, so wake up regularly.
+                pid = self._exited_pids.get(timeout=1.0)
+            except Empty:
+                continue
+            return self._result_of_exited(pid)
+
+    def _result_of_exited(self, pid: int) -> MutantResult:
+        job = self._running.pop(pid)
+        if self._accepting_work:
+            self._idle.append(self._start_worker())
+
+        exit_code = job.process.returncode
+        if job.timed_out:
+            exit_code = _TIMEOUT_EXIT_CODE
+        elif exit_code >= _FIRST_NTSTATUS_ERROR:
+            exit_code = -11  # Reported as "segfault", like a SIGSEGV death on POSIX.
+        duration = (datetime.now() - job.start_time).total_seconds()
+        return MutantResult(mutant_name=job.mutant_name, exit_code=exit_code, duration=duration)
+
+    def pending_count(self) -> int:
+        return len(self._running) + len(self._no_tests_results)
+
+    def signal_work_complete(self) -> None:
+        self._accepting_work = False
+
+    def _stop_idle_workers(self) -> None:
+        for process in self._idle:
+            process.kill()
+            process.wait()
+            assert process.stdin is not None
+            process.stdin.close()
+        self._idle.clear()
+
+    def stop_all_workers(self) -> None:
+        self._accepting_work = False
+        for job in self._running.values():
+            job.process.kill()
+        self._stop_idle_workers()
+
+    def shutdown(self) -> None:
+        self._accepting_work = False
+        while self._running:
+            self.wait_for_result()
+        self._stop_idle_workers()
+
+    def collect_stats(self, tests: Iterable[str] | None) -> int:
+        return self.test_runner.run_stats(tests=tests or [])
+
+    def run_clean_tests(self, tests: Iterable[str]) -> int:
+        return self.test_runner.run_clean_tests(tests=tests)
+
+    def run_forced_fail(self) -> int:
+        return self.test_runner.run_forced_fail()
+
+    def list_all_tests(self) -> ListAllTestsResult:
+        return self.test_runner.list_all_tests()
+
+
+@dataclass
+class _WarmJob:
+    mutant_name: str
+    tests: list[str]
+    cpu_time_limit: int
+    estimated_time: float
+    start_time: datetime
+
+
+@dataclass
+class _WarmWorker:
+    process: subprocess.Popen[str]
+    job: _WarmJob | None = None
+    job_seconds: float = 0.0
+    deadline: float = 0.0
+    is_ready: bool = False
+    mutants_tested: int = 0
+
+
+class WarmSpawnRunner(SpawnRunner):
+    """SpawnRunner that first shows each mutant to a warm worker, which tests many mutants.
+
+    A warm worker (``warm_worker``) has pytest imported and the tests collected. Its mutants
+    share a process, so it is only believed when it proves a kill. SpawnRunner tests every
+    other mutant in a new process.
+    """
+
+    def __init__(
+        self, *, max_workers: int, test_runner: TestRunner, mutants_per_worker: int, debug: bool = False
+    ) -> None:
+        super().__init__(max_workers=max_workers, test_runner=test_runner, debug=debug)
+        self.mutants_per_worker = mutants_per_worker
+        self._warm: dict[int, _WarmWorker] = {}
+        self._ending: list[subprocess.Popen[str]] = []
+        # A process with a message of that warm worker, or with None when it has ended. Not its
+        # pid, which the OS may have given to a new worker by the time the event is handled.
+        self._events: Queue[tuple[subprocess.Popen[str], dict[str, bool] | None]] = Queue()
+        self._kills = 0
+        self._lost_workers = 0
+        self._refused: set[str] = set()
+        self._missed_kills = 0
+
+    def _warm_workers_pay_off(self) -> bool:
+        """False once too many died or hung, or hardly any mutant that is killed is killed by them."""
+        # A new one has to collect all tests again. A missed kill only costs the time of a few tests.
+        too_many_lost = self._lost_workers > self._kills // 10 + self.max_workers
+        too_many_missed = self._missed_kills > 10 * (self._kills + self.max_workers)
+        return not (too_many_lost or too_many_missed)
+
+    def _warn_if_they_do_not(self) -> None:
+        if not self._warm_workers_pay_off():
+            warnings.warn(
+                "spawn_mutants_per_worker does not work for these tests (debug = true shows their output)."
+                " Using a new process per mutant."
+            )
+
+    def _start_warm_worker(self) -> _WarmWorker:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "mutmut.workers.warm_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None if self.debug else subprocess.DEVNULL,
+            encoding="utf-8",
+        )
+        Thread(target=self._read_messages, args=(process,), daemon=True).start()
+        worker = self._warm[process.pid] = _WarmWorker(process)
+        return worker
+
+    def _read_messages(self, process: subprocess.Popen[str]) -> None:
+        assert process.stdout is not None
+        with process.stdout:
+            try:
+                for line in process.stdout:
+                    self._events.put((process, json.loads(line)))
+            except ValueError:  # Something else wrote there, such as a sitecustomize module.
+                process.kill()
+        self._report_exit(process)
+
+    def _report_exit(self, process: subprocess.Popen[str]) -> None:
+        process.wait()
+        self._events.put((process, None))
+
+    @staticmethod
+    def _send_warm_job(process: subprocess.Popen[str], line: str) -> None:
+        assert process.stdin is not None
+        try:
+            process.stdin.write(line)
+            process.stdin.flush()
+        except (OSError, ValueError):
+            pass  # The worker died or was killed, which _read_messages reports.
+
+    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
+        quick_tests, seconds = self._quick_tests(tests)
+        if not quick_tests or not self._warm_workers_pay_off():
+            super().submit(mutant_name, tests, cpu_time_limit, estimated_time)
+            return
+        worker = next((w for w in self._warm.values() if w.job is None), None) or self._start_warm_worker()
+        worker.job = _WarmJob(mutant_name, tests, cpu_time_limit, estimated_time, start_time=datetime.now())
+        worker.job_seconds = seconds
+        self._set_deadline(worker)
+        job = {
+            "mutant_name": mutant_name,
+            "tests": quick_tests,
+            "seconds": _SECONDS_IN_WARM_WORKER,
+            # Tight, since a mutant that hangs is tested again with the real time limit.
+            "seconds_per_call": 2 + 5 * seconds,
+        }
+        line = json.dumps(job) + "\n"
+        # In a thread for the same reason as in SpawnRunner.submit().
+        Thread(target=self._send_warm_job, args=(worker.process, line), daemon=True).start()
+
+    @staticmethod
+    def _quick_tests(tests: list[str]) -> tuple[list[str], float]:
+        """The fastest tests, as many as a warm worker has time for, and how long they take."""
+        quick_tests: list[str] = []
+        seconds = 0.0
+        for test in sorted(tests, key=lambda test_name: state().duration_by_test[test_name]):
+            if seconds + state().duration_by_test[test] > _SECONDS_IN_WARM_WORKER:
+                break
+            seconds += state().duration_by_test[test]
+            quick_tests.append(test)
+        return quick_tests, seconds
+
+    def _set_deadline(self, worker: _WarmWorker) -> None:
+        cfg = config()
+        # A ready worker runs the tests up to three times. Before that it collects all tests, which may take long.
+        seconds = 3 * worker.job_seconds if worker.is_ready else sum(state().duration_by_test.values())
+        worker.deadline = time.monotonic() + (seconds + cfg.timeout_constant) * cfg.timeout_multiplier
+
+    def _busy(self) -> int:
+        return len(self._running) + sum(worker.job is not None for worker in self._warm.values())
+
+    def has_capacity(self) -> bool:
+        return self._busy() < self.max_workers
+
+    def pending_count(self) -> int:
+        return self._busy() + len(self._no_tests_results)
+
+    def _test_in_new_process(self, job: _WarmJob) -> None:
+        super().submit(job.mutant_name, job.tests, job.cpu_time_limit, job.estimated_time)
+        # The time in the warm worker counts too.
+        next(reversed(self._running.values())).start_time = job.start_time
+
+    def _lose(self, worker: _WarmWorker) -> None:
+        """Go on without a warm worker that died or hangs."""
+        del self._warm[worker.process.pid]
+        worker.process.kill()
+        self._close_stdin(worker.process)
+        if worker.job is None:
+            return
+        self._lost_workers += 1
+        self._test_in_new_process(worker.job)
+        self._warn_if_they_do_not()
+
+    def _dismiss(self, worker: _WarmWorker) -> None:
+        """Let an idle warm worker end by itself, so that it removes its temporary files."""
+        del self._warm[worker.process.pid]
+        self._close_stdin(worker.process)
+        self._ending = [process for process in self._ending if process.poll() is None]
+        if len(self._ending) >= self.max_workers:
+            self._ending.pop(0).kill()  # It hangs.
+        self._ending.append(worker.process)
+
+    @staticmethod
+    def _close_stdin(process: subprocess.Popen[str]) -> None:
+        def close() -> None:
+            assert process.stdin is not None
+            try:
+                process.stdin.close()
+            except OSError:
+                pass  # The process has died, with a job that it did not read.
+
+        # Closing waits for a write that is still blocked, as long as a process the tests started holds the pipe.
+        Thread(target=close, daemon=True).start()
+
+    def wait_for_result(self, timeout: float | None = None) -> MutantResult:
+        if self._no_tests_results:
+            return self._no_tests_results.pop(0)
+        if not self._busy():
+            raise ChildProcessError("No mutant is being tested")
+
+        while True:
+            self._kill_timed_out_workers()
+            for worker in list(self._warm.values()):
+                if worker.job is not None and worker.deadline <= time.monotonic():
+                    self._lose(worker)
+            try:
+                process, message = self._events.get(timeout=1.0)
+            except Empty:
+                continue
+            job = self._running.get(process.pid)
+            if job is not None and job.process is process:
+                result = self._result_of_exited(process.pid)
+                if result.mutant_name in self._refused:
+                    self._refused.remove(result.mutant_name)
+                    self._missed_kills += result.exit_code == 1
+                    self._warn_if_they_do_not()
+                return result
+            worker_or_none = self._warm.get(process.pid)
+            if worker_or_none is not None and worker_or_none.process is process:
+                killed = self._handle_message(worker_or_none, message)
+                if killed is not None:
+                    return killed
+
+    def _handle_message(self, worker: _WarmWorker, message: dict[str, bool] | None) -> MutantResult | None:
+        if message is None:
+            self._lose(worker)
+            return None
+        if "ready" in message:
+            worker.is_ready = True
+            self._set_deadline(worker)
+            return None
+        job, worker.job = worker.job, None
+        assert job is not None
+        worker.mutants_tested += 1
+        if worker.mutants_tested >= self.mutants_per_worker:
+            self._dismiss(worker)
+        if not message["killed"]:
+            self._refused.add(job.mutant_name)
+            self._test_in_new_process(job)
+            return None
+        self._kills += 1
+        duration = (datetime.now() - job.start_time).total_seconds()
+        return MutantResult(mutant_name=job.mutant_name, exit_code=1, duration=duration)
+
+    def stop_all_workers(self) -> None:
+        super().stop_all_workers()
+        for process in self._ending:
+            process.kill()
+        for worker in self._warm.values():
+            worker.process.kill()
+            self._close_stdin(worker.process)
+        self._warm.clear()
+
+    def shutdown(self) -> None:
+        self._accepting_work = False
+        while self._busy():
+            self.wait_for_result()
+        self._stop_idle_workers()
+        for worker in list(self._warm.values()):
+            self._dismiss(worker)
+        deadline = time.monotonic() + _SECONDS_TO_END
+        for process in self._ending:
+            try:
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def get_mutant_runner(max_workers: int = 1) -> MutantRunner:
@@ -947,6 +1505,17 @@ def get_mutant_runner(max_workers: int = 1) -> MutantRunner:
             debug=config().debug,
             max_restarts=config().max_forkserver_restarts,
         )
+
+    if config().process_isolation == ProcessIsolation.SPAWN:
+        # A warm worker stops at the first test that fails, so it cannot record all killers.
+        if config().spawn_mutants_per_worker > 1 and not config().record_all_killers:
+            return WarmSpawnRunner(
+                max_workers=max_workers,
+                test_runner=PytestRunner(),
+                mutants_per_worker=config().spawn_mutants_per_worker,
+                debug=config().debug,
+            )
+        return SpawnRunner(max_workers=max_workers, test_runner=PytestRunner(), debug=config().debug)
 
     pytest_runner = PytestRunner()
     pytest_runner.prepare_main_test_run()

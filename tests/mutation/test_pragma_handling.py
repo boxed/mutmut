@@ -113,6 +113,66 @@ def foo():
         assert ignored_code.ignore_node_lines == set()
 
 
+class TestMultiLineStatementPragma:
+    """A pragma at the end of a line inside brackets suppresses that line."""
+
+    def test_call_argument(self):
+        source = """
+def foo(a, b):
+    return max(
+        a + 1,  # pragma: no mutate
+        b - 1,
+    )
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4}
+        assert ignored_code.ignore_node_lines == set()
+
+    def test_dict_entry(self):
+        source = """
+def foo(a):
+    return {
+        "x": a * 2,  # pragma: no mutate
+        "y": a * 3,
+    }
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4}
+
+    def test_parenthesized_condition(self):
+        source = """
+def foo(a, b):
+    if (
+        a > 1  # pragma: no mutate
+        and b > 1
+    ):
+        return 1
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4}
+
+    def test_other_comment_inside_brackets_ignored(self):
+        source = """
+def foo(a, b):
+    return max(
+        a + 1,  # just a comment
+        b - 1,
+    )
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == set()
+
+    def test_closing_line_of_statement(self):
+        source = """
+def foo(a, b):
+    return max(
+        a + 1,
+        b * 2)  # pragma: no mutate
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {3, 5}
+
+
 class TestMatchCasePragma:
     """Tests for pragmas on `match` and `case` headers."""
 
@@ -564,6 +624,13 @@ def foo():
         ignored_code = _parse_ignored_code("test.py", source)
         assert ignored_code.ignore_pattern_lines == {3}
 
+    def test_do_not_mutate_pattern_after_a_form_feed(self, patch_config):
+        """A form feed line does not shift the line a pattern matches; libcst does not count it as a break."""
+        source = "\x0c\nlogger.info('Hello world')\n"
+        patch_config("do_not_mutate_patterns", [r"logger\.\w+\("])
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.ignore_pattern_lines == {2}
+
 
 class TestCoverageExcludedLines:
     """Tests for folding coverage.py's excluded lines into the ignored ones."""
@@ -599,3 +666,40 @@ def foo(tok):
         ignored_code = _parse_ignored_code_with_exclusions("test.py", source, {1})
 
         assert ignored_code.ignore_node_lines == {1}
+
+
+class TestNodePatterns:
+    """Tests for the nodes that `do_not_mutate_node_patterns` selects."""
+
+    SOURCE = """
+def main(parser):
+    # the texts are not tested
+    parser.add_argument("x", choices=C, help="h")
+    if not parser: raise ValueError("no parser")
+"""
+
+    @pytest.mark.parametrize(
+        "pattern, node_type, code",
+        [
+            (r"\bhelp=", cst.Arg, 'help="h"'),
+            (r'"h"', cst.SimpleString, '"h"'),
+            (r"\.add_argument\(", cst.Call, 'parser.add_argument("x", choices=C, help="h")'),
+            (r"raise \w+", cst.Raise, 'raise ValueError("no parser")'),
+            (r"def main\(", cst.FunctionDef, SOURCE.lstrip()),
+            (r"# the texts", cst.Comment, "# the texts are not tested"),
+        ],
+    )
+    def test_selects_smallest_node_that_contains_the_match(self, patch_config, pattern, node_type, code):
+        patch_config("do_not_mutate_node_patterns", [pattern])
+
+        (node,) = _parse_ignored_code("test.py", self.SOURCE).ignore_pattern_nodes
+
+        assert isinstance(node, node_type)
+        assert cst.Module([]).code_for_node(node) == code
+
+    def test_selects_one_node_per_match(self, patch_config):
+        patch_config("do_not_mutate_node_patterns", [r"\b(choices|help)=", r'"\w+"'])
+
+        nodes = _parse_ignored_code("test.py", self.SOURCE).ignore_pattern_nodes
+
+        assert sorted(cst.Module([]).code_for_node(node) for node in nodes) == ['"h"', '"x"', "choices=C, ", 'help="h"']

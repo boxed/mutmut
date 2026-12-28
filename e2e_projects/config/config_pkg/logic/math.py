@@ -18,3 +18,6 @@ def call_depth_five():
 
 def func_with_no_tests():
     return 420
+
+def func_with_ignored_argument(value):
+    return round(value, ndigits=1)

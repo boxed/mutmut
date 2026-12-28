@@ -9,7 +9,7 @@ Phases of ``mutmut run``
 Generating mutants
 ^^^^^^^^^^^^^^^^^^
 
-This phase creates a ``./mutants/`` directory, which will be used by all following phases.
+This phase creates the mutants directory (``./mutants/`` by default, configurable via ``mutants_dir``), which will be used by all following phases.
 
 We start by copying ``source_paths`` to ``mutants/`` and then mutate the ``*.py`` files in there. Finally, we also copy ``also_copy`` paths to ``mutants/``, including the (guessed) test directories and some project files.
 
@@ -26,7 +26,7 @@ do not survive.
 Collecting tests and stats
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-We collect a list of all tests and execute them. In this test run, we track which tests would execute which mutants, and how long they take. We use both stats for performance optimizations later on. The results are stored in ``mutants/mutmut-stats.json`` and global variables.
+We collect a list of all tests and execute them. In this test run, we track which tests would execute which mutants, and how long they take. We use both stats for performance optimizations later on. The results are stored in ``mutants/mutmut-stats.json`` and global variables. On Python 3.12 and later, ``mutmut.reachability`` also records with ``sys.monitoring`` which lines of each mutated function every test runs, so that a mutant only gets the tests that run the statement it changes.
 
 
 Collecting mutation results
@@ -39,6 +39,8 @@ Running clean tests
 ^^^^^^^^^^^^^^^^^^^
 
 This step verifies that the test setup works. We disable all mutants and run all tests. As the tests use the original versions, this *should* succeed.
+
+This step and the next only gate the mutants that are tested. When there is none, such as on a re-run with nothing changed, both are skipped.
 
 
 Running forced fail test
@@ -64,7 +66,14 @@ stats. ``ForkServerRunner`` instead keeps the main process free of pytest: it fo
 dedicated fork server child, and that child imports pytest once and forks a worker per
 mutant, streaming results back over a length-prefixed pipe. That extra generation exists
 for test setups that are not fork-safe, where inheriting the main process would hang or
-crash the workers.
+crash the workers. ``SpawnRunner`` is for Windows, which cannot fork: it starts a new
+Python process per mutant (``src/mutmut/workers/spawn_worker.py``), hands it the mutant
+and its tests on stdin, and reads the verdict from its exit code. With
+``spawn_mutants_per_worker``, ``WarmSpawnRunner`` first shows each mutant to a worker that
+tests many of them (``src/mutmut/workers/warm_worker.py``). Since those share a process,
+such a worker only reports a kill that it has confirmed by switching the mutant off and on
+again, with the project's state put back in between (``project_state.py``). Every other
+mutant goes to ``SpawnRunner``.
 
 The runner also owns the surrounding test operations (stats collection, clean tests,
 forced fail, test listing) so that, under ``forkserver``, those too can run in short-lived

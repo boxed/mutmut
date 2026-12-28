@@ -1,6 +1,146 @@
 Changelog
 ---------
 
+Unreleased
+~~~~~~~~~~
+
+* Treat a bare string for a list config in ``pyproject.toml`` (such as ``source_paths = "src"``) as a one-item list, like ``setup.cfg``, instead of iterating it character by character
+* Fix an edited source file keeping its old mutants and results if a tool set the file's old modification time again. Mutmut now compares the content of Python source files, and generates existing mutants once more to save what they were made from. Results of unchanged functions are kept. A ``check_only_ctime`` config reads only the files whose ``ctime`` changed, for projects where reading all of them is slow (`#728`)
+* Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
+* Faster ``mutmut run`` for source files with many mutants: mutmut writes the results of a file after each of its mutants, which now takes about a quarter of the time. The ``.meta`` files in the mutants directory are no longer indented
+* Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
+* Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
+* Add a ``do_not_mutate_node_patterns`` config. Its regexes skip the smallest node of the syntax tree that contains a match: ``'\bhelp='`` skips one argument of a call, and ``'logger\.\w+\('`` skips a whole call. ``do_not_mutate_patterns`` skips every expression on a matched line (`#713`)
+* Add ``mutmut export-html``, which writes a static HTML report of the last run with one page per source file: the source with the lines that have mutants highlighted, and the diff of each mutant under the line it changes. Pass files or directories to report on only those (`#193`)
+* Add ``mutmut junitxml``, which prints the results of the last run as JUnit XML with one test case per mutant: a survived mutant is a failure, and a timeout, a segfault or a pytest error an error, each with its diff. ``--suspicious-policy`` and ``--untested-policy`` say how suspicious and untested mutants are reported (`#344`)
+* Show the number of mutants that made the tests segfault (💥) in the progress line of ``mutmut run`` when there is one. They were in none of its counts. The README now says what each emoji means (`#560`)
+* Report a mutant that makes pytest fail with an internal error as "pytest error" (🚨) instead of killed, since no test failed. Like a segfault, it no longer counts as killed in the mutation score of ``mutmut badge``. Results of earlier runs are shown this way too (`#722`)
+* Add ``mutmut run --exit-code``, which makes the exit code say what the run found, with the codes of mutmut 2 added together: 2 if a mutant survived (or has no tests), 4 if one timed out, 8 if one is suspicious, 16 if one segfaulted, and 32 if one made pytest itself fail. 1 means mutmut failed or was stopped. Without the flag nothing changes (`#442`)
+* Faster start of each mutant's process with ``process_isolation = "spawn"``, the default on Windows: mutated code and the worker no longer import libcst, which only generating mutants needs. That takes about 0.3 s off every worker start (`#694`)
+* Run only the tests that reach the line a mutant changes. On Python 3.12 and later the stats run records with ``sys.monitoring`` which lines of each mutated function every test runs. A mutant then gets only the tests that ran the statement it changes, and a mutant on a line that no test runs is reported as "no tests" without running anything. The line data of a function is only used while its source is the same as in the stats run; older Pythons keep the mapping per function
+* Faster ``process_isolation = "spawn"``, the default on Windows: each worker gets its job from a background thread. A job larger than the pipe buffer (4 KiB on Windows) blocked mutmut until the new worker had imported pytest, so few workers ran at once (`#693`)
+* Also mutate the methods of nested classes (`#682`)
+* Add a ``spawn_mutants_per_worker`` config, which makes ``process_isolation = "spawn"``, the default on Windows, about 2 to 3 times faster on projects where most mutants are killed. A worker then collects the tests once and tests that many mutants. It only settles a mutant when a test fails with it, passes without it and fails with it again; every other mutant is still tested in a new process (`#705`)
+* Mutate decorated functions. The decorators stay on the trampoline only, so they run once as without mutmut, and their arguments are not mutated. Still skipped: ``@overload``, ``.setter``/``.getter``/``.deleter`` and ``.register``, which define several functions under one name, caching decorators (``cache``, ``lru_cache``, ``cached_property``), and decorators that compile the function (numba's ``jit``/``njit``/``vectorize``, ``torch.jit.script``) (`#387`, `#623`)
+* Mutate floats below 1e-5 or above 1e5 by doubling them instead of adding one, which gave a mutant identical to the original for literals like ``1e16`` (`#238`, `#690`)
+* Stop with an error when the forced fail check can't run any test (a pytest internal error, or no tests collected) instead of going on as if it had passed (`#647`, `#649`)
+* Stop with an error when the type checker fails to run (an unknown flag, a crash) instead of reading its empty output as no type errors (`#669`)
+* Fix files with unchanged source keeping their old mutants after a change of ``disable_mutation_types`` or ``do_not_mutate_patterns`` (`#716`)
+* Fix a mutant that makes a test module or a ``conftest.py`` fail to import reported as suspicious under ``spawn`` or ``forkserver`` without collection warmup, instead of killed (`#679`)
+* Fix the warning about changed dependency files, which said that cached results were kept although mutmut had reset them because its config changed. ``mutmut run`` now says how many mutants it re-tests for this reason (`#718`)
+* Fix the line data of a function being reused after its source changed when a form feed, or another character that ``str.splitlines`` treats as a line break and Python does not, stands above it, which could leave out the test that kills a mutant. ``do_not_mutate_patterns`` also matched the wrong lines after such a character
+* Fix a function whose module a test reloads having no lines recorded after the reload, so the test could be left out for a mutant on a line it ran only after the reload
+* Fix the lines of a method recorded from a wrapper when a class decorator wraps the methods with ``functools.wraps``, so the test that kills a mutant could be left out and a test that never reaches its line kept. A wrapper that takes the name of the function it wraps but not its ``__wrapped__``, or whose ``__wrapped__`` chain loops, has no lines recorded, and its mutants get every test that calls it
+* Fix the mutants of a decorated function getting no tests, or the wrong ones, on Python 3.12 and later. Its lines were counted from its first decorator, but the copy the stats run records only keeps ``staticmethod`` and ``classmethod``, so the lines did not match the source. They are now counted from ``def``
+* Fix ``process_isolation = "forkserver"`` storing a duration of 0 for every mutant, so ``mutmut browse`` showed no times
+* Fix the wall-clock timeout sending ``SIGXCPU`` to a pid after its worker had exited, when the OS may have given that pid to another process. One refused signal (``PermissionError``) also stopped every later wall-clock timeout of the run (`#670`)
+* Fix ``__defaults__`` and ``__kwdefaults__`` of mutated functions being ``None`` since 3.6.0 (`#691`)
+* Fix test files deleted from the project still running from the mutants directory (`#636`)
+* Fix the stats run failing when a test starts a fresh Python process in the mutants directory and ``mutants_dir`` is an absolute path, or a relative one that points back to that directory: the process read the config mutmut copied there and rejected its ``mutants_dir`` (`#698`)
+* Fix ``mutmut print-time-estimates`` deleting the map of which tests cover which functions from the stats cache (`#689`)
+* Fix stale results after a function changes: re-test the cached mutants of every function that shares a test with a changed or deleted function. A test such as ``y = g(x); assert f(y) == expected`` kills the mutants of ``g`` through ``f``, which ``g`` never calls, so a change that weakens ``f`` could leave a stale "killed" verdict on ``g`` (`#597`)
+* Fix processes that a mutant's tests start and never stop, such as a joblib or multiprocessing pool, outliving the run. Each mutant's worker now leads its own process group, which mutmut ends once the worker has exited. ``SIGTERM`` and ``SIGHUP`` stop a run the way Ctrl-C does. Fix ``process_isolation = "fork"`` crashing with ``KeyError`` when a process that is not a worker exits, e.g. with mutmut as PID 1 in a container (`#584`)
+* Fix source files deleted from the project staying in the mutants directory, where tests could still import them (`#472`)
+* Fix ``mutmut run`` crashing on a socket or a named pipe in a source path or an ``also_copy`` directory. Such files are left out of the mutants directory (`#517`)
+* Fix ``mutate_only_covered_lines`` leaving out mutants when a file is mutated again in a later run: coverage was measured on the mutated code of the last run, whose lines are not those of the source, so covered lines looked uncovered and a re-run had fewer mutants than a run from scratch. A source file that changed is now copied again before coverage is measured. This also brings a changed data file in a source path to the mutants directory, where the copy of the first run used to stay (`#555`)
+* Fix a function that is new in a re-run, or newly called by a changed function, reported as "no tests" though a test reaches it, when no test file changed. The tests that reach a changed function are now run again to record which functions they reach
+* Fix ``type_check_command`` ending the run with ``Could not find mutant for type error`` when a type error is outside the mutants, e.g. when the source itself has a type error, or when mypy takes the type of an attribute from a mutant like ``self.x = 1`` and then reports the methods above it. A mutant is now filtered out only for a type error that the unmutated copy of its function does not have in the same place; other errors filter out no mutant (`#541`)
+* Fix ``python -m mutmut run`` on Windows, which stopped while generating mutants with ``A worker process died unexpectedly``. The ``mutmut`` command was not affected
+* Copy ``manage.py`` to the mutants directory by default. Without it, pytest-django found the ``manage.py`` of the project directory and put that directory first on the Python path, so the tests of a Django project ran the code that is not mutated and the run stopped with "could not find any test case for any mutant" (`#456`)
+* Explain how to use ``only_mutate`` when the stats run fails and ``source_paths`` names a single file inside a package, whose other modules are then not copied (`#723`)
+* Fix ``mutate_only_covered_lines`` leaving out mutants on lines that only run in a child process that a test forks, such as a ``multiprocessing.Process``. The workers of a ``multiprocessing.Pool`` count only after ``close()`` and ``join()``, since leaving its ``with`` block terminates them (`#730`)
+* Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
+* Fix mutants reported as survived, or as having no tests, when only a child process that a test forks calls their function. Rebuild existing stats once to record those calls (`#687`)
+* Document how to use mutmut with Django (`#456`, `#503`, `#504`)
+* Fix ``also_copy`` files whose directory doesn't exist in the mutants directory failing to copy (`#674`)
+* Fix ``mutmut run`` stopping with ``SyntaxError: 'break', 'continue' and 'return' cannot appear in an except* block`` when a function has a loop with ``break`` inside ``except*``. ``break`` is no longer mutated to ``return`` there, nor in a loop in the body of a class defined inside a function
+* Fix type checking of module-level ``@overload`` functions: the mutant dict no longer separates the overloads from the implementation (`#663`, `#668`)
+* Fix ``mutmut apply``, ``show`` and ``browse`` using the first ``@overload`` stub instead of the implementation (`#671`)
+* Faster "Generating mutants" when files have not changed since the last run, and for files that are not mutated: they are handled without starting a worker process. Under the spawn start method, the only one on Windows, every worker started a new Python that imported all of mutmut (`#703`)
+
+3.10.0
+~~~~~~
+
+* Add a ``pytest_add_cli_args_clean_run`` config for pytest arguments of the clean run alone. The stats run and the run of each mutant leave them out, so the clean run of a large suite can spread over pytest-xdist workers with ``["-n", "auto"]``
+
+* Add a ``pytest_add_cli_args_stats_run`` config for pytest arguments of the stats run alone. Under pytest-xdist each worker records which of its tests reach which function and returns them to mutmut, so the stats come out the same as a serial run's. Workers of both runs import the mutated code first, whatever ``sys.path`` pytest-xdist froze for them
+
+* Faster calls of mutated functions in every run: the trampoline reads the active mutant from a module global instead of ``os.environ``, which takes 30 to 40 % off each call. ``MUTANT_UNDER_TEST`` and ``MUTMUT_DEPENDENCY_DEPTH`` are read once, when a process imports mutmut; setting them later in a running process has no effect
+
+* Much faster ``type_check_command`` filtering: type errors are mapped to mutants through the line ranges recorded when the mutants were generated, instead of re-parsing every mutated file with a type error with libcst, which took most of the run time on large codebases (`#660`)
+
+* With ``process_isolation = "forkserver"``, run a mutant's fastest tests first, as the other runners do, so a killed mutant doesn't wait behind slow tests (`#652`)
+
+* Fix ``forkserver`` dropping pytest's output when the stats run or the clean run fails (`#662`, `#664`)
+
+* Fix ``mutmut run`` with a ``name__mutmut_*`` pattern running the whole test suite in the clean-test check, and ``?`` or ``[...]`` patterns crashing (`#592`, `#659`)
+
+* Fix modules failing to import when a class's metaclass overrides ``__getattribute__``, for example pypdf's ``CatalogDictionary`` (`#651`)
+
+3.9.0
+~~~~~
+
+* Run natively on Windows. A new ``spawn`` value for ``process_isolation`` starts a fresh Python process per mutant, and is used automatically on Windows, where ``fork`` and ``forkserver`` fall back to it with a warning (`#397`, `#640`)
+
+* Add a ``mutants_dir`` config to write mutants, metadata and logs somewhere other than ``./mutants/`` (`#648`)
+
+* Add a ``disable_mutation_types`` config to turn off mutation types that are not useful for your codebase, for example ``["string.lower", "string.upper"]`` (`#579`)
+
+* Add a ``preload_modules`` config to list the modules the fork server imports directly, instead of in a separate ``preload_modules_file`` (`#650`)
+
+* Add ``mutmut.is_mutmut_generated_name`` so tests that inspect modules or classes can skip the functions and dicts mutmut adds to mutated code (`#587`)
+
+* Re-run mutants when tests are edited or added. Previously only source changes invalidated cached results, so a removed assertion left its mutants as killed, and a new test didn't kill survivors until ``mutants/`` was deleted (`#626`, `#635`)
+
+* ``mutmut browse`` hides mutants inside code removed by a surviving mutant (for example the mutants inside ``foo(a + 1)`` when ``x = foo(a + 1)`` -> ``x = None`` survives). Press ``s`` to show them (`#367`, `#628`)
+
+* Much faster runs with many cached mutants: the status line was redrawn on every loop iteration instead of at most every 0.1 seconds. A fully cached run of 58,270 mutants went from 286 s to 69 s (`#413`, `#633`)
+
+* Fix ``typing.Protocol`` classes being mutated. The generated mutant methods became members of the protocol, so classes implementing it no longer conformed, and ``type_check_command`` either crashed with "Could not find mutant for type error" or discarded unrelated mutants as caught by the type checker. Methods of protocols, including default implementations, are no longer mutated (`#590`, `#591`)
+
+* Fix ``type_check_command`` crashing with "Could not find mutant for type error" on the ``# type: ignore`` comments mutmut generates, for example with mypy's ``ignore-without-code`` (`#638`, `#639`)
+
+* Fix every mutant being reported as a segfault on macOS when tests build an HTTP client (requests, httpx, aiohttp), because the system proxy lookup is not fork-safe (`#619`)
+
+* Fix an exception from the test run reporting the mutant as killed instead of suspicious (`#601`, `#621`)
+
+* Fix ``mutmut apply`` writing a mutant into a different function or method with the same name (`#624`, `#625`)
+
+* Fix functions only called at import time being counted as covered by the first test, so their mutants were reported as survived instead of no tests (`#646`)
+
+* Fix "Generating mutants" hanging forever when a worker process dies, for example from running out of memory. It now fails with an error naming the file being processed (`#642`, `#645`)
+
+* Fix stats collection crashing when tests run mutated code in a subprocess with another working directory (`#644`)
+
+* Fix stats collection crashing on ``@dataclass`` methods when ``max_stack_depth`` is set (`#643`)
+
+* Fix a segfault during stats collection on Python < 3.12 when a garbage-collected object has a mutated ``__del__`` (`#596`, `#637`)
+
+* Fix a crash when a ``mutants/*.meta`` file was left empty or truncated by a killed run (`#630`)
+
+* Fix ``**/`` in ``cache_invalidation_files`` and ``cache_invalidation_exclude`` not matching files at the top level of the directory, so ``tests/**/*.py`` missed ``tests/test_ops.py`` (`#627`, `#634`)
+
+* Fix ``# pragma: no mutate`` being ignored on the last line of a multi-line statement (`#629`)
+
+* Fix unary operator removal dropping needed parentheses (`#602`, `#606`)
+
+* Don't produce invalid ``case +2`` mutants from ``case -2`` in ``match`` statements (`#583`, `#589`)
+
+3.8.1
+~~~~~
+
+* Fix stats collection crashing with pytest 9.2 (`#615`, `#616`)
+
+* Fix ``# pragma: no mutate`` being ignored inside multi-line statements (`#614`)
+
+* Don't produce equivalent case mutants inside string escape sequences like `` `` and ``\N{...}`` (`#609`, `#611`)
+
+* Fix enums with a custom ``__init__`` failing to import under mutmut (`#600`, `#603`)
+
+* Fix crash when mutating float literals too large for a float, like ``1e999`` (`#604`, `#605`)
+
+* Fix crash when mypy reports no errors (`#598`, `#599`)
+
 3.8.0
 ~~~~~~~~~~
 

@@ -32,8 +32,9 @@ which has a different execution model than mutmut 3+.
 Requirements
 ------------
 
-Mutmut must be run on a system with `fork` support. This means that if you want
-to run on windows, you must run inside WSL.
+Mutmut runs on Linux, macOS and Windows. Windows has no `fork`, so there mutmut
+starts a new Python process for every mutant, which is slower. See
+`Process isolation`_.
 
 
 
@@ -55,12 +56,49 @@ it will try to figure out where the code to mutate is.
 You can stop the mutation run at any time and mutmut will restart where you
 left off.
 
+While it runs, and when it is done, `mutmut run` prints a count per result:
+
+.. code-block:: console
+
+    🎉 1925 🫥 2245  ⏰ 11  🤔 0  🙁 1014  🔇 0  🧙 0
+
+- 🎉 killed: a test failed with the mutant, which is what you want
+- 🫥 no tests: no test runs the mutated code, so nothing was run for the mutant. A function that only runs while its module is
+  imported, e.g. one that builds a table at module level, is also reported like this:
+  it has already run when the first test starts, so no test is seen to call it
+- ⏰ timeout: the tests took much longer with the mutant than without it, e.g. because of an endless loop
+- 🤔 suspicious: the test run ended in a way mutmut can't tell apart from a broken setup, e.g. with an unknown exit code
+- 🙁 survived: every test passed with the mutant. These are the ones to look at
+- 🔇 skipped: the mutant was skipped
+- 🧙 caught by type check: the type checker in ``type_check_command`` rejected the mutant, so no test was run
+- 💥 segfault: the tests crashed with the mutant (only shown when there is one)
+- 🚨 pytest error: pytest itself failed with an internal error with the mutant, e.g. because a hook in ``conftest.py``
+  raised an exception, so no test result says if the mutant was caught (only shown when there is one)
+- 🛑 interrupted: you stopped the run while the mutant was being tested
+
+`mutmut export-cicd-stats` writes these counts to ``mutants/mutmut-cicd-stats.json``,
+and `mutmut badge` turns them into a mutation score.
+
 To work with the results, use `mutmut browse` where you can see the mutants,
 retest them when you've updated your tests.
+
+When a mutant that removes code, like ``x = foo(a)`` -> ``x = None``, survives,
+`browse` hides the other mutants inside that code, because they are shadowed by
+it. Press `s` to show them.
 
 You can also write a mutant to disk from the `browse` interface, or via
 `mutmut apply <mutant>`. You should **REALLY** have the file you mutate under
 source code control and committed before you apply a mutant!
+
+To read the results in a browser, or share them with someone who doesn't run
+mutmut, `mutmut export-html` writes a static report to `html/` (change it with
+`--output`), with one page per source file. Pass files or directories, like
+`mutmut export-html src/my_lib/`, to report on only those. Each page shows the
+source with the lines that have mutants highlighted, and the diff of each
+mutant under the line it changes. Like `browse`, it hides killed mutants unless
+you pass `--show-killed`, and lists shadowed mutants inside the mutant that
+shadows them. The report only reads the results of the last `mutmut run`; use
+`browse` to retest. You may want to add `html/` to your `.gitignore`.
 
 
 If during the installation you get an error for the `libcst` dependency mentioning the lack of a rust compiler on your system, it is because your architecture does not have a prebuilt binary for `libcst` and it requires both `rustc` and `cargo` from the `rust toolchain <https://www.rust-lang.org/tools/install>`_ to be built. This is known for at least the `x86_64-darwin` architecture.
@@ -78,6 +116,27 @@ Unix filename pattern matching style on mutants is supported. Example:
 
 In the `browse` TUI you can press `f` to retest a function, and `m` to retest
 an entire module.
+
+
+Exit code
+---------
+
+`mutmut run` exits with 0 whatever the mutants did, and with 1 if mutmut itself
+fails. With `--exit-code`, the exit code says what the run found instead. It
+adds together the codes below that apply:
+
+- 1: mutmut failed, or the run was stopped before it had a result for every mutant
+- 2: a mutant survived, or no test reaches it
+- 4: a mutant timed out
+- 8: a mutant is suspicious
+- 16: a mutant made the tests segfault
+- 32: a mutant made pytest itself fail with an internal error
+
+So 0 means every mutant was killed or caught by the type checker (skipped
+mutants don't count), and 6 means some survived and some timed out. The code
+covers the mutants of the run: all of them, or the ones you name, like
+`mutmut run --exit-code "my_module*"`. Results from an earlier run count too, so
+a run with nothing left to test gives the same code as the run before.
 
 
 Configuration
@@ -102,6 +161,26 @@ If you use `pyproject.toml`, you must specify the paths as array in a `tool.mutm
 See below for more options for configuring mutmut.
 
 
+Custom mutants directory
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, mutmut writes mutated files, metadata, stats, and debug logs into ``mutants/`` in the current working directory. You can point it to a different relative or absolute directory with ``mutants_dir``:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    mutants_dir = ".mutmut-cache"
+
+.. code-block:: ini
+
+    # setup.cfg
+    [mutmut]
+    mutants_dir = /tmp/my-project-mutants
+
+When ``log_file_path`` is not set explicitly, it defaults to ``<mutants_dir>/mutmut-debug.log``.
+
+
 "also copy" files
 ~~~~~~~~~~~~~~~~~
 
@@ -114,6 +193,10 @@ directories and files to `also_copy` in your `setup.cfg`:
     also_copy=
         iommi/snapshots/
         conftest.py
+
+These are always copied when they exist: `tests/`, `test/`, `test*.py`, `setup.cfg`,
+`pyproject.toml`, `manage.py`, and the lock files `uv.lock`, `poetry.lock`,
+`Pipfile.lock` and `pdm.lock`.
 
 
 Limit stack depth
@@ -140,6 +223,25 @@ but will also lead to more surviving mutants that would otherwise have been
 caught.
 
 
+Which tests run for a mutant
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The stats run records which tests call each mutated function. On Python 3.12
+and later it also records, with ``sys.monitoring``, which lines of the function
+each test runs. A mutant then only gets the tests that ran the statement it
+changes: a test that never gets to that statement cannot notice the mutant. A
+mutant on a line that no test runs is reported as "no tests" without running
+anything, like a mutant in a function that no test calls.
+
+``mutmut tests-for-mutant <name>`` lists the tests a mutant gets. If a function
+changed since the stats run, its mutants get every test that calls it until the
+stats are collected again. A change elsewhere, say in a helper that decides
+which branch a test takes, is not noticed, just as with the tests per function:
+delete ``mutants/mutmut-stats.json`` to collect the stats again. Mutants in
+default argument values always get every test that calls the function. On
+older Pythons, mutants get every test that calls their function.
+
+
 Exclude files from mutation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -153,6 +255,10 @@ You can exclude files from mutation in `setup.cfg`:
         src/services/*
     do_not_mutate=
         *__tests.py
+
+To mutate a single file of a package, use `only_mutate` and keep `source_paths` at the
+package or the directory above it. Mutmut copies only what `source_paths` names, so with
+`source_paths=src/pkg/calc.py` the rest of `pkg` is missing when the tests import it.
 
 
 Enable coverage.py filtering of lines to mutate
@@ -198,9 +304,33 @@ To enable this filtering, configure the `type_check_command` to output json resu
     # for mypy
     type_check_command = ['mypy', 'your_source_dir', '--output', 'json', '--disable-error-code', 'unused-ignore']
 
+A mutant is filtered out when the type checker reports an error in the code of that mutant.
+An error that the function has in the same place without the mutation is not counted: it was
+in your code before, or another mutant caused it (with `mypy`, a mutant that turns
+`self.x += 1` into `self.x = 1` can change the type of `self.x` for the whole class).
+Such errors, and errors outside the mutated functions, filter out no mutant; those mutants
+are tested as usual. Set `debug = true` to see how many errors were left out.
+
 Currently, only `pyrefly` and `mypy` are supported.
 With `pyright` and `ty`, mutating a class method `Foo.bar()` can break the types of all methods of `Foo`,
 and therefore mutmut cannot match the type error with the mutant that caused the type error.
+
+
+Record every killing test
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default mutmut stops a mutant at the first failing test (``pytest -x``), which is the fastest way to
+know whether it was killed. To find redundant tests or the only test that catches a mutant you need
+every test that kills it. Set ``record_all_killers`` to run all of a mutant's covering tests and record
+each one that fails:
+
+.. code-block::
+
+    record_all_killers=true
+
+Killed mutants then take longer, since every covering test runs. Killing tests are stored per mutant in
+``mutants/killers/``, and are not recorded for a mutant that timed out or crashed. ``mutmut show <mutant>`` prints the
+killing tests.
 
 
 Enable debug output (increase verbosity)
@@ -236,18 +366,20 @@ macOS at your own risk, or to disable it on other platforms), set ``use_setproct
     use_setproctitle = false
 
 
-Process isolation (``fork`` vs ``forkserver``)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Process isolation
+~~~~~~~~~~~~~~~~~
 
 .. code-block:: toml
 
     # pyproject.toml
     [tool.mutmut]
-    process_isolation = "fork"  # or "forkserver"
+    process_isolation = "fork"  # or "forkserver" or "spawn"
 
-Both strategies require ``os.fork``, so they are POSIX-only.
+``fork`` and ``forkserver`` require ``os.fork``, so they are POSIX-only. On
+Windows mutmut always uses ``spawn``, and warns if the config asks for one of
+the other two.
 
-``fork`` (default)
+``fork`` (default on POSIX)
     Mutmut's main process imports pytest and runs your test suite to collect
     stats, then forks one child per mutant. This is fast and needs no
     configuration, but every mutant worker inherits whatever your test setup
@@ -268,12 +400,53 @@ Both strategies require ``os.fork``, so they are POSIX-only.
     ``multiprocessing``, and it is still only one pytest import for the whole
     run, so it is not slower than ``fork`` in the normal case.
 
+``spawn`` (default on Windows)
+    Mutmut starts a new Python process for every mutant. Nothing is inherited,
+    so every worker imports pytest and collects its tests itself, which makes
+    this the slowest strategy. Mutmut starts the next worker ahead of time so
+    that part of that cost is paid while it waits for a mutant. A mutant that
+    runs too long is stopped by wall-clock time only; there is no CPU-time
+    limit as with the fork-based strategies. See ``spawn_mutants_per_worker``
+    below for a faster variant.
+
 **Which one should you use?** Start with ``fork``. Switch to ``forkserver`` if
 your run hangs, crashes, or gives results you cannot reproduce by running the
 tests by hand, and your test setup touches something known to be fork-unsafe,
 such as ``gevent.monkey.patch_all()``, ``grpc``, or ``torch``. It is also the
 better choice if you simply do not want your session-scoped setup living in the
 process that forks mutants.
+
+
+Testing several mutants per spawned process
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With ``process_isolation = "spawn"``, starting Python and collecting the tests
+usually takes longer than testing the mutant. ``spawn_mutants_per_worker`` lets a
+worker do that once and then test up to that many mutants:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    spawn_mutants_per_worker = 100  # default: 1
+
+Mutants that share a process could affect each other's results, so mutmut only
+trusts such a worker with a kill, and only when the same test fails with the
+mutant, passes without it, and fails with it again. Between these runs it puts the
+Python state of your project back to what it was after the tests were collected.
+Every other mutant is tested again in a process of its own, as without this option.
+
+The fewer mutants survive, the more this saves. A small project, or one with slow
+fixtures or many surviving mutants, may even get slower, so compare both. Each worker
+collects the whole test suite, which needs more memory.
+
+State that mutmut cannot put back, such as files, the contents of NumPy arrays, or what
+the standard library or another library keeps for itself, can still make a mutant count
+as killed that survives on its own. If a kill looks wrong, set the option to 1 and run
+``mutmut run <mutant>``.
+
+Mutmut ignores this option when ``record_all_killers`` is on, and goes back to one
+process per mutant when these workers keep dying or miss most kills. The option needs pytest 7 or later.
 
 
 Tuning what the fork server preloads
@@ -297,9 +470,10 @@ left out is imported in each worker.
     and usually the fastest.
 
 ``import``
-    Import only the modules listed in ``preload_modules_file`` (one dotted
-    module name per line; blank lines and ``#`` comments are ignored, and
-    modules that fail to import are skipped). Use this when test *collection*
+    Import only the modules listed in ``preload_modules`` (a list of dotted
+    module names) and in ``preload_modules_file`` (one dotted module name per
+    line; blank lines and ``#`` comments are ignored); the list is imported
+    first. Modules that fail to import are skipped. Use this when test *collection*
     itself has side effects you do not want every worker to share, but you still
     want your slow imports warmed up.
 
@@ -314,7 +488,9 @@ left out is imported in each worker.
     [tool.mutmut]
     process_isolation = "forkserver"
     forkserver_warmup = "import"
-    preload_modules_file = "mutmut_preload.txt"
+    preload_modules = ["numpy", "scipy"]
+    # or keep the list in a file:
+    # preload_modules_file = "mutmut_preload.txt"
 
 If the fork server itself crashes, mutmut starts a new one and re-submits the
 mutants that were in flight, up to ``max_forkserver_restarts`` times (default
@@ -348,6 +524,41 @@ via the following options. Examples where this could be relevant:
 - Optimizing break instead of continue. The code runs fine when mutating break
   to continue, but it's slower.
 
+Skipping mutation types
+^^^^^^^^^^^^^^^^^^^^^^^
+
+You can disable mutation types that are not useful for your codebase. For example,
+SQL keywords and HTTP header names are often case-insensitive, so their lowercase
+and uppercase string mutants may be equivalent:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    disable_mutation_types = ["string.lower", "string.upper"]
+
+Mutation types use dotted groups. A group name disables every type below it, so
+``disable_mutation_types = ["string"]`` disables all string mutations.
+
+The available mutation types are:
+
+- ``argument.keyword``
+- ``argument.removal``
+- ``assignment``
+- ``assignment.augmented``
+- ``if_expression``
+- ``keyword``
+- ``lambda``
+- ``match``
+- ``name``
+- ``number``
+- ``operator``
+- ``operator.unary``
+- ``string.lower``
+- ``string.method.swap``
+- ``string.upper``
+- ``string.wrap``
+
 Skipping via regex
 ^^^^^^^^^^^^^^^^^^
 
@@ -367,13 +578,54 @@ You can use a regex on the source code, to tell mutmut which expressions it shou
 Mutmut will match the regex on the source code
 and skip mutating any expression on the matched lines.
 
+Skipping single nodes via regex
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``do_not_mutate_patterns`` skips every expression that starts on a matched line.
+``do_not_mutate_node_patterns`` is more precise: for each match, mutmut skips the smallest
+node of the syntax tree that contains the matched code.
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    do_not_mutate_node_patterns = [
+        # help texts of command line arguments
+        '\bhelp=',
+        # names of encodings
+        '"utf-8"',
+        # logging calls
+        'logger\.\w+\(',
+    ]
+
+The matched code decides how much mutmut skips:
+
+- ``help=`` selects one argument of a call. Mutmut mutates the other arguments
+- ``"utf-8"`` selects a string, in any position
+- ``logger.info(`` selects a call with all its arguments
+- ``raise ValueError`` selects a ``raise`` statement. Mutmut mutates an ``if`` on the same line
+- ``def main(`` selects a function
+
+For instance, with the first pattern mutmut skips ``help`` in this line (its text,
+``help=None`` and its removal), and mutates the three other arguments:
+
+.. code-block:: python
+
+    parser.add_argument("--level", type=int, choices=LEVELS, help="how much to log")
+
+Mutmut mutates the code around a selected node as usual: with the pattern ``'\bstyle='``,
+``x = Text("a", style="bold")`` gets the mutant ``x = None``.
+
+Mutmut searches each line for matches, and a selected node can span several lines.
+Whitespace at both ends of a match is ignored. A match in a comment selects only the comment.
+
 Skipping via code comments
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 You can use following comments to disable mutation:
 
 - `# pragma: no mutate`: disable mutation on this single line
-- `# pragma: no mutate block`: disable mutation in the whole intendation block
+- `# pragma: no mutate block`: disable mutation in the whole indentation block
 - `# pragma: no mutate start/end`: disable mutation between the start and end comments
 
 Skipping single lines
@@ -507,11 +759,57 @@ You can add and override pytest arguments:
     pytest_add_cli_args = ["-c", "mutmut_pytest.ini"]
     also_copy = ["mutmut_pytest.ini"]
 
+    # for CLI args of the clean run alone, the run of the unmutated code that decides
+    # whether mutation testing starts; the stats run and the run of each mutant leave them
+    # out, so the clean run can spread over pytest-xdist workers
+    pytest_add_cli_args_clean_run = ["-n", "auto"]
+
+    # for CLI args of the stats run alone, the run that records which tests reach which
+    # function; under pytest-xdist each worker records its tests and returns them to mutmut
+    pytest_add_cli_args_stats_run = ["-n", "auto"]
+
+
+Tests that fork
+~~~~~~~~~~~~~~~
+
+If a pytest test uses ``os.fork()`` and waits for the child before teardown,
+mutmut credits the child's function calls to that test, even when the child
+uses ``os._exit()``. The parent only sees its own line numbers, so mutmut
+keeps the forking test for all mutants of the functions it calls, including
+the function that forks. Other tests retain their line filters.
+This also works in pytest-xdist workers.
+
+The child must inherit the running Python interpreter. Starting a new
+interpreter with ``subprocess`` or ``exec``, or sharing a worker across
+tests, falls outside this support. If an earlier run missed forked calls,
+move the existing ``mutants_dir`` (by default ``mutants/``) aside and run
+``mutmut run`` again to rebuild both the stats and cached results.
+
 
 Detecting dependency and config changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Between runs, mutmut only re-tests mutants in functions whose source changed.
+Between runs, mutmut only re-tests mutants in functions whose source changed,
+and the mutants of every function that shares a test with a changed or
+deleted function, since that test can now pass or fail differently.
+Those tests are also run again to record which functions they reach now,
+so a function that a changed function newly calls gets its tests.
+
+Mutmut hashes every Python source file to find those that changed, so an edit
+is also found if a tool set the old modification time of the file again. In a
+project where reading all source files is slow, for example on a network drive,
+this option makes mutmut read only the files whose status change time
+(``ctime``), modification time, size or inode changed:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    check_only_ctime = true  # default: false
+
+This relies on the file system updating the ``ctime`` on every change. It has
+no effect on Windows, which has no such time.
+
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.
@@ -520,7 +818,15 @@ To catch this, mutmut detects non-Python files that changed since the last full
 run and warns you about them. If your project is a git repository and git is
 installed, mutmut uses git (a soft dependency no extra package is required) to
 find every changed non-Python file, respecting your `.gitignore`. Python files
-are excluded because their changes are already tracked per function.
+are excluded because their changes are already tracked: source files per
+function, and test files as described below.
+
+Test files are tracked by their content. If you edit or delete a test file,
+mutmut re-runs the mutants of the functions its tests covered, so removing an
+assertion won't leave old ``killed`` results around. New tests also re-run the
+``survived`` and ``no tests`` mutants of the functions they cover. Changes to a
+``conftest.py`` are handled like a dependency file change (see
+``on_dependency_change`` below), since they can affect any test.
 
 On a full run with git available, mutmut also records the content hashes of the
 tracked non-Python files. This means a later run in an environment without git
@@ -617,9 +923,97 @@ This section describes how to work with mutmut to enhance your test suite.
 3. Find a mutant you want to work on and write a test to try to kill it.
 4. Press `r` to rerun the mutant and see if you successfully managed to kill it.
 
-Mutmut keeps the data of what it has done and the mutants in the `mutants/`
-directory. If you want to make sure you run a full mutmut run you can delete
-this directory to start from scratch.
+Mutmut keeps the data of what it has done and the mutants in the ``mutants/``
+directory (or the directory configured via ``mutants_dir``). If you want to
+make sure you run a full mutmut run you can delete this directory to start
+from scratch.
+
+
+Tests that inspect modules or classes
+-------------------------------------
+
+To switch between mutants, mutmut adds functions and dicts to the mutated
+modules and classes, such as ``x_foo__mutmut_orig``,
+``xǁMyClassǁmethod__mutmut_1`` and ``mutants_x_foo__mutmut``. Their names
+don't start with an underscore, so a test that walks ``vars()``, ``dir()`` or
+``inspect.getmembers()`` sees them as public attributes. A test that checks
+every public method has a docstring, for example, fails in the stats run
+and no mutants get tested.
+
+Use ``mutmut.is_mutmut_generated_name`` to skip them:
+
+.. code-block:: python
+
+    import mutmut
+
+    public = [
+        name for name in vars(MyClass)
+        if not name.startswith("_") and not mutmut.is_mutmut_generated_name(name)
+    ]
+
+
+Django
+------
+
+mutmut runs your tests with pytest, and pytest alone does not set up Django: a
+module with a ``django.test.TestCase`` fails at collection with
+``ImproperlyConfigured``. Install
+`pytest-django <https://pytest-django.readthedocs.io>`_ and tell it where the
+settings are. It runs ``django.test.TestCase`` tests as they are, so the tests
+don't have to be rewritten:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.pytest.ini_options]
+    DJANGO_SETTINGS_MODULE = "mysite.settings"
+    # only if your tests are in files named tests.py, as `startapp` makes them
+    python_files = ["tests.py", "test_*.py"]
+
+    [tool.mutmut]
+    # the apps to mutate
+    source_paths = ["shop"]
+    # what the tests import besides the apps, e.g. the package with the settings
+    also_copy = ["mysite"]
+    # tests and migrations inside an app are not code to mutate
+    do_not_mutate = ["*/tests.py", "*/tests/*", "*/migrations/*"]
+
+Check that ``pytest`` passes in the project directory before you run
+``mutmut run``.
+
+mutmut copies ``manage.py`` to the mutants directory by itself. pytest-django
+puts the directory that has ``manage.py`` first on the Python path, and looks
+for it in the working directory and above. If it finds the one in your project
+directory instead, the tests import the code that is not mutated, they all
+pass, and the run stops with "could not find any test case for any mutant".
+
+
+JUnit XML support
+-----------------
+
+To better integrate with CI/CD systems, ``mutmut`` can generate a JUnit XML
+report from the results of the last run:
+
+.. code-block:: console
+
+    mutmut junitxml
+
+The report is written to stdout. Suspicious and untested mutants are ignored by
+default, but their handling can be configured with:
+
+.. code-block:: console
+
+    mutmut junitxml --suspicious-policy=ignore --untested-policy=ignore
+
+The possible values for these policies are:
+
+- ``ignore``: include the mutant as a passed test case
+- ``skipped``: include the mutant as skipped
+- ``error``: include the mutant as an error
+- ``failure``: include the mutant as a failure
+
+Surviving mutants are always reported as failures and timeouts as errors. The
+unified diff of a failing mutant is included in the report for debugging.
 
 
 Mutation score badges

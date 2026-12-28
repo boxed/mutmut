@@ -1,5 +1,7 @@
 """This module contains the mutations for indidvidual nodes, e.g. replacing a != b with a == b."""
 
+import cmath
+import math
 import re
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -13,24 +15,58 @@ import libcst.matchers as m
 OPERATORS_TYPE = Sequence[
     tuple[
         type,
+        str,
         Callable[[Any], Iterable[cst.CSTNode]],
     ]
 ]
 
-# pattern to match (nearly) all chars in a string that are not part of an escape sequence
-NON_ESCAPE_SEQUENCE = re.compile(r"((?<!\\)[^\\]+)")
+# Pattern matching either: (1) escape sequences with case-sensitive parts (preserved as group None),
+# or (2) runs of non-backslash characters (captured as group 1 for case transformation).
+# For non-raw strings, preserve \xHH, \uHHHH, \UHHHHHHHH, \N{NAME} to avoid equivalent mutants.
+NON_ESCAPE_SEQUENCE = re.compile(
+    r"\\x[0-9a-fA-F]{2}"  # \xHH
+    r"|\\u[0-9a-fA-F]{4}"  # \uHHHH
+    r"|\\U[0-9a-fA-F]{8}"  # \UHHHHHHHH
+    r"|\\N\{[^}]+\}"  # \N{NAME}
+    r"|(\\.)"  # other escapes like \\, \n, \t (group 1, but treat as escape)
+    r"|((?<!\\)[^\\]+)"  # OR non-backslash run (group 2, to be transformed)
+)
+
+
+def _stepped(value: float) -> float:
+    """Return a float one visible step away from `value`.
+
+    Adding one to a float at or above 2**53, or to one far below 1, gives back
+    the same number, so the mutant would be identical to the original and
+    impossible to kill (#238). Outside the range where one is a visible step,
+    double the value instead, the relative step mutmut 2.x used (#239).
+    """
+    if value == 0.0 or 1e-5 < abs(value) < 1e5:
+        return value + 1
+    return value * 2
 
 
 def operator_number(node: cst.BaseNumber) -> Iterable[cst.BaseNumber]:
+    # A float literal too large for a float, like 1e999 (a common way to spell
+    # infinity), evaluates to inf. inf + 1 is still inf, which has no literal
+    # form, so there is no number mutant to make.
     if isinstance(node, cst.Integer | cst.Float):
-        yield node.with_changes(value=repr(node.evaluated_value + 1))
+        value = node.evaluated_value
+        value = value + 1 if isinstance(value, int) else _stepped(value)
+        if isinstance(value, float) and math.isinf(value):
+            return
+        yield node.with_changes(value=repr(value))
     elif isinstance(node, cst.Imaginary):
-        yield node.with_changes(value=repr(node.evaluated_value + 1j))
+        # The imaginary part is a float too, so it takes the same step.
+        complex_value = complex(0, _stepped(node.evaluated_value.imag))
+        if cmath.isinf(complex_value):
+            return
+        yield node.with_changes(value=repr(complex_value))
     else:
         print("Unexpected number type", node)
 
 
-def operator_string(node: cst.BaseString) -> Iterable[cst.BaseString]:
+def _operator_string(node: cst.BaseString, mutate: Callable[[str, bool], str]) -> Iterable[cst.BaseString]:
     if isinstance(node, cst.SimpleString):
         value = node.value
         old_value = value
@@ -42,20 +78,35 @@ def operator_string(node: cst.BaseString) -> Iterable[cst.BaseString]:
             # that mutation is meaningless for
             return
 
-        supported_str_mutations: list[Callable[[str], str]] = [
-            lambda x: "XX" + x + "XX",
-            # do not modify escape sequences, as this could break python syntax
-            lambda x: NON_ESCAPE_SEQUENCE.sub(lambda match: match.group(1).lower(), x),
-            lambda x: NON_ESCAPE_SEQUENCE.sub(lambda match: match.group(1).upper(), x),
-        ]
+        # For raw strings (r"..." or R"..."), escape sequences are literal, so case changes are NOT equivalent
+        is_raw = "r" in prefix.lower()
 
-        for mut_func in supported_str_mutations:
-            new_value = f"{prefix}{value[0]}{mut_func(value[1:-1])}{value[-1]}"
-            if new_value == value:
-                continue
-            if new_value == old_value:
-                continue
+        new_value = f"{prefix}{value[0]}{mutate(value[1:-1], is_raw)}{value[-1]}"
+        if new_value != value and new_value != old_value:
             yield node.with_changes(value=new_value)
+
+
+# Raw strings have no escape sequences, so every run of non-backslash characters can change case
+RAW_STRING_NON_BACKSLASH = re.compile(r"((?<!\\)[^\\]+)")
+
+
+def _change_case(value: str, is_raw: bool, change: Callable[[str], str]) -> str:
+    if is_raw:
+        return RAW_STRING_NON_BACKSLASH.sub(lambda match: change(match.group(1)), value)
+    # Regular strings: preserve escape sequences with case-sensitive hex/names
+    return NON_ESCAPE_SEQUENCE.sub(lambda match: change(match.group(2)) if match.group(2) else match.group(0), value)
+
+
+def operator_string_wrap(node: cst.BaseString) -> Iterable[cst.BaseString]:
+    yield from _operator_string(node, lambda value, is_raw: "XX" + value + "XX")
+
+
+def operator_string_lower(node: cst.BaseString) -> Iterable[cst.BaseString]:
+    yield from _operator_string(node, lambda value, is_raw: _change_case(value, is_raw, str.lower))
+
+
+def operator_string_upper(node: cst.BaseString) -> Iterable[cst.BaseString]:
+    yield from _operator_string(node, lambda value, is_raw: _change_case(value, is_raw, str.upper))
 
 
 def operator_lambda(node: cst.Lambda) -> Iterable[cst.Lambda]:
@@ -141,7 +192,10 @@ def operator_unsymmetrical_string_methods_swap(node: cst.Call) -> Iterable[cst.C
 
 def operator_remove_unary_ops(node: cst.UnaryOperation) -> Iterable[cst.BaseExpression]:
     if isinstance(node.operator, cst.Not | cst.BitInvert):
-        yield node.expression
+        yield node.expression.with_changes(
+            lpar=[*node.lpar, *node.expression.lpar],
+            rpar=[*node.expression.rpar, *node.rpar],
+        )
 
 
 _keyword_mapping: dict[type[cst.CSTNode], type[cst.CSTNode]] = {
@@ -271,23 +325,31 @@ def operator_if_exp(node: cst.IfExp) -> Iterable[cst.IfExp]:
 
 # Operators that should be called on specific node types
 mutation_operators: OPERATORS_TYPE = [
-    (cst.BaseNumber, operator_number),
-    (cst.BaseString, operator_string),
-    (cst.Name, operator_name),
-    (cst.Assign, operator_assignment),
-    (cst.AnnAssign, operator_assignment),
-    (cst.AugAssign, operator_augmented_assignment),
-    (cst.UnaryOperation, operator_remove_unary_ops),
-    (cst.Call, operator_dict_arguments),
-    (cst.Call, operator_arg_removal),
-    (cst.Call, operator_symmetric_string_methods_swap),
-    (cst.Call, operator_unsymmetrical_string_methods_swap),
-    (cst.Lambda, operator_lambda),
-    (cst.CSTNode, operator_keywords),
-    (cst.CSTNode, operator_swap_op),
-    (cst.Match, operator_match),
-    (cst.IfExp, operator_if_exp),
+    (cst.BaseNumber, "number", operator_number),
+    (cst.BaseString, "string.wrap", operator_string_wrap),
+    (cst.BaseString, "string.lower", operator_string_lower),
+    (cst.BaseString, "string.upper", operator_string_upper),
+    (cst.Name, "name", operator_name),
+    (cst.Assign, "assignment", operator_assignment),
+    (cst.AnnAssign, "assignment", operator_assignment),
+    (cst.AugAssign, "assignment.augmented", operator_augmented_assignment),
+    (cst.UnaryOperation, "operator.unary", operator_remove_unary_ops),
+    (cst.Call, "argument.keyword", operator_dict_arguments),
+    (cst.Call, "argument.removal", operator_arg_removal),
+    (cst.Call, "string.method.swap", operator_symmetric_string_methods_swap),
+    (cst.Call, "string.method.swap", operator_unsymmetrical_string_methods_swap),
+    (cst.Lambda, "lambda", operator_lambda),
+    (cst.CSTNode, "keyword", operator_keywords),
+    (cst.CSTNode, "operator", operator_swap_op),
+    (cst.Match, "match", operator_match),
+    (cst.IfExp, "if_expression", operator_if_exp),
 ]
+
+# Operators that remove code, like `a = b` -> `a = None`. If such a mutant survives, it shadows
+# the other mutants inside the code it removes.
+code_removing_operators = {operator_assignment, operator_arg_removal, operator_lambda, operator_match}
+
+mutation_type_names = frozenset(mutation_type for _, mutation_type, _ in mutation_operators)
 
 
 def _simple_mutation_mapping(
