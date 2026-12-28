@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Iterable
 from collections.abc import Iterator
 from contextlib import contextmanager
 from os import walk
@@ -13,7 +14,10 @@ from pathlib import Path
 
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.source_index import SourceIndex
+from mutmut.mutation.source_index import current_generation_fingerprint
+from mutmut.mutation.source_index import target_path_identity
 
 
 @contextmanager
@@ -43,11 +47,56 @@ def walk_source_files() -> Iterator[Path]:
             yield Path(root) / filename
 
 
-def walk_mutatable_files() -> Iterator[Path]:
+def _matches_disk_case(path: Path) -> bool:
+    parts = path.parts
+    return bool(parts) and Path(os.path.realpath(path)).parts[-len(parts) :] == parts
+
+
+def _prefer_source_path(existing: Path, candidate: Path) -> Path:
+    existing_has_dotdot = ".." in existing.parts
+    candidate_has_dotdot = ".." in candidate.parts
+    if existing_has_dotdot != candidate_has_dotdot:
+        return existing if not existing_has_dotdot else candidate
+    if os.name == "nt":
+        existing_matches_case = _matches_disk_case(existing)
+        candidate_matches_case = _matches_disk_case(candidate)
+        if existing_matches_case != candidate_matches_case:
+            return existing if existing_matches_case else candidate
+    return existing
+
+
+def partition_source_files(source_files: Iterable[Path] | None = None) -> tuple[list[Path], list[Path]]:
+    """Split source files into deduplicated (mutatable, ignored) lists by physical target.
+
+    When multiple source_paths entries alias the same destination inside mutants_dir:
+    - If any alias is ignored (not config().should_mutate(path)), the physical target is ignored.
+    - Otherwise, one canonical path owns the generated file, .meta, .spans, and SourceIndex entry.
+    """
     cfg = config()
-    for path in walk_source_files():
-        if cfg.should_mutate(path):
-            yield path
+    mutants_dir = get_mutants_dir()
+    all_paths = list(walk_source_files()) if source_files is None else list(source_files)
+
+    ignored_by_target: dict[str, Path] = {}
+    for path in all_paths:
+        if not cfg.should_mutate(path):
+            target = target_path_identity(mutants_dir / path)
+            existing = ignored_by_target.get(target)
+            ignored_by_target[target] = path if existing is None else _prefer_source_path(existing, path)
+
+    mutatable_by_target: dict[str, Path] = {}
+    for path in all_paths:
+        target = target_path_identity(mutants_dir / path)
+        if target in ignored_by_target:
+            continue
+        existing = mutatable_by_target.get(target)
+        mutatable_by_target[target] = path if existing is None else _prefer_source_path(existing, path)
+
+    return list(mutatable_by_target.values()), list(ignored_by_target.values())
+
+
+def walk_mutatable_files() -> Iterator[Path]:
+    mutatable, _ = partition_source_files()
+    yield from mutatable
 
 
 def _copy_file(source: str | Path, destination: str | Path) -> None:
@@ -64,36 +113,97 @@ def _copy_file(source: str | Path, destination: str | Path) -> None:
 def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: SourceIndex) -> bool:
     """Whether the copy of a source file in the mutants directory can stay as it is.
 
-    A copy is as old as its source, and a file with mutants is newer. When the source is the
-    newer one it changed, and it is copied again: a data file would otherwise stay as it was
-    in the first run, and the old mutated code of a Python file would be what
-    ``mutate_only_covered_lines`` measures coverage on, with lines that are not those of the
-    source. A Python file as old as its source may also be mutated code, written in the same
-    tick of a coarse file system clock, so it is copied again as well.
+    For a Python file, mutmut trusts the recorded source digest when the per-file generation
+    fingerprint in ``mutmut-sources.json`` matches the current config and
+    ``mutate_only_covered_lines`` is disabled. A Python file without an index entry, or whose
+    recorded generation fingerprint does not match the current config, is never treated as up to
+    date.
 
-    An edit can leave a Python source older than its mutants, e.g. when a tool sets the old
-    modification time again, so its content must also be what the mutants were generated from.
+    When either the recorded or current generation fingerprint is unavailable (for example, an
+    older cache without per-file fingerprints), mutmut falls back to requiring the source file to
+    be older than its copy with a matching digest.
+
+    With ``mutate_only_covered_lines``, a Python file that is not older than its copy, or whose
+    ``.meta`` file is missing or unusable, is copied again so coverage is measured on the
+    unmutated source rather than old mutated code (including when a coarse file system clock
+    gives both the same timestamp).
+
+    For non-Python files, a copy is as old as its source and is copied again only when the source
+    is newer.
     """
     if not target_path.exists():
         return False
+    if source_path.suffix == ".py":
+        recorded_fp = source_index.generation_fingerprint(source_path)
+        current_fp = current_generation_fingerprint()
+        if recorded_fp is not None and current_fp is not None and recorded_fp != current_fp:
+            return False
+        if getattr(config(), "mutate_only_covered_lines", False):
+            try:
+                source_mtime = os.path.getmtime(source_path)
+                target_mtime = os.path.getmtime(target_path)
+            except OSError:
+                return False
+            return (
+                source_mtime < target_mtime
+                and source_index.is_unchanged(source_path)
+                and SourceFileMutationData(path=source_path).load()
+            )
+        if recorded_fp is None or current_fp is None:
+            try:
+                source_mtime = os.path.getmtime(source_path)
+                target_mtime = os.path.getmtime(target_path)
+            except OSError:
+                return False
+            return source_mtime < target_mtime and source_index.is_unchanged(source_path)
+        return source_index.is_unchanged(source_path)
     try:
         source_mtime = os.path.getmtime(source_path)
         target_mtime = os.path.getmtime(target_path)
     except OSError:
         return False
-    if source_mtime == target_mtime:
-        return source_path.suffix != ".py"
-    return source_mtime < target_mtime and (source_path.suffix != ".py" or source_index.is_unchanged(source_path))
+    return source_mtime <= target_mtime
 
 
-def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
+def _reset_meta_verdicts(path: Path | str) -> None:
+    data = SourceFileMutationData(path=path)
+    if not data.load(ignore_os_errors=False):
+        return
+    if any(exit_code is not None for exit_code in data.exit_code_by_key.values()):
+        data.exit_code_by_key = dict.fromkeys(data.exit_code_by_key, None)
+        data.save()
+
+
+def reset_stale_meta_verdicts(source_index: SourceIndex, targets: set[str]) -> None:
+    """Persist verdict resets for target files whose recorded generation fingerprint mismatches current config.
+
+    Must run before forgetting those entries from ``source_index`` so an interruption or
+    temporary ``only_mutate`` exclusion cannot leave stale verdicts behind after the old
+    fingerprint is removed.
+    """
+    current_fp = current_generation_fingerprint()
+    if current_fp is None or not targets:
+        return
+    for stale_key in source_index.source_keys_with_different_generation_fingerprint(current_fp, targets):
+        _reset_meta_verdicts(stale_key)
+
+
+def copy_src_dir(*, copy_python_files_again: bool = False) -> set[Path]:
     """Copy the source files to the mutants directory, except those whose copy is up to date.
 
     With `copy_python_files_again`, every Python file is copied again, like a changed one, so that
-    it is mutated again. Mutmut does this after a change of the config that filters mutants."""
+    it is mutated again. Mutmut does this after a change of the config that filters mutants.
+
+    Unchanged Python files whose recorded generation fingerprint matches the current config are
+    reused by digest even when their source modification time is not older than the copy in the
+    mutants directory (unless `mutate_only_covered_lines` is enabled).
+
+    Returns the Python source paths that were verified up to date against the source index so
+    mutant generation can reuse them without hashing them again."""
     mutants_dir = get_mutants_dir()
     source_index = SourceIndex.load()
     outdated: list[tuple[Path, Path]] = []
+    reusable: set[Path] = set()
     for root, name in walk_all_files():
         source_path = Path(root) / name
         target_path = mutants_dir / root / name
@@ -101,9 +211,19 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
             source_path, target_path, source_index
         ):
             outdated.append((source_path, target_path))
+        elif source_path.suffix == ".py":
+            reusable.add(source_path)
+
+    outdated_targets: set[str] = set()
+    if outdated:
+        outdated_targets = {target_path_identity(target_path) for _, target_path in outdated}
+        reset_stale_meta_verdicts(source_index, outdated_targets)
 
     source_index.forget(source_path for source_path, _ in outdated)
     source_index.save()
+
+    if outdated_targets and reusable:
+        reusable.difference_update([p for p in reusable if target_path_identity(mutants_dir / p) in outdated_targets])
 
     for source_path, target_path in outdated:
         if isdir(source_path):
@@ -116,6 +236,8 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> None:
     for path in config().source_paths:
         if isdir(path):
             remove_files_missing_from_source(path, mutants_dir / path)
+
+    return reusable
 
 
 def _package_dir(path: Path) -> Path | None:
@@ -165,9 +287,53 @@ def incomplete_packages_message() -> str | None:
     )
 
 
-def copy_also_copy_files() -> None:
+def _also_copy_python_targets(path: Path, destination: Path) -> list[str]:
+    if path.is_file():
+        if destination.suffix.lower() != ".py":
+            return []
+        return [target_path_identity(destination)]
+    targets: list[str] = []
+
+    def _collect(current_src: Path, current_dst: Path, ancestors: frozenset[str]) -> None:
+        real_dir = os.path.normcase(os.path.realpath(current_src, strict=True))
+        if real_dir in ancestors:
+            raise ValueError(f"Symlink cycle detected in also_copy path: {current_src}")
+        next_ancestors = ancestors | {real_dir}
+        with os.scandir(current_src) as entries:
+            for entry in entries:
+                child_src = current_src / entry.name
+                child_dst = current_dst / entry.name
+                if entry.is_dir(follow_symlinks=True):
+                    _collect(child_src, child_dst, next_ancestors)
+                elif entry.name.lower().endswith(".py"):
+                    targets.append(target_path_identity(child_dst))
+
+    _collect(path, destination, frozenset())
+    return targets
+
+
+def copy_also_copy_files(reusable: set[Path] | None = None) -> None:
     assert isinstance(config().also_copy, list)
     mutants_dir = get_mutants_dir()
+    source_index = SourceIndex.load()
+
+    # Forget overwritten Python files before copying so overlapping also_copy entries
+    # cannot leave raw source files looking like generated mutants.
+    if source_index.version_by_source or reusable:
+        overwritten_targets: set[str] = set()
+        for raw in config().also_copy:
+            path = Path(raw)
+            if path.exists():
+                overwritten_targets.update(_also_copy_python_targets(path, mutants_dir / path))
+        if overwritten_targets:
+            reset_stale_meta_verdicts(source_index, overwritten_targets)
+            source_index.forget_targets(overwritten_targets)
+            source_index.save()
+            if reusable is not None:
+                reusable.difference_update(
+                    [p for p in reusable if target_path_identity(mutants_dir / p) in overwritten_targets]
+                )
+
     for path in config().also_copy:
         print("     also copying", path)
         path = Path(path)

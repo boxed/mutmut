@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
+from typing import TypeGuard
 
 from mutmut.configuration import get_mutants_dir
 
@@ -114,6 +115,83 @@ def read_line_spans(file_path: Path | str, spans: Sequence[LineSpan]) -> list[st
     return sources
 
 
+def _is_strict_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_strict_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_str_keys(value: object, field_name: str, meta_path: Path) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise TypeError(f"Meta file {meta_path} field {field_name} is not a dict")
+    result: dict[str, object] = {}
+    for k, v in value.items():
+        if not isinstance(k, str):
+            raise TypeError(f"Meta file {meta_path} field {field_name} contains non-str key")
+        result[k] = v
+    return result
+
+
+def _validate_exit_codes(value: object, meta_path: Path) -> dict[str, int | None]:
+    raw = _validate_str_keys(value, "exit_code_by_key", meta_path)
+    result: dict[str, int | None] = {}
+    for k, v in raw.items():
+        if v is not None and not _is_strict_int(v):
+            raise TypeError(f"Meta file {meta_path} field exit_code_by_key contains invalid value")
+        result[k] = v
+    return result
+
+
+def _validate_str_map(value: object, field_name: str, meta_path: Path) -> dict[str, str]:
+    raw = _validate_str_keys(value, field_name, meta_path)
+    result: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(v, str):
+            raise TypeError(f"Meta file {meta_path} field {field_name} contains invalid value")
+        result[k] = v
+    return result
+
+
+def _validate_optional_str_map(value: object, field_name: str, meta_path: Path) -> dict[str, str | None]:
+    raw = _validate_str_keys(value, field_name, meta_path)
+    result: dict[str, str | None] = {}
+    for k, v in raw.items():
+        if v is not None and not isinstance(v, str):
+            raise TypeError(f"Meta file {meta_path} field {field_name} contains invalid value")
+        result[k] = v
+    return result
+
+
+def _validate_float_map(value: object, field_name: str, meta_path: Path) -> dict[str, float]:
+    raw = _validate_str_keys(value, field_name, meta_path)
+    result: dict[str, float] = {}
+    for k, v in raw.items():
+        if not _is_strict_number(v):
+            raise TypeError(f"Meta file {meta_path} field {field_name} contains invalid value")
+        result[k] = v
+    return result
+
+
+def _validate_span_map(value: object, field_name: str, meta_path: Path) -> dict[str, SourceSpan]:
+    raw = _validate_str_keys(value, field_name, meta_path)
+    result: dict[str, SourceSpan] = {}
+    for k, v in raw.items():
+        if not isinstance(v, list) or len(v) != 4:
+            raise TypeError(f"Meta file {meta_path} field {field_name} contains invalid span")
+        start_line, start_column, end_line, end_column = v
+        if not (
+            _is_strict_int(start_line)
+            and _is_strict_int(start_column)
+            and _is_strict_int(end_line)
+            and _is_strict_int(end_column)
+        ):
+            raise TypeError(f"Meta file {meta_path} field {field_name} contains invalid span coordinate")
+        result[k] = SourceSpan(start_line, start_column, end_line, end_column)
+    return result
+
+
 class SourceFileMutationData:
     def __init__(self, *, path: Path | str) -> None:
         self.estimated_time_of_tests_by_mutant: dict[str, float] = {}
@@ -130,25 +208,72 @@ class SourceFileMutationData:
         #: The code that mutants like `a = b` -> `a = None` remove, see `shadowed_by_key`
         self.removed_span_by_key: dict[str, SourceSpan] = {}
 
-    def load(self) -> None:
+    def _reset(self) -> None:
+        self.exit_code_by_key = {}
+        self.hash_by_function_name = {}
+        self.type_check_error_by_key = {}
+        self.first_failing_test_by_key = {}
+        self.durations_by_key = {}
+        self.estimated_time_of_tests_by_mutant = {}
+        self.source_span_by_key = {}
+        self.removed_span_by_key = {}
+
+    def load(self, *, ignore_os_errors: bool = True) -> bool:
         try:
             with open(self.meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            # A missing cache and a torn one (e.g. the run was killed
-            # mid-write, leaving an empty or truncated file) are equivalent:
-            # there is no usable prior state, so start from empty.
-            return
+        except FileNotFoundError:
+            self._reset()
+            return False
+        except OSError:
+            if not ignore_os_errors:
+                raise
+            self._reset()
+            return False
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._reset()
+            return False
 
-        self.exit_code_by_key = meta.pop("exit_code_by_key")
-        self.hash_by_function_name = meta.pop("hash_by_function_name", {})
-        self.type_check_error_by_key = meta.pop("type_check_error_by_key", {})
-        self.first_failing_test_by_key = meta.pop("first_failing_test_by_key", {})
-        self.durations_by_key = meta.pop("durations_by_key")
-        self.estimated_time_of_tests_by_mutant = meta.pop("estimated_durations_by_key")
-        self.source_span_by_key = {k: SourceSpan(*v) for k, v in meta.pop("source_span_by_key", {}).items()}
-        self.removed_span_by_key = {k: SourceSpan(*v) for k, v in meta.pop("removed_span_by_key", {}).items()}
+        try:
+            if not isinstance(meta, dict):
+                raise TypeError(f"Meta file {self.meta_path} root is not a dict")
+            exit_code_by_key = _validate_exit_codes(meta.pop("exit_code_by_key"), self.meta_path)
+            hash_by_function_name = _validate_str_map(
+                meta.pop("hash_by_function_name", {}), "hash_by_function_name", self.meta_path
+            )
+            type_check_error_by_key = _validate_optional_str_map(
+                meta.pop("type_check_error_by_key", {}), "type_check_error_by_key", self.meta_path
+            )
+            durations_by_key = _validate_float_map(meta.pop("durations_by_key"), "durations_by_key", self.meta_path)
+            estimated_durations_by_key = _validate_float_map(
+                meta.pop("estimated_durations_by_key"), "estimated_durations_by_key", self.meta_path
+            )
+            first_failing_test_by_key = _validate_str_map(
+                meta.pop("first_failing_test_by_key", {}), "first_failing_test_by_key", self.meta_path
+            )
+            source_span_by_key = _validate_span_map(
+                meta.pop("source_span_by_key", {}), "source_span_by_key", self.meta_path
+            )
+            removed_span_by_key = _validate_span_map(
+                meta.pop("removed_span_by_key", {}), "removed_span_by_key", self.meta_path
+            )
+        except (KeyError, TypeError, AttributeError):
+            # A missing cache, a torn one (e.g. the run was killed mid-write, leaving an
+            # empty or truncated file), or one with an invalid structure has no usable prior
+            # state, so reset to empty.
+            self._reset()
+            return False
+
         assert not meta, f"Meta file {self.meta_path} constains unexpected keys: {set(meta.keys())}"
+        self.exit_code_by_key = exit_code_by_key
+        self.hash_by_function_name = hash_by_function_name
+        self.type_check_error_by_key = type_check_error_by_key
+        self.first_failing_test_by_key = first_failing_test_by_key
+        self.durations_by_key = durations_by_key
+        self.estimated_time_of_tests_by_mutant = estimated_durations_by_key
+        self.source_span_by_key = source_span_by_key
+        self.removed_span_by_key = removed_span_by_key
+        return True
 
     def save(self) -> None:
         # Called for every mutant with the results of its whole file, so its speed matters. Only

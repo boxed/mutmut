@@ -61,6 +61,7 @@ from mutmut.mutation.source_index import SourceIndex
 from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import digest_of_source
 from mutmut.mutation.source_index import stat_of_source
+from mutmut.mutation.source_index import target_path_identity
 from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.reachability import drop_stale_line_data
@@ -92,6 +93,8 @@ from mutmut.ui.terminal import print_status
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
 from mutmut.utils.file_utils import incomplete_packages_message
+from mutmut.utils.file_utils import partition_source_files
+from mutmut.utils.file_utils import reset_stale_meta_verdicts
 from mutmut.utils.file_utils import setup_source_paths
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.file_utils import walk_source_files
@@ -159,7 +162,7 @@ class MutantGenerationStats:
     ignored: int = 0
 
 
-def create_mutants(max_children: int) -> MutantGenerationStats:
+def create_mutants(max_children: int, *, reusable: set[Path] | None = None) -> MutantGenerationStats:
     stats = MutantGenerationStats()
 
     def count(result: FileMutationResult) -> None:
@@ -176,23 +179,44 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
         if result.current_hashes:
             state().current_function_hashes.update(result.current_hashes)
 
+    mutatable_paths, ignored_paths = partition_source_files(walk_source_files())
+    mutants_dir = get_mutants_dir()
+
     # A file that is not mutated, or whose mutants are up to date, is settled here: a worker would
     # cost a new interpreter that imports mutmut under the spawn start method, the only one on Windows.
-    paths = []
-    for path in walk_source_files():
-        if not config().should_mutate(path):
-            count(create_file_mutants(path))
-        elif result := _result_if_mutants_are_up_to_date(path, get_mutants_dir() / path):
+    paths: list[Path] = []
+    for path in mutatable_paths:
+        if reusable is not None:
+            if path in reusable and (
+                result := _result_if_mutants_are_up_to_date(path, mutants_dir / path, verified=True)
+            ):
+                count(result)
+            else:
+                paths.append(path)
+        elif result := _result_if_mutants_are_up_to_date(path, mutants_dir / path):
             count(result)
         else:
             paths.append(path)
-    if not paths:
+
+    if not paths and not ignored_paths:
         return stats
 
     source_index = SourceIndex.load()
+    targets_to_forget = {target_path_identity(mutants_dir / path) for path in (*ignored_paths, *paths)}
+    reset_stale_meta_verdicts(source_index, targets_to_forget)
+    # Forget ignored files before overwriting them so toggling mutatable -> ignored -> mutatable
+    # cannot reuse an unmutated copy even if the run is interrupted mid-copy.
+    source_index.forget(ignored_paths)
     source_index.forget(paths)
     source_index.save()
 
+    for path in ignored_paths:
+        count(create_file_mutants(path))
+
+    if not paths:
+        return stats
+
+    generation_fingerprint = config().config_fingerprint()["mutant_generation"]
     # A flag per file, set while a worker processes that file. It is in shared memory, so it
     # is still readable after a worker is killed, to report what that worker was working on.
     files_in_progress = RawArray(ctypes.c_bool, len(paths))
@@ -214,7 +238,11 @@ def create_mutants(max_children: int) -> MutantGenerationStats:
                 raise MutantGenerationWorkerDiedException(in_progress) from e
             count(result)
             if result.source_version:
-                source_index.set(futures[future], result.source_version)
+                source_index.set(
+                    futures[future],
+                    result.source_version,
+                    generation_fingerprint=generation_fingerprint,
+                )
     finally:
         # if we stop early, skip the files not yet handed to a worker
         executor.shutdown(cancel_futures=True)
@@ -242,19 +270,19 @@ def _create_file_mutants_in_worker(index: int, path: Path) -> FileMutationResult
     assert _files_in_progress is not None
     _files_in_progress[index] = True
     try:
-        return create_file_mutants(path)
+        return create_file_mutants(path, check_up_to_date=False)
     finally:
         _files_in_progress[index] = False
 
 
-def create_file_mutants(path: Path) -> FileMutationResult:
+def create_file_mutants(path: Path, *, check_up_to_date: bool = True) -> FileMutationResult:
     try:
         print(path)
         output_path = get_mutants_dir() / path
         makedirs(output_path.parent, exist_ok=True)
 
         if config().should_mutate(path):
-            return create_mutants_for_file(path, output_path)
+            return create_mutants_for_file(path, output_path, check_up_to_date=check_up_to_date)
         else:
             shutil.copy(path, output_path)
             if not config()._should_include_for_mutation(path):
@@ -281,32 +309,40 @@ def store_lines_covered_by_tests() -> None:
         state()._excluded_lines = coverage_info.excluded_lines
 
 
-def _result_if_mutants_are_up_to_date(filename: Path, output_path: Path) -> FileMutationResult | None:
-    try:
-        source_mtime = os.path.getmtime(filename)
-        mutant_mtime = os.path.getmtime(output_path)
-        # We have three possible cases here:
+def _result_if_mutants_are_up_to_date(
+    filename: Path, output_path: Path, *, verified: bool = False
+) -> FileMutationResult | None:
+    if verified:
+        if not output_path.exists():
+            return None
+    else:
+        try:
+            source_mtime = os.path.getmtime(filename)
+            mutant_mtime = os.path.getmtime(output_path)
+        except OSError:
+            return None
+        # Without digest verification from copy_src_dir(), fall back to mtime:
         # source_mtime > mutant_mtime: the source file was modified after the mutant has been created
         # source_mtime == mutant_mtime: only copied, otherwise the mutant file is untouched
         # source_mtime < mutant_mtime: the mutations have been saved after copying; source file untouched
-        if source_mtime < mutant_mtime:
-            data = SourceFileMutationData(path=filename)
-            data.load()
-            return FileMutationResult(
-                unmodified=True,
-                current_hashes={get_mutant_name(filename, func): h for func, h in data.hash_by_function_name.items()},
-            )
-    except OSError:
-        pass
-    return None
+        if source_mtime >= mutant_mtime:
+            return None
+    data = SourceFileMutationData(path=filename)
+    if not data.load():
+        return None
+    return FileMutationResult(
+        unmodified=True,
+        current_hashes={get_mutant_name(filename, func): h for func, h in data.hash_by_function_name.items()},
+    )
 
 
-def create_mutants_for_file(filename: Path, output_path: Path) -> FileMutationResult:
+def create_mutants_for_file(filename: Path, output_path: Path, *, check_up_to_date: bool = True) -> FileMutationResult:
     warnings: list[Warning] = []
 
-    up_to_date = _result_if_mutants_are_up_to_date(filename, output_path)
-    if up_to_date is not None:
-        return up_to_date
+    if check_up_to_date:
+        up_to_date = _result_if_mutants_are_up_to_date(filename, output_path)
+        if up_to_date is not None:
+            return up_to_date
 
     # Before reading, so that an edit in between makes the file look changed in the next run.
     source_stat = stat_of_source(filename)
@@ -1537,11 +1573,11 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     config()
     makedirs(get_mutants_dir(), exist_ok=True)
     with CatchOutput(spinner_title="Generating mutants"):
-        copy_src_dir(copy_python_files_again=_mutant_filters_changed())
-        copy_also_copy_files()
+        reusable = copy_src_dir(copy_python_files_again=_mutant_filters_changed())
+        copy_also_copy_files(reusable=reusable)
         setup_source_paths()
         store_lines_covered_by_tests()
-        stats = create_mutants(max_children)
+        stats = create_mutants(max_children, reusable=reusable)
 
     time = datetime.now() - start
     print(

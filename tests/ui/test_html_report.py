@@ -16,6 +16,10 @@ from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.diff_apply import get_diffs_for_mutants
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.source_index import SourceIndex
+from mutmut.mutation.source_index import SourceVersion
+from mutmut.mutation.source_index import digest_of_source
+from mutmut.mutation.source_index import stat_of_source
 from mutmut.stats import Stat
 from mutmut.ui.html_report import SUMMARY_COLUMNS
 from mutmut.ui.html_report import index_link_for
@@ -232,6 +236,61 @@ def test_a_source_file_changed_after_the_run_gets_a_warning(project: Path):
     os.utime("test.py", (meta_time + 10, meta_time + 10))
     write_html_report(project / "html", show_killed=False)
     assert "changed after the last" in read_page(project / "html")
+
+
+def test_newer_source_matching_recorded_digest_gets_no_warning(project: Path):
+    write_project([SURVIVED, KILLED, KILLED, KILLED, KILLED, KILLED])
+    source = Path("test.py")
+    index = SourceIndex.load()
+    index.set(source, SourceVersion(digest_of_source(source.read_bytes()), stat_of_source(source)))
+    index.save()
+    index_bytes_before = index.path.read_bytes()
+    meta_time = Path("mutants/test.py.meta").stat().st_mtime
+
+    os.utime(source, (meta_time + 10, meta_time + 10))
+    write_html_report(project / "html", show_killed=False)
+    assert "changed after the last" not in read_page(project / "html")
+    assert index.path.read_bytes() == index_bytes_before
+
+    source.write_text("import os\n" + SOURCE)
+    os.utime(source, (meta_time + 20, meta_time + 20))
+    write_html_report(project / "html", show_killed=False)
+    assert "changed after the last" in read_page(project / "html")
+    assert index.path.read_bytes() == index_bytes_before
+
+
+def test_modified_source_with_older_mtime_still_gets_warning_when_indexed(project: Path):
+    write_project([SURVIVED, KILLED, KILLED, KILLED, KILLED, KILLED])
+    source = Path("test.py")
+    index = SourceIndex.load()
+    index.set(source, SourceVersion(digest_of_source(source.read_bytes()), stat_of_source(source)))
+    index.save()
+    index_bytes_before = index.path.read_bytes()
+    meta_time = Path("mutants/test.py.meta").stat().st_mtime
+
+    source.write_text("import os\n" + SOURCE)
+    os.utime(source, (meta_time - 10, meta_time - 10))
+    write_html_report(project / "html", show_killed=False)
+    assert "changed after the last" in read_page(project / "html")
+    assert index.path.read_bytes() == index_bytes_before
+
+
+def test_without_source_index_warning_uses_mtime_and_does_not_write_index(project: Path):
+    write_project([SURVIVED, KILLED, KILLED, KILLED, KILLED, KILLED])
+    source = Path("test.py")
+    index_path = Path("mutants/mutmut-sources.json")
+    assert not index_path.exists()
+    meta_time = Path("mutants/test.py.meta").stat().st_mtime
+
+    os.utime(source, (meta_time - 10, meta_time - 10))
+    write_html_report(project / "html", show_killed=False)
+    assert "changed after the last" not in read_page(project / "html")
+    assert not index_path.exists()
+
+    os.utime(source, (meta_time + 10, meta_time + 10))
+    write_html_report(project / "html", show_killed=False)
+    assert "changed after the last" in read_page(project / "html")
+    assert not index_path.exists()
 
 
 @pytest.mark.parametrize("index", [True, False], ids=["with index", "without index"])

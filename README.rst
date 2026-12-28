@@ -798,6 +798,14 @@ this option makes mutmut read only the files whose status change time
 This relies on the file system updating the ``ctime`` on every change. It has
 no effect on Windows, which has no such time.
 
+Because mutmut compares source contents, restoring a cached ``mutants/``
+directory reuses existing generated mutants even when the source checkout has
+newer modification times, as long as each file's content digest and recorded
+mutant-generation config fingerprint match. When ``mutate_only_covered_lines``
+is enabled, files whose modification time is not older than their copy in
+``mutants/`` are still copied and generated again so coverage is measured on
+the unmutated source.
+
 Changes outside your Python source — a dependency upgrade, a data file, a
 config file — cannot be tied to a function, so they would otherwise be missed
 and you would get cached results that no longer reflect reality.

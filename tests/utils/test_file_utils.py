@@ -1,5 +1,8 @@
+import json
 import os
+import shutil
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,18 +10,29 @@ import pytest
 
 import mutmut.mutation.source_index
 import mutmut.utils.file_utils
+from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.source_index import SourceIndex
 from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import digest_of_source
 from mutmut.mutation.source_index import stat_of_source
+from mutmut.mutation.source_index import target_path_identity
+from mutmut.utils.file_utils import _also_copy_python_targets
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
+from mutmut.utils.file_utils import partition_source_files
+from mutmut.utils.file_utils import walk_mutatable_files
 
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cfg = SimpleNamespace(also_copy=[Path("tests/")], source_paths=[Path("src")], check_only_ctime=False)
+    cfg = SimpleNamespace(
+        also_copy=[Path("tests/")],
+        source_paths=[Path("src")],
+        check_only_ctime=False,
+        mutate_only_covered_lines=False,
+        config_fingerprint=lambda: {"mutant_generation": "test-fp"},
+    )
     monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
     monkeypatch.setattr(mutmut.mutation.source_index, "config", lambda: cfg)
     (tmp_path / "tests").mkdir()
@@ -221,7 +235,12 @@ def test_copy_outside_mutants_dir_is_not_pruned(tmp_path, monkeypatch):
     own_file = project_dir / "shared" / "own.py"
     own_file.write_text("y = 2\n")
     monkeypatch.chdir(project_dir)
-    cfg = SimpleNamespace(also_copy=[Path("../shared")], source_paths=[Path("src")], check_only_ctime=False)
+    cfg = SimpleNamespace(
+        also_copy=[Path("../shared")],
+        source_paths=[Path("src")],
+        check_only_ctime=False,
+        mutate_only_covered_lines=False,
+    )
     monkeypatch.setattr(mutmut.utils.file_utils, "config", lambda: cfg)
     monkeypatch.setattr(mutmut.mutation.source_index, "config", lambda: cfg)
     monkeypatch.setattr(mutmut.utils.file_utils, "get_mutants_dir", lambda: Path("mutants"))
@@ -230,3 +249,688 @@ def test_copy_outside_mutants_dir_is_not_pruned(tmp_path, monkeypatch):
 
     assert own_file.read_text() == "y = 2\n"
     assert (project_dir / "shared" / "helper.py").exists()
+
+
+def _record_source_index(source: Path, *, generation_fingerprint: str | None = "test-fp") -> None:
+    index = SourceIndex.load()
+    index.set(
+        source,
+        SourceVersion(digest_of_source(source.read_bytes()), stat_of_source(source)),
+        generation_fingerprint=generation_fingerprint,
+    )
+    index.save()
+
+
+@pytest.mark.parametrize("seconds_after_copy", [0, 10], ids=["equal_mtime", "newer_source"])
+def test_python_copy_with_matching_digest_is_reused(project, seconds_after_copy):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + seconds_after_copy, target_mtime + seconds_after_copy))
+
+    reusable = copy_src_dir()
+
+    assert reusable == {source}
+    assert target.read_text() == "mutated code of x = 1\n"
+
+
+@pytest.mark.parametrize("seconds_after_copy", [-10, 0, 10], ids=["older_source", "equal_mtime", "newer_source"])
+def test_mismatched_generation_fingerprint_recopies_python_source(project, seconds_after_copy):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + seconds_after_copy, target_mtime + seconds_after_copy))
+    _record_source_index(source, generation_fingerprint="other-fp")
+
+    reusable = copy_src_dir()
+
+    reloaded = SourceIndex.load()
+    assert reusable == set()
+    assert target.read_text() == "x = 1\n"
+    assert str(source) not in reloaded.version_by_source
+    assert str(source) not in reloaded.generation_fingerprint_by_source
+
+
+@pytest.mark.parametrize("seconds_after_copy", [0, 10], ids=["equal_mtime", "newer_source"])
+def test_missing_generation_fingerprint_recopies_non_older_python_source(project, seconds_after_copy):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    _record_source_index(source, generation_fingerprint=None)
+    assert "generation_fingerprints" not in json.loads(Path("mutants/mutmut-sources.json").read_text())
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + seconds_after_copy, target_mtime + seconds_after_copy))
+
+    reusable = copy_src_dir()
+
+    assert reusable == set()
+    assert target.read_text() == "x = 1\n"
+    assert str(source) not in SourceIndex.load().version_by_source
+
+
+def test_missing_generation_fingerprint_keeps_older_matching_python_source(project):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime - 10, target_mtime - 10))
+    _record_source_index(source, generation_fingerprint=None)
+
+    reusable = copy_src_dir()
+
+    reloaded = SourceIndex.load()
+    assert reusable == {source}
+    assert target.read_text() == "mutated code of x = 1\n"
+    assert str(source) in reloaded.version_by_source
+    assert reloaded.generation_fingerprint(source) is None
+
+
+@pytest.mark.parametrize(
+    "raw_fps",
+    ["corrupt", {"src/mod.py": 123, "src/orphan.py": "test-fp"}],
+    ids=["non_dict", "invalid_and_orphan_entries"],
+)
+def test_corrupt_generation_fingerprints_are_ignored_and_fall_back_to_mtime(project, raw_fps):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    index_path = Path("mutants/mutmut-sources.json")
+    payload = {
+        "version": SourceIndex.format_version,
+        "sources": {str(source): [digest_of_source(source.read_bytes()), list(stat_of_source(source))]},
+        "generation_fingerprints": raw_fps,
+    }
+    index_path.write_text(json.dumps(payload))
+    loaded = SourceIndex.load()
+    assert str(source) in loaded.version_by_source
+    assert loaded.generation_fingerprint_by_source == {}
+
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + 10, target_mtime + 10))
+    reusable = copy_src_dir()
+    assert reusable == set()
+    assert target.read_text() == "x = 1\n"
+
+
+@pytest.mark.parametrize("recorded_fp", ["test-fp", None], ids=["with_fingerprint", "without_fingerprint"])
+def test_is_unchanged_preserves_generation_fingerprint_and_does_not_fabricate_one(project, recorded_fp):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    _record_source_index(source, generation_fingerprint=recorded_fp)
+    initial_stat = stat_of_source(source)
+    set_mtime(source, 10)
+    updated_stat = stat_of_source(source)
+    assert updated_stat != initial_stat
+
+    index = SourceIndex.load()
+    assert index.is_unchanged(source) is True
+    index.save()
+
+    reloaded = SourceIndex.load()
+    assert reloaded.version_by_source[str(source)].stat == updated_stat
+    assert reloaded.generation_fingerprint(source) == recorded_fp
+    raw = json.loads(Path("mutants/mutmut-sources.json").read_text())
+    if recorded_fp is None:
+        assert "generation_fingerprints" not in raw
+    else:
+        assert raw["generation_fingerprints"] == {str(source): recorded_fp}
+
+
+@pytest.mark.parametrize("seconds_after_copy", [0, 10], ids=["equal_mtime", "newer_source"])
+def test_mutate_only_covered_lines_recopies_non_older_python_source(project, seconds_after_copy):
+    project.mutate_only_covered_lines = True
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + seconds_after_copy, target_mtime + seconds_after_copy))
+
+    reusable = copy_src_dir()
+
+    assert reusable == set()
+    assert target.read_text() == "x = 1\n"
+    assert str(source) not in SourceIndex.load().version_by_source
+
+
+@pytest.mark.parametrize("also_copy", [[Path("src/")], [Path("src/mod.py")]], ids=["directory", "single_file"])
+def test_also_copy_overlapping_source_forgets_index_and_drops_from_reusable(project, also_copy):
+    project.also_copy = also_copy
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    Path("mutants/src/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+    reusable = copy_src_dir()
+    assert reusable == {source}
+
+    copy_also_copy_files(reusable=reusable)
+
+    assert source not in reusable
+    assert str(source) not in SourceIndex.load().version_by_source
+    assert Path("mutants/src/mod.py").read_text() == "x = 1\n"
+
+
+@pytest.mark.parametrize(
+    "source_path",
+    [Path("src/../src/pkg/mod.py"), Path("src/pkg/../pkg/mod.py")],
+    ids=["parent_src", "parent_pkg"],
+)
+def test_also_copy_overlapping_dotdot_source_forgets_index_and_drops_from_reusable(project, source_path):
+    project.source_paths = [source_path]
+    project.also_copy = [Path("src/pkg/mod.py")]
+    target_dir = Path("src/pkg")
+    target_dir.mkdir(parents=True)
+    real_source = target_dir / "mod.py"
+    real_source.write_text("x = 1\n")
+    copy_src_dir()
+    Path("mutants/src/pkg/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(source_path)
+    reusable = copy_src_dir()
+    assert reusable == {source_path}
+
+    copy_also_copy_files(reusable=reusable)
+
+    assert source_path not in reusable
+    assert str(source_path) not in SourceIndex.load().version_by_source
+    assert Path("mutants/src/pkg/mod.py").read_text() == "x = 1\n"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive path matching")
+@pytest.mark.parametrize(
+    "also_copy", [[Path("src/pkg/MOD.py")], [Path("src/pkg/mod.PY")]], ids=["upper_stem", "upper_ext"]
+)
+def test_also_copy_overlapping_source_different_case_windows(project, also_copy):
+    project.source_paths = [Path("src/pkg")]
+    project.also_copy = also_copy
+    Path("src/pkg").mkdir(parents=True)
+    source = Path("src/pkg/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    Path("mutants/src/pkg/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+    reusable = copy_src_dir()
+    assert reusable == {source}
+
+    copy_also_copy_files(reusable=reusable)
+
+    assert reusable == set()
+    assert str(source) not in SourceIndex.load().version_by_source
+    assert Path("mutants/src/pkg/mod.py").read_text() == "x = 1\n"
+
+
+def test_copy_src_dir_dotdot_alias_forgets_previous_index_key(project):
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/mod.py")
+    alias = Path("src/../src/pkg/mod.py")
+    canonical.write_text("x = 1\n")
+    project.source_paths = [canonical]
+    copy_src_dir()
+    Path("mutants/src/pkg/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(canonical)
+
+    project.source_paths = [alias]
+    reusable = copy_src_dir()
+
+    reloaded = SourceIndex.load()
+    assert reusable == set()
+    assert reloaded.version_by_source == {}
+    assert reloaded.generation_fingerprint_by_source == {}
+    assert Path("mutants/src/pkg/mod.py").read_text() == "x = 1\n"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive path matching")
+def test_copy_src_dir_case_alias_forgets_previous_index_key_windows(project):
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/mod.py")
+    alias = Path("SRC/pkg/mod.py")
+    canonical.write_text("x = 1\n")
+    project.source_paths = [canonical]
+    copy_src_dir()
+    Path("mutants/src/pkg/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(canonical)
+
+    project.source_paths = [alias]
+    reusable = copy_src_dir()
+
+    reloaded = SourceIndex.load()
+    assert reusable == set()
+    assert reloaded.version_by_source == {}
+    assert reloaded.generation_fingerprint_by_source == {}
+    assert Path("mutants/src/pkg/mod.py").read_text() == "x = 1\n"
+
+
+def test_copy_src_dir_duplicate_dotdot_alias_drops_matching_entry_from_reusable(project):
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/mod.py")
+    alias = Path("src/../src/pkg/mod.py")
+    canonical.write_text("x = 1\n")
+    project.source_paths = [canonical]
+    copy_src_dir()
+    Path("mutants/src/pkg/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(canonical)
+
+    project.source_paths = [canonical, alias]
+    reusable = copy_src_dir()
+
+    assert reusable == set()
+    assert SourceIndex.load().version_by_source == {}
+    assert Path("mutants/src/pkg/mod.py").read_text() == "x = 1\n"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive path matching")
+def test_copy_src_dir_duplicate_case_alias_drops_matching_entry_from_reusable_windows(project):
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/mod.py")
+    alias = Path("SRC/pkg/mod.py")
+    canonical.write_text("x = 1\n")
+    project.source_paths = [canonical]
+    copy_src_dir()
+    Path("mutants/src/pkg/mod.py").write_text("mutated code of x = 1\n")
+    _record_source_index(canonical)
+
+    project.source_paths = [canonical, alias]
+    reusable = copy_src_dir()
+
+    assert reusable == set()
+    assert SourceIndex.load().version_by_source == {}
+    assert Path("mutants/src/pkg/mod.py").read_text() == "x = 1\n"
+
+
+@pytest.mark.parametrize(
+    "meta_content",
+    [
+        None,
+        "{",
+        '{"exit_code_by_key": {"x": []}, "durations_by_key": {}, "estimated_durations_by_key": {}}',
+    ],
+    ids=["missing", "truncated", "invalid_structure"],
+)
+def test_mutate_only_covered_lines_recopies_when_meta_unusable(project, meta_content):
+    project.mutate_only_covered_lines = True
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    set_mtime(target, 10)
+    _record_source_index(source)
+    meta_path = Path("mutants/src/mod.py.meta")
+    if meta_content is None:
+        assert not meta_path.exists()
+    else:
+        meta_path.write_text(meta_content)
+
+    reusable = copy_src_dir()
+
+    assert reusable == set()
+    assert target.read_text() == "x = 1\n"
+    assert str(source) not in SourceIndex.load().version_by_source
+
+
+@pytest.mark.parametrize("first_is_canonical", [True, False], ids=["canonical_first", "alias_first"])
+def test_partition_source_files_prefers_path_without_dotdot(project, first_is_canonical):
+    project.should_mutate = lambda _path: True
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/alpha.py")
+    alias = Path("src/pkg/../pkg/alpha.py")
+    canonical.write_text("def alpha():\n    return 1\n")
+    paths = [canonical, alias] if first_is_canonical else [alias, canonical]
+    project.source_paths = paths
+
+    mutatable, ignored = partition_source_files(paths)
+
+    assert mutatable == [canonical]
+    assert ignored == []
+    assert list(walk_mutatable_files()) == [canonical]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive path matching")
+@pytest.mark.parametrize("first_is_canonical", [True, False], ids=["canonical_first", "alias_first"])
+def test_partition_source_files_prefers_disk_case_windows(project, first_is_canonical):
+    project.should_mutate = lambda _path: True
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/alpha.py")
+    alias = Path("src/PKG/alpha.py")
+    canonical.write_text("def alpha():\n    return 1\n")
+    paths = [canonical, alias] if first_is_canonical else [alias, canonical]
+    project.source_paths = paths
+
+    mutatable, ignored = partition_source_files(paths)
+
+    assert mutatable == [canonical]
+    assert ignored == []
+    assert list(walk_mutatable_files()) == [canonical]
+
+
+@pytest.mark.parametrize("first_is_canonical", [True, False], ids=["canonical_first", "alias_first"])
+def test_partition_source_files_ignores_target_when_any_alias_ignored(project, first_is_canonical):
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/alpha.py")
+    alias = Path("src/pkg/../pkg/alpha.py")
+    canonical.write_text("def alpha():\n    return 1\n")
+    paths = [canonical, alias] if first_is_canonical else [alias, canonical]
+    project.source_paths = paths
+    project.should_mutate = lambda path: ".." not in path.parts
+
+    mutatable, ignored = partition_source_files(paths)
+
+    assert mutatable == []
+    assert ignored == [alias]
+    assert list(walk_mutatable_files()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive path matching")
+@pytest.mark.parametrize("first_is_canonical", [True, False], ids=["canonical_first", "alias_first"])
+def test_partition_source_files_ignores_target_when_case_alias_ignored_windows(project, first_is_canonical):
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/alpha.py")
+    alias = Path("src/PKG/alpha.py")
+    canonical.write_text("def alpha():\n    return 1\n")
+    paths = [canonical, alias] if first_is_canonical else [alias, canonical]
+    project.source_paths = paths
+    project.should_mutate = lambda path: "PKG" not in path.parts
+
+    mutatable, ignored = partition_source_files(paths)
+
+    assert mutatable == []
+    assert ignored == [alias]
+    assert list(walk_mutatable_files()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive path matching")
+def test_partition_source_files_tie_keeps_first_entry_windows(project):
+    project.should_mutate = lambda _path: True
+    Path("src/pkg").mkdir(parents=True)
+    canonical = Path("src/pkg/alpha.py")
+    canonical.write_text("def alpha():\n    return 1\n")
+    first = Path("src/PKG/alpha.py")
+    second = Path("src/pkg/ALPHA.py")
+
+    mutatable, ignored = partition_source_files([first, second])
+
+    assert mutatable == [first]
+    assert ignored == []
+
+
+@pytest.mark.parametrize(
+    "source_paths",
+    [[Path("src/link/mod.py")], [Path("src/link")]],
+    ids=["file_in_symlink_dir", "symlink_dir"],
+)
+def test_also_copy_overlapping_symlinked_dir_forgets_index_and_drops_from_reusable(project, source_paths):
+    Path("real_pkg").mkdir()
+    Path("real_pkg/mod.py").write_text("x = 1\n")
+    Path("src").mkdir()
+    try:
+        Path("src/link").symlink_to(Path("../real_pkg"), target_is_directory=True)
+    except OSError:
+        pytest.skip("creating symlinks is not allowed here")
+
+    project.source_paths = source_paths
+    project.also_copy = [Path("src")]
+    source = Path("src/link/mod.py")
+    target = Path("mutants/src/link/mod.py")
+
+    copy_src_dir()
+    target.write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+
+    reusable = copy_src_dir()
+    assert reusable == {source}
+
+    copy_also_copy_files(reusable=reusable)
+
+    assert source not in reusable
+    assert str(source) not in SourceIndex.load().version_by_source
+    assert target.read_text() == "x = 1\n"
+
+
+def test_also_copy_python_targets_follows_dir_symlinks_and_handles_dag(project, monkeypatch):
+    class _FakeDirEntry:
+        def __init__(self, name: str, *, is_dir: bool, is_symlink: bool = False) -> None:
+            self.name = name
+            self._is_dir = is_dir
+            self._is_symlink = is_symlink
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            if not follow_symlinks and self._is_symlink:
+                return False
+            return self._is_dir
+
+    Path("src").mkdir()
+    real_realpath = os.path.realpath
+    real_scandir = os.scandir
+
+    realpath_map = {
+        Path("src"): str(Path("fake/src")),
+        Path("src/link1"): str(Path("fake/real_shared")),
+        Path("src/link2"): str(Path("fake/real_shared")),
+        Path("src/pkg.py"): str(Path("fake/src/pkg.py")),
+    }
+    entries_by_dir = {
+        Path("src"): [
+            _FakeDirEntry("link1", is_dir=True, is_symlink=True),
+            _FakeDirEntry("link2", is_dir=True, is_symlink=True),
+            _FakeDirEntry("pkg.py", is_dir=True, is_symlink=False),
+            _FakeDirEntry("notes.txt", is_dir=False),
+        ],
+        Path("src/link1"): [
+            _FakeDirEntry("mod.py", is_dir=False),
+            _FakeDirEntry("data.json", is_dir=False),
+        ],
+        Path("src/link2"): [
+            _FakeDirEntry("mod.py", is_dir=False),
+            _FakeDirEntry("data.json", is_dir=False),
+        ],
+        Path("src/pkg.py"): [
+            _FakeDirEntry("sub.py", is_dir=False),
+        ],
+    }
+
+    def fake_realpath(path, *, strict=False):
+        if isinstance(path, (str, Path)) and Path(path) in realpath_map:
+            return realpath_map[Path(path)]
+        return real_realpath(path, strict=strict)
+
+    def fake_scandir(path="."):
+        if isinstance(path, (str, Path)) and Path(path) in entries_by_dir:
+            return nullcontext(entries_by_dir[Path(path)])
+        return real_scandir(path)
+
+    monkeypatch.setattr(os.path, "realpath", fake_realpath)
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    dst = Path("mutants/src")
+    targets = _also_copy_python_targets(Path("src"), dst)
+
+    assert set(targets) == {
+        target_path_identity(dst / "link1" / "mod.py"),
+        target_path_identity(dst / "link2" / "mod.py"),
+        target_path_identity(dst / "pkg.py" / "sub.py"),
+    }
+    assert len(targets) == 3
+
+
+def test_also_copy_symlink_cycle_raises_before_overwriting_mutants_or_index(project, monkeypatch):
+    Path("src/loop").mkdir(parents=True)
+    source = Path("src/loop/mod.py")
+    source.write_text("x = 1\n")
+    project.source_paths = [source]
+    project.also_copy = [Path("src")]
+
+    copy_src_dir()
+    target = Path("mutants/src/loop/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+    reusable = copy_src_dir()
+    assert reusable == {source}
+
+    real_realpath = os.path.realpath
+    copytree_calls = 0
+
+    def fake_realpath(path, *, strict=False):
+        if isinstance(path, (str, Path)) and Path(path) == Path("src/loop"):
+            return real_realpath(Path("src"), strict=strict)
+        return real_realpath(path, strict=strict)
+
+    def fake_copytree(*args, **kwargs):
+        nonlocal copytree_calls
+        copytree_calls += 1
+
+    monkeypatch.setattr(os.path, "realpath", fake_realpath)
+    monkeypatch.setattr(shutil, "copytree", fake_copytree)
+
+    with pytest.raises(ValueError, match="Symlink cycle"):
+        copy_also_copy_files(reusable=reusable)
+
+    assert copytree_calls == 0
+    assert target.read_text() == "mutated code of x = 1\n"
+    assert str(source) in SourceIndex.load().version_by_source
+    assert reusable == {source}
+
+
+def test_also_copy_scan_permission_error_raises_before_overwriting_mutants_or_index(project, monkeypatch):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("x = 1\n")
+    project.source_paths = [source]
+    project.also_copy = [Path("src")]
+
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    _record_source_index(source)
+    reusable = copy_src_dir()
+    assert reusable == {source}
+
+    real_scandir = os.scandir
+    copytree_calls = 0
+
+    def fake_scandir(path="."):
+        if isinstance(path, (str, Path)) and Path(path) == Path("src"):
+            raise PermissionError("access denied")
+        return real_scandir(path)
+
+    def fake_copytree(*args, **kwargs):
+        nonlocal copytree_calls
+        copytree_calls += 1
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    monkeypatch.setattr(shutil, "copytree", fake_copytree)
+
+    with pytest.raises(PermissionError, match="access denied"):
+        copy_also_copy_files(reusable=reusable)
+
+    assert copytree_calls == 0
+    assert target.read_text() == "mutated code of x = 1\n"
+    assert str(source) in SourceIndex.load().version_by_source
+    assert reusable == {source}
+
+
+@pytest.mark.parametrize(
+    "recorded_fp, copy_again, expected_verdicts, expected_in_index",
+    [
+        ("other-fp", False, {None}, False),
+        (None, False, {0, 1}, False),
+        ("test-fp", True, {0, 1}, False),
+        ("test-fp", False, {0, 1}, True),
+    ],
+    ids=["mismatched_fp", "missing_fp", "matching_fp_forced_recopy", "matching_fp_reused"],
+)
+def test_copy_src_dir_resets_meta_verdicts_only_for_mismatched_fingerprint(
+    project, recorded_fp, copy_again, expected_verdicts, expected_in_index
+):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("def foo():\n    return 1 + 2\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + 10, target_mtime + 10))
+    _record_source_index(source, generation_fingerprint=recorded_fp)
+
+    meta = SourceFileMutationData(path=source)
+    meta.exit_code_by_key = {"src.mod.x_foo__mutmut_1": 1, "src.mod.x_foo__mutmut_2": 0}
+    meta.save()
+
+    copy_src_dir(copy_python_files_again=copy_again)
+
+    reloaded_index = SourceIndex.load()
+    reloaded_meta = SourceFileMutationData(path=source)
+    assert reloaded_meta.load() is True
+    assert (str(source) in reloaded_index.version_by_source) is expected_in_index
+    assert set(reloaded_meta.exit_code_by_key.values()) == expected_verdicts
+
+
+def test_copy_src_dir_propagates_meta_permission_error_before_forgetting_index(project, monkeypatch):
+    Path("src").mkdir()
+    source = Path("src/mod.py")
+    source.write_text("def foo():\n    return 1 + 2\n")
+    copy_src_dir()
+    target = Path("mutants/src/mod.py")
+    target.write_text("mutated code of x = 1\n")
+    target_mtime = os.path.getmtime(target)
+    os.utime(source, (target_mtime + 10, target_mtime + 10))
+    _record_source_index(source, generation_fingerprint="other-fp")
+
+    meta = SourceFileMutationData(path=source)
+    meta.exit_code_by_key = {"src.mod.x_foo__mutmut_1": 1, "src.mod.x_foo__mutmut_2": 0}
+    meta.save()
+
+    real_open = open
+    failed_once = False
+    meta_resolved = meta.meta_path.resolve()
+
+    def fail_once_on_meta_open(file, *args, **kwargs):
+        nonlocal failed_once
+        if not failed_once and isinstance(file, (str, os.PathLike)) and Path(file).resolve() == meta_resolved:
+            failed_once = True
+            raise PermissionError("temporary meta access denied")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fail_once_on_meta_open)
+
+    with pytest.raises(PermissionError, match="temporary meta access denied"):
+        copy_src_dir()
+
+    assert failed_once is True
+    index_after_error = SourceIndex.load()
+    assert str(source) in index_after_error.version_by_source
+    assert index_after_error.generation_fingerprint(source) == "other-fp"
+    assert target.read_text() == "mutated code of x = 1\n"
+
+    copy_src_dir()
+
+    index_after_retry = SourceIndex.load()
+    assert str(source) not in index_after_retry.version_by_source
+    assert index_after_retry.generation_fingerprint(source) is None
+    assert target.read_text() == "def foo():\n    return 1 + 2\n"
+    reloaded_meta = SourceFileMutationData(path=source)
+    assert reloaded_meta.load() is True
+    assert reloaded_meta.exit_code_by_key == {"src.mod.x_foo__mutmut_1": None, "src.mod.x_foo__mutmut_2": None}

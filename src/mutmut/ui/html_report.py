@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.diff_apply import get_diffs_for_mutants
+from mutmut.mutation.source_index import SourceIndex
 from mutmut.stats import Stat
 from mutmut.stats import collect_stat
 from mutmut.stats import status_by_exit_code
@@ -268,9 +269,10 @@ def render_diff(diff: str | Exception) -> str:
 class FileRenderer:
     """Renders the page of one source file."""
 
-    def __init__(self, report: FileReport, *, show_killed: bool) -> None:
+    def __init__(self, report: FileReport, *, show_killed: bool, source_index: SourceIndex | None = None) -> None:
         self.report = report
         self.show_killed = show_killed
+        self.source_index = source_index if source_index is not None else SourceIndex.load()
         data = report.data
         self.is_listed = {
             key: show_killed or status_by_exit_code[exit_code] not in KILLED_STATUSES
@@ -336,7 +338,10 @@ class FileRenderer:
         path = Path(report.path)
         try:
             source_lines = read_source_lines(path)
-            changed_since_run = path.stat().st_mtime > data.meta_path.stat().st_mtime
+            if str(path) in self.source_index.version_by_source:
+                changed_since_run = not self.source_index.is_unchanged(path)
+            else:
+                changed_since_run = path.stat().st_mtime > data.meta_path.stat().st_mtime
         except OSError:
             source_lines = []
             changed_since_run = False
@@ -374,8 +379,8 @@ class FileRenderer:
         return page(title, body)
 
 
-def render_file(report: FileReport, *, show_killed: bool) -> str:
-    return FileRenderer(report, show_killed=show_killed).render()
+def render_file(report: FileReport, *, show_killed: bool, source_index: SourceIndex | None = None) -> str:
+    return FileRenderer(report, show_killed=show_killed, source_index=source_index).render()
 
 
 def write_html_report(output_dir: Path, *, show_killed: bool, selected: Sequence[Path] = ()) -> list[FileReport]:
@@ -388,13 +393,14 @@ def write_html_report(output_dir: Path, *, show_killed: bool, selected: Sequence
     if not reports:
         return reports
 
+    source_index = SourceIndex.load()
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "index.html").write_text(render_index(reports), encoding="utf-8")
     written = set()
     for report in reports:
         target = output_dir / page_path_for(report.path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(render_file(report, show_killed=show_killed), encoding="utf-8")
+        target.write_text(render_file(report, show_killed=show_killed, source_index=source_index), encoding="utf-8")
         written.add(target)
 
     remove_old_pages(output_dir, keep=written)

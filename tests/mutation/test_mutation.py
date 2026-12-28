@@ -2607,6 +2607,7 @@ def test_timeout_config_change_resets_only_timeouts(tmp_path, monkeypatch):
         {"disable_mutation_types": ["string.lower"]},
         {"do_not_mutate_patterns": [r"\bhelp="]},
         {"do_not_mutate_node_patterns": [r"\bhelp="]},
+        {"mutate_only_covered_lines": True},
     ],
 )
 def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatch, capsys, overrides):
@@ -3337,18 +3338,138 @@ class TestSourceFileMutationDataLoad:
     def test_missing_meta_file_is_fine(self, tmp_path):
         data = SourceFileMutationData(path="mymod.py")
         data.meta_path = self._meta_path(tmp_path)
-        data.load()
+        data.exit_code_by_key = {"stale": 1}
+        data.first_failing_test_by_key = {"stale": "tests/test_a.py::test_one"}
+        assert data.load() is False
         assert data.exit_code_by_key == {}
+        assert data.first_failing_test_by_key == {}
 
-    @pytest.mark.parametrize("contents", ["", '{"exit_code_by_key": {"mymod.x_foo__mutmut_1": 1,', "this is not json"])
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            "",
+            '{"exit_code_by_key": {"mymod.x_foo__mutmut_1": 1,',
+            "this is not json",
+            "{}",
+            "[]",
+            '{"exit_code_by_key": [], "durations_by_key": {}, "estimated_durations_by_key": {}}',
+            '{"exit_code_by_key": {"x": []}, "durations_by_key": {}, "estimated_durations_by_key": {}}',
+            '{"exit_code_by_key": {"x": true}, "durations_by_key": {}, "estimated_durations_by_key": {}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {"x": []}, "estimated_durations_by_key": {}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {"x": {}}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "hash_by_function_name": {"x": 42}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "first_failing_test_by_key": []}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "first_failing_test_by_key": {"x": 42}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "first_failing_test_by_key": {"x": null}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "first_failing_test_by_key": {"x": true}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "first_failing_test_by_key": {"x": []}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "source_span_by_key": {"x": "abcd"}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "removed_span_by_key": {"x": [1, 2, 3, "4"]}}',
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "removed_span_by_key": {"x": [1, 2, 3, true]}}',
+        ],
+    )
     def test_torn_meta_file_is_treated_like_a_missing_one(self, tmp_path, contents):
         """A run killed mid-write can leave an empty or truncated .meta behind;
-        load() must not crash with JSONDecodeError but start from empty state."""
+        load() must not crash with JSONDecodeError but reset to empty state and return False."""
         meta_path = self._meta_path(tmp_path)
         meta_path.write_text(contents)
 
         data = SourceFileMutationData(path="mymod.py")
         data.meta_path = meta_path
-        data.load()
+        data.exit_code_by_key = {"stale": 1}
+        data.hash_by_function_name = {"stale": "hash"}
+        data.type_check_error_by_key = {"stale": "err"}
+        data.first_failing_test_by_key = {"stale": "tests/test_a.py::test_one"}
+        data.durations_by_key = {"stale": 1.0}
+        data.estimated_time_of_tests_by_mutant = {"stale": 2.0}
+        data.source_span_by_key = {"stale": SourceSpan(1, 0, 1, 1)}
+        data.removed_span_by_key = {"stale": SourceSpan(1, 0, 1, 1)}
+        assert data.load() is False
         assert data.exit_code_by_key == {}
+        assert data.hash_by_function_name == {}
+        assert data.type_check_error_by_key == {}
+        assert data.first_failing_test_by_key == {}
         assert data.durations_by_key == {}
+        assert data.estimated_time_of_tests_by_mutant == {}
+        assert data.source_span_by_key == {}
+        assert data.removed_span_by_key == {}
+
+    def test_first_failing_test_round_trip(self, tmp_path):
+        meta_path = self._meta_path(tmp_path)
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = meta_path
+        data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 1}
+        data.first_failing_test_by_key = {"mymod.x_foo__mutmut_1": "tests/test_a.py::test_one"}
+        data.save()
+
+        reloaded = SourceFileMutationData(path="mymod.py")
+        reloaded.meta_path = meta_path
+        assert reloaded.load() is True
+        assert reloaded.first_failing_test_by_key == {"mymod.x_foo__mutmut_1": "tests/test_a.py::test_one"}
+
+    def test_legacy_meta_without_first_failing_test_defaults_to_empty(self, tmp_path):
+        meta_path = self._meta_path(tmp_path)
+        meta_path.write_text(
+            '{"exit_code_by_key": {"mymod.x_foo__mutmut_1": 1}, "durations_by_key": {}, "estimated_durations_by_key": {}}'
+        )
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = meta_path
+        data.first_failing_test_by_key = {"stale": "tests/test_a.py::test_one"}
+        assert data.load() is True
+        assert data.first_failing_test_by_key == {}
+
+    def test_valid_zero_mutant_meta_file_returns_true(self, tmp_path):
+        meta_path = self._meta_path(tmp_path)
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = meta_path
+        data.save()
+
+        reloaded = SourceFileMutationData(path="mymod.py")
+        reloaded.meta_path = meta_path
+        assert reloaded.load() is True
+        assert reloaded.exit_code_by_key == {}
+        assert reloaded.hash_by_function_name == {}
+
+    def test_unexpected_meta_keys_still_raise(self, tmp_path):
+        meta_path = self._meta_path(tmp_path)
+        meta_path.write_text(
+            '{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}, "extra": 1}'
+        )
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = meta_path
+        with pytest.raises(AssertionError, match="unexpected keys"):
+            data.load()
+
+    def test_os_error_propagation_controlled_by_ignore_os_errors(self, tmp_path, monkeypatch):
+        meta_path = self._meta_path(tmp_path)
+        meta_path.write_text('{"exit_code_by_key": {}, "durations_by_key": {}, "estimated_durations_by_key": {}}')
+        real_open = open
+        meta_resolved = meta_path.resolve()
+
+        def deny_meta_open(file, *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)) and Path(file).resolve() == meta_resolved:
+                raise PermissionError("temporary meta access denied")
+            return real_open(file, *args, **kwargs)
+
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = meta_path
+        data.exit_code_by_key = {"stale": 1}
+
+        monkeypatch.setattr("builtins.open", deny_meta_open)
+        with pytest.raises(PermissionError, match="temporary meta access denied"):
+            data.load(ignore_os_errors=False)
+        assert data.exit_code_by_key == {"stale": 1}
+
+        assert data.load() is False
+        assert data.exit_code_by_key == {}
+
+        monkeypatch.setattr("builtins.open", real_open)
+        meta_path.write_text("{")
+        data.exit_code_by_key = {"stale": 1}
+        assert data.load(ignore_os_errors=False) is False
+        assert data.exit_code_by_key == {}
+
+        meta_path.unlink()
+        data.exit_code_by_key = {"stale": 1}
+        assert data.load(ignore_os_errors=False) is False
+        assert data.exit_code_by_key == {}
