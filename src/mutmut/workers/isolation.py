@@ -43,6 +43,8 @@ from typing import NamedTuple
 from typing import TypeVar
 from typing import cast
 
+import click
+
 from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.models.results import StatsResult
@@ -901,13 +903,18 @@ class ForkServerRunner(MutantRunner):
     def _run_in_child(self, operation: Callable[[TestRunner], T]) -> T:
         """Run `operation` against a fresh TestRunner in a child, return its result."""
 
-        def in_child() -> T:
-            return operation(self.test_runner_class(**self.test_runner_args))
+        def in_child() -> T | click.ClickException:
+            try:
+                return operation(self.test_runner_class(**self.test_runner_args))
+            except click.ClickException as e:
+                return e  # raised, it would reach the parent as a ChildProcessError with a traceback
 
-        result: T
+        result: T | click.ClickException
         result, output = run_in_fork_with_result(in_child, capture_output=True)
         if output:
             sys.stdout.write(output)
+        if isinstance(result, click.ClickException):
+            raise result
         return result
 
     def _exit_code_from_child(self, operation: Callable[[TestRunner], int]) -> int:

@@ -207,6 +207,7 @@ class PytestRunner(TestRunner):
         import pytest
 
         from mutmut.runners import xdist_worker
+        from mutmut.runners.hypothesis_check import HypothesisCheck
 
         mutants_dir = get_mutants_dir()
         prefix = f"{mutants_dir.as_posix().rstrip('/')}/"
@@ -274,15 +275,18 @@ class PytestRunner(TestRunner):
                 )
 
         stats_collector = StatsCollector()
+        hypothesis_check = HypothesisCheck()
         project_root = Path.cwd()
         pytest_args = self._pytest_args_regular_run(tests) + _with_xdist_worker(self._pytest_add_cli_args_stats_run)
 
         start_line_recorder()
         try:
             with change_cwd(mutants_dir):
-                return int(self.execute_pytest(pytest_args, plugins=[stats_collector]))
+                exit_code = int(self.execute_pytest(pytest_args, plugins=[stats_collector, hypothesis_check]))
         finally:
             stop_line_recorder()
+        hypothesis_check.stop_if_found()
+        return exit_code
 
     def run_tests(self, *, mutant_name: str | None, tests: Iterable[str]) -> int:
         import_failure: ImportFailureCollector | None = None
@@ -333,6 +337,8 @@ class PytestRunner(TestRunner):
         return self.run_tests(mutant_name=None, tests=[])
 
     def list_all_tests(self) -> ListAllTestsResult:
+        from mutmut.runners.hypothesis_check import HypothesisCheck
+
         class TestsCollector:
             def __init__(self) -> None:
                 self.collected_nodeids: set[str] = set()
@@ -345,11 +351,13 @@ class PytestRunner(TestRunner):
                 self.deselected_nodeids |= {item.nodeid for item in items}
 
         collector = TestsCollector()
+        hypothesis_check = HypothesisCheck()
 
         pytest_args = ["-x", "-q", "--collect-only"] + self._pytest_add_cli_args_test_selection
 
         with change_cwd(get_mutants_dir()):
-            exit_code = int(self.execute_pytest(pytest_args, plugins=[collector]))
+            exit_code = int(self.execute_pytest(pytest_args, plugins=[collector, hypothesis_check]))
+            hypothesis_check.stop_if_found()
             if exit_code != 0:
                 raise CollectTestsFailedException()
 

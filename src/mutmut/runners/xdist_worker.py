@@ -36,6 +36,7 @@ from mutmut.reachability import discard_line_hits
 from mutmut.reachability import get_monitoring
 from mutmut.reachability import start_line_recorder
 from mutmut.reachability import stop_line_recorder
+from mutmut.runners.hypothesis_check import HypothesisCheck
 from mutmut.state import state
 from mutmut.stats import format_line_ranges
 from mutmut.utils.file_utils import change_cwd
@@ -178,3 +179,4 @@ def pytest_configure(config: pytest.Config) -> None:
         WorkerStatsCollector(workerinput, config.workeroutput),  # type: ignore[attr-defined]
         "mutmut_worker_stats",
     )
+    config.pluginmanager.register(HypothesisCheck(), "mutmut_hypothesis_check")
