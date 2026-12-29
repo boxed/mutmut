@@ -13,6 +13,7 @@ Unreleased
 * Say which test killed a mutant: ``mutmut show <mutant>`` and ``mutmut browse`` name the first test that failed, without ``record_all_killers`` too. Results of earlier runs say it once the mutant is tested again. ``browse`` also lists the tests recorded with ``record_all_killers`` (`#444`)
 * Fix ``mutmut browse`` reading brackets in a type checker error, such as ``list[str]``, as console markup and dropping them
 * Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)
+* Fix ``mutmut results --all`` failing with "Option '--all' requires an argument". ``--all true`` still works
 * Faster ``mutmut run`` for source files with many mutants: mutmut writes the results of a file after each of its mutants, which now takes about a quarter of the time. The ``.meta`` files in the mutants directory are no longer indented
 * Faster ``mutmut run`` when no mutant needs testing, such as a re-run with nothing changed: it skips the clean test run and the forced fail check, which only gate the mutants that run. Such a run no longer stops when the test suite fails on the unmutated code; the first run that tests a mutant still does. Fix such a run sometimes ending with ``ZeroDivisionError`` when it printed the mutations per second (`#704`)
 * Add a ``record_all_killers`` config that runs every covering test of a mutant instead of stopping at the first failure, and records each killing test. ``mutmut show <mutant>`` prints them
@@ -59,6 +60,8 @@ Unreleased
 * Fix the ``type_check_command`` that the README gives for pyrefly, which stopped the run when ``.gitignore`` lists ``mutants/``. It now has ``--use-ignore-files=false``
 * Fix ``mutate_only_covered_lines`` leaving out mutants on lines that only run in a child process that a test forks, such as a ``multiprocessing.Process``. The workers of a ``multiprocessing.Pool`` count only after ``close()`` and ``join()``, since leaving its ``with`` block terminates them (`#730`)
 * Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
+* Fix ``mutmut run`` stopping with ``PragmaParseError: Cannot open no mutate context`` when a ``# pragma: no mutate block`` comes after the last statement of a block and another pragma follows later in the file (`#748`)
+* A ``# pragma: no mutate block`` above the first statement of a file now skips the whole file. It had no effect before, and ``mutmut run`` stopped with ``PragmaParseError`` if the file had another such pragma
 * Fix mutants reported as survived, or as having no tests, when only a child process that a test forks calls their function. Rebuild existing stats once to record those calls (`#687`)
 * Stop with an explanation when the tests use Hypothesis, since their results can be wrong: with ``process_isolation = "fork"``, a ``@given`` method of a class made mutants look killed that no test kills. Set the new ``allow_hypothesis`` config to run such tests anyway (`#733`)
 * Document how to use mutmut with Django (`#456`, `#503`, `#504`)

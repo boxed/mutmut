@@ -4,6 +4,7 @@ import libcst as cst
 import pytest
 from libcst.metadata import MetadataWrapper
 
+from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.pragma_handling import IgnoredCode
 from mutmut.mutation.pragma_handling import PragmaParseError
 from mutmut.mutation.pragma_handling import get_ignored_lines
@@ -458,6 +459,80 @@ z = 3
 """
         ignored_code = _parse_ignored_code("test.py", source)
         assert ignored_code.ignore_node_lines == {4, 5}
+
+    def test_trailing_block_pragma_does_not_leak_to_next_function(self):
+        source = """
+def a():
+    x = 1
+    # pragma: no mutate block
+
+def b():
+    # pragma: no mutate block
+    y = 2
+    return y
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4, 7, 8, 9}
+        assert ignored_code.ignore_node_lines == set()
+
+    def test_trailing_block_pragma_does_not_leak_into_selection(self):
+        source = """
+def a():
+    x = 1
+    # pragma: no mutate block
+
+def b():
+    # pragma: no mutate start
+    y = 2
+    # pragma: no mutate end
+    return y
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4, 7, 8, 9}
+
+    def test_trailing_block_pragma_in_match_case_does_not_leak_to_next_case(self):
+        source = """
+match value:
+    case 1:
+        x = 1
+        # pragma: no mutate block
+    case _:
+        # pragma: no mutate block
+        y = 2
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {5, 7, 8}
+
+    @pytest.mark.parametrize("separator", ["", "\n"], ids=["no blank line", "blank line"])
+    @pytest.mark.parametrize("above", ["", "#!/usr/bin/env python\n# License\n"], ids=["first line", "below comments"])
+    def test_block_pragma_at_the_top_covers_the_whole_file(self, above, separator):
+        source = f"""{above}# pragma: no mutate block
+{separator}import os
+
+def foo(a=1):
+    return a + 1
+
+x = 1 + 1
+"""
+        mutated_file = mutate_file_contents("test.py", source)
+        assert mutated_file.mutant_names == []
+
+    @pytest.mark.parametrize(
+        "later",
+        [
+            "# pragma: no mutate block\ndef foo():\n    return 1\n",
+            "# pragma: no mutate start\nx = 1\n# pragma: no mutate end\ny = 2\n",
+            "def foo():\n    # pragma: no mutate block\n    return 1\n",
+        ],
+        ids=["block", "start and end", "block in a function"],
+    )
+    def test_block_pragma_at_the_top_allows_later_pragmas(self, later):
+        source = f"# pragma: no mutate block\n\nimport os\n\n{later}"
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines >= set(range(3, len(source.splitlines()) + 1)) - {4}
+
+    def test_block_pragma_in_a_file_without_code(self):
+        assert _parse_ignored_code("test.py", "# pragma: no mutate block\n").no_mutate_lines == {1}
 
 
 class TestSelectionPragma:

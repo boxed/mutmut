@@ -1756,7 +1756,9 @@ def tests_for_mutant_names(mutant_names: tuple[str, ...] | list[str]) -> set[str
 
 
 @cli.command()
-@click.option("--all", default=False)
+@click.option(
+    "--all", type=bool, is_flag=False, flag_value=True, default=False, help="Include mutants killed by the tests."
+)
 def results(all: bool) -> None:
     for path in walk_mutatable_files():
         m = SourceFileMutationData(path=path)
