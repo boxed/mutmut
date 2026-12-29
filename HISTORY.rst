@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Remove ``setproctitle`` and the ``use_setproctitle`` config. Mutmut no longer shows the name of the mutant in the process list. The config is ignored if you still set it. This also fixes ``mutmut --help`` failing with ``FileNotFoundError`` in a directory without a project to mutate (`#736`)
 * Fix ``cache_invalidation_exclude`` and the default exclusions not matching changed files when the project is in a subdirectory of its git repository. Mutmut took the paths from ``git diff``, which are relative to the root of the repository
 * Treat a bare string for a list config in ``pyproject.toml`` (such as ``source_paths = "src"``) as a one-item list, like ``setup.cfg``, instead of iterating it character by character
 * Fix an edited source file keeping its old mutants and results if a tool set the file's old modification time again. Mutmut now compares the content of Python source files, and generates existing mutants once more to save what they were made from. Results of unchanged functions are kept. A ``check_only_ctime`` config reads only the files whose ``ctime`` changed, for projects where reading all of them is slow (`#728`)
@@ -48,7 +49,9 @@ Unreleased
 * Fix ``type_check_command`` ending the run with ``Could not find mutant for type error`` when a type error is outside the mutants, e.g. when the source itself has a type error, or when mypy takes the type of an attribute from a mutant like ``self.x = 1`` and then reports the methods above it. A mutant is now filtered out only for a type error that the unmutated copy of its function does not have in the same place; other errors filter out no mutant (`#541`)
 * Fix ``python -m mutmut run`` on Windows, which stopped while generating mutants with ``A worker process died unexpectedly``. The ``mutmut`` command was not affected
 * Copy ``manage.py`` to the mutants directory by default. Without it, pytest-django found the ``manage.py`` of the project directory and put that directory first on the Python path, so the tests of a Django project ran the code that is not mutated and the run stopped with "could not find any test case for any mutant" (`#456`)
+* Copy ``pyrefly.toml`` to the mutants directory by default. Without it, a ``type_check_command`` with pyrefly used the ``pyrefly.toml`` of the project directory and checked the whole project: a type error outside the mutants directory stopped the run with ``ValueError: ... is not in the subpath of ...``, or no mutant was filtered out
 * Explain how to use ``only_mutate`` when the stats run fails and ``source_paths`` names a single file inside a package, whose other modules are then not copied (`#723`)
+* Fix the ``type_check_command`` that the README gives for pyrefly, which stopped the run when ``.gitignore`` lists ``mutants/``. It now has ``--use-ignore-files=false``
 * Fix ``mutate_only_covered_lines`` leaving out mutants on lines that only run in a child process that a test forks, such as a ``multiprocessing.Process``. The workers of a ``multiprocessing.Pool`` count only after ``close()`` and ``join()``, since leaving its ``with`` block terminates them (`#730`)
 * Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
 * Fix mutants reported as survived, or as having no tests, when only a child process that a test forks calls their function. Rebuild existing stats once to record those calls (`#687`)

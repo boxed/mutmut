@@ -195,7 +195,7 @@ directories and files to `also_copy` in your `setup.cfg`:
         conftest.py
 
 These are always copied when they exist: `tests/`, `test/`, `test*.py`, `setup.cfg`,
-`pyproject.toml`, `manage.py`, and the lock files `uv.lock`, `poetry.lock`,
+`pyproject.toml`, `manage.py`, `pyrefly.toml`, and the lock files `uv.lock`, `poetry.lock`,
 `Pipfile.lock` and `pdm.lock`.
 
 
@@ -300,9 +300,11 @@ To enable this filtering, configure the `type_check_command` to output json resu
 .. code-block::
 
     # for pyrefly
-    type_check_command = ['pyrefly', 'check', '--output-format=json']
+    type_check_command = ['pyrefly', 'check', '--output-format=json', '--use-ignore-files=false']
     # for mypy
     type_check_command = ['mypy', 'your_source_dir', '--output', 'json', '--disable-error-code', 'unused-ignore']
+
+Without ``--use-ignore-files=false``, `pyrefly` skips the mutants when your ``.gitignore`` lists ``mutants/``.
 
 A mutant is filtered out when the type checker reports an error in the code of that mutant.
 An error that the function has in the same place without the mutation is not counted: it was
@@ -345,25 +347,6 @@ to failing tests.
 .. code-block::
 
     debug=true
-
-
-Disable setproctitle (macOS)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Mutmut uses ``setproctitle`` to show the current mutant name in the process
-list, which is helpful for monitoring long runs. However, ``setproctitle``
-uses CoreFoundation APIs on macOS that are not fork-safe, causing segfaults
-in child processes.
-
-By default, mutmut automatically disables ``setproctitle`` on macOS and
-enables it on other platforms. If you need to override this (e.g. to enable it on
-macOS at your own risk, or to disable it on other platforms), set ``use_setproctitle``:
-
-.. code-block:: toml
-
-    # pyproject.toml
-    [tool.mutmut]
-    use_setproctitle = false
 
 
 Process isolation

@@ -1,4 +1,6 @@
+import ast
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -110,6 +112,22 @@ def test_run_type_checker_mypy_allows_note_only_report_with_exit_one(monkeypatch
     _fake_completed_process(monkeypatch, stdout=f"{json.dumps(note)}\n", returncode=1)
 
     assert run_type_checker(MYPY_COMMAND) == []
+
+
+def test_pyrefly_command_of_the_readme_checks_a_git_ignored_mutants_dir(tmp_path, monkeypatch):
+    readme = (Path(__file__).parent.parent / "README.rst").read_text(encoding="utf-8")
+    documented = re.search(r"type_check_command = (\['pyrefly'.*\])", readme)
+    assert documented
+    (tmp_path / ".gitignore").write_text("mutants/\n")
+    mutants = tmp_path / "mutants"
+    mutants.mkdir()
+    (mutants / "pyproject.toml").write_text("[tool.pyrefly]\n")
+    (mutants / "mod.py").write_text("x: str = None\n")
+    monkeypatch.chdir(mutants)
+
+    errors = run_type_checker(ast.literal_eval(documented.group(1)))
+
+    assert [(e.file_path.name, e.line_number) for e in errors] == [("mod.py", 1)]
 
 
 def test_mypy_parsing():

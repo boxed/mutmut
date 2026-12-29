@@ -56,7 +56,6 @@ from mutmut.stats import SUSPICIOUS_EXIT_CODE
 from mutmut.utils.logging_utils import get_log_file_path
 from mutmut.utils.logging_utils import get_logger
 from mutmut.utils.logging_utils import setup_file_logging
-from mutmut.utils.safe_setproctitle import safe_setproctitle as setproctitle
 from mutmut.workers.timeout import forget_timeout
 from mutmut.workers.timeout import register_timeout
 
@@ -991,7 +990,6 @@ class ForkRunner(MutantRunner):
             _lead_own_process_group(0)
             _drop_inherited_stop_handlers(signal.default_int_handler)
             set_mutant_under_test(mutant_name)
-            setproctitle(f"mutmut: {mutant_name}")
 
             # Run fast tests first.
             tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])

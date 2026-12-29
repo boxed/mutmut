@@ -3,7 +3,6 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
-import platform
 import sys
 import warnings
 from collections.abc import Callable
@@ -266,6 +265,9 @@ def _load_config() -> Config:
             # in the working directory and above. Without a copy it finds the project directory,
             # and the tests import the code that is not mutated.
             Path("manage.py"),
+            # Without a copy, pyrefly finds the one of the project directory and checks the code
+            # that is not mutated.
+            Path("pyrefly.toml"),
         ]
         + list(Path(".").glob("test*.py"))
     )
@@ -290,9 +292,6 @@ def _load_config() -> Config:
         timeout_multiplier=s("timeout_multiplier", 15.0),
         timeout_constant=s("timeout_constant", 1.0),
         type_check_command=s("type_check_command", []),
-        use_setproctitle=s(
-            "use_setproctitle", not platform.system() == "Darwin"
-        ),  # False on Mac, true otherwise as default (https://github.com/boxed/mutmut/pull/450#issuecomment-4002571055)
         track_dependencies=s("track_dependencies", True),
         dependency_tracking_depth=s("dependency_tracking_depth", -1),
         cache_invalidation_files=s("cache_invalidation_files", []),
@@ -332,7 +331,6 @@ class Config:
     timeout_multiplier: float
     timeout_constant: float
     type_check_command: list[str]
-    use_setproctitle: bool
     track_dependencies: bool
     dependency_tracking_depth: int
     cache_invalidation_files: list[str]

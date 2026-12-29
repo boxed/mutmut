@@ -125,7 +125,6 @@ class TestShouldMutateFile:
             timeout_multiplier=15.0,
             timeout_constant=1.0,
             type_check_command=[],
-            use_setproctitle=False,
             track_dependencies=True,
             dependency_tracking_depth=-1,
             cache_invalidation_files=[],
@@ -470,6 +469,7 @@ disable_mutation_types = ["string.typo"]
         assert Path("Pipfile.lock") in config.also_copy
         assert Path("pdm.lock") in config.also_copy
         assert Path("manage.py") in config.also_copy
+        assert Path("pyrefly.toml") in config.also_copy
 
 
 class TestMutantsDirConfig:
