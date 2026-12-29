@@ -810,7 +810,8 @@ no effect on Windows, which has no such time.
 Because mutmut compares source contents, restoring a cached ``mutants/``
 directory reuses existing generated mutants even when the source checkout has
 newer modification times, as long as each file's content digest and recorded
-mutant-generation config fingerprint match. When ``mutate_only_covered_lines``
+mutant-generation config fingerprint match, and the same version of mutmut
+generated them. When ``mutate_only_covered_lines``
 is enabled, files whose modification time is not older than their copy in
 ``mutants/`` are still copied and generated again so coverage is measured on
 the unmutated source.

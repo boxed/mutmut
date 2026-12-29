@@ -355,6 +355,7 @@ def test_corrupt_generation_fingerprints_are_ignored_and_fall_back_to_mtime(proj
     index_path = Path("mutants/mutmut-sources.json")
     payload = {
         "version": SourceIndex.format_version,
+        "mutmut_version": mutmut.__version__,
         "sources": {str(source): [digest_of_source(source.read_bytes()), list(stat_of_source(source))]},
         "generation_fingerprints": raw_fps,
     }

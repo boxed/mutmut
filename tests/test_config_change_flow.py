@@ -276,6 +276,35 @@ def test_mutate_only_covered_lines_touch_and_disable_regenerate():
 
 
 @pytest.mark.usefixtures("project")
+def test_default_generation_fingerprint_is_that_of_earlier_versions():
+    # A new hash makes everyone who upgrades test all their mutants again.
+    _generate()
+    assert load_config().config_fingerprint()["mutant_generation"] == "2e38e77b22c3"
+
+    _generate("mutate_only_covered_lines = true")
+    assert load_config().config_fingerprint()["mutant_generation"] != "2e38e77b22c3"
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("seconds_after_copy", [-60, 60], ids=["older_source", "newer_source"])
+def test_another_version_of_mutmut_generates_the_mutants_again_and_keeps_the_results(monkeypatch, seconds_after_copy):
+    _generate()
+    data = SourceFileMutationData(path=SOURCE)
+    data.load()
+    data.exit_code_by_key = dict.fromkeys(data.exit_code_by_key, 1)
+    data.save()
+    mtime = time.time() + seconds_after_copy
+    os.utime(SOURCE, (mtime, mtime))
+    assert _generate() == (MutantGenerationStats(unmodified=1), 3)
+
+    monkeypatch.setattr(source_index, "__version__", "another version")
+    assert _generate() == (MutantGenerationStats(mutated=1), 3)
+    data.load()
+    assert set(data.exit_code_by_key.values()) == {1}
+    assert _generate() == (MutantGenerationStats(unmodified=1), 3)
+
+
+@pytest.mark.usefixtures("project")
 @pytest.mark.parametrize("also_copy", ['also_copy = ["src/"]', 'also_copy = ["src/mymod.py"]'])
 def test_also_copy_overlapping_source_paths_regenerates_mutants(also_copy):
     assert _generate(also_copy) == (MutantGenerationStats(mutated=1), 3)

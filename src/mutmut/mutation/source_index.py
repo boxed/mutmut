@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
+from mutmut import __version__
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 
@@ -73,7 +74,8 @@ class SourceIndex:
             data = json.loads(index.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise TypeError("Source index must be a JSON object")
-            if data.get("version") == cls.format_version:
+            # Another version of mutmut may generate other mutants from the same source.
+            if data.get("version") == cls.format_version and data.get("mutmut_version") == __version__:
                 raw_sources = data["sources"]
                 if not isinstance(raw_sources, dict):
                     raise TypeError("Source index sources must be a JSON object")
@@ -96,7 +98,11 @@ class SourceIndex:
             return
         # Not in place: a run that is stopped while it writes must not lose the whole index.
         temporary_path = self.path.with_suffix(".tmp")
-        payload: dict[str, object] = {"version": self.format_version, "sources": self.version_by_source}
+        payload: dict[str, object] = {
+            "version": self.format_version,
+            "mutmut_version": __version__,
+            "sources": self.version_by_source,
+        }
         if self.generation_fingerprint_by_source:
             payload["generation_fingerprints"] = self.generation_fingerprint_by_source
         temporary_path.write_text(json.dumps(payload), encoding="utf-8")
