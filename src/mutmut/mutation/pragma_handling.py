@@ -262,6 +262,12 @@ class PragmaVisitor(cst.CSTVisitor):
 
     def visit_Module(self, node: cst.Module) -> bool | None:
         self._scan_empty_lines(node.header)
+        if self._context_type == "block":
+            # A block pragma above the first statement covers the whole file.
+            if node.body:
+                first, last = (self.get_metadata(PositionProvider, stmt) for stmt in (node.body[0], node.body[-1]))
+                self.no_mutate_lines.update(range(first.start.line, last.end.line + 1))
+            self._close_context()
         self._scan_body_stmts(node.body)
         return True
 

@@ -60,6 +60,7 @@ Unreleased
 * Fix ``mutate_only_covered_lines`` leaving out mutants on lines that only run in a child process that a test forks, such as a ``multiprocessing.Process``. The workers of a ``multiprocessing.Pool`` count only after ``close()`` and ``join()``, since leaving its ``with`` block terminates them (`#730`)
 * Fix ``mutate_only_covered_lines`` generating no mutants when coverage.py is configured with ``relative_files = true``
 * Fix ``mutmut run`` stopping with ``PragmaParseError: Cannot open no mutate context`` when a ``# pragma: no mutate block`` comes after the last statement of a block and another pragma follows later in the file (`#748`)
+* A ``# pragma: no mutate block`` above the first statement of a file now skips the whole file. It had no effect before, and ``mutmut run`` stopped with ``PragmaParseError`` if the file had another such pragma
 * Fix mutants reported as survived, or as having no tests, when only a child process that a test forks calls their function. Rebuild existing stats once to record those calls (`#687`)
 * Stop with an explanation when the tests use Hypothesis, since their results can be wrong: with ``process_isolation = "fork"``, a ``@given`` method of a class made mutants look killed that no test kills. Set the new ``allow_hypothesis`` config to run such tests anyway (`#733`)
 * Document how to use mutmut with Django (`#456`, `#503`, `#504`)

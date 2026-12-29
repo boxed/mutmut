@@ -667,6 +667,15 @@ still mutable, but the body is suppressed:
         # this function is still mutated normally
         return 42
 
+**Skipping a whole file** -- place the pragma on its own line above the first
+statement:
+
+.. code-block:: python
+
+    # pragma: no mutate block
+
+    import os
+
 **Skipping an ``if`` branch without affecting ``elif``/``else``** -- place
 the pragma inline on the ``if``. Only the ``if`` condition and its indented
 body are suppressed; sibling branches (``elif``, ``else``) remain mutable
