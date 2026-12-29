@@ -332,9 +332,14 @@ class PytestRunner(TestRunner):
             )
 
     def collect_main_test_coverage(self, cov: Coverage) -> int:
+        from mutmut.runners.hypothesis_check import HypothesisCheck
+
+        hypothesis_check = HypothesisCheck()
         with change_cwd(get_mutants_dir()), cov.collect():
             self.prepare_main_test_run()
-            return int(self.execute_pytest(self._pytest_args_regular_run([])))
+            exit_code = int(self.execute_pytest(self._pytest_args_regular_run([]), plugins=[hypothesis_check]))
+        hypothesis_check.stop_if_found()
+        return exit_code
 
     def run_forced_fail(self) -> int:
         return self.run_tests(mutant_name=None, tests=[])

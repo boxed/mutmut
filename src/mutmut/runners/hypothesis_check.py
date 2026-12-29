@@ -38,6 +38,8 @@ class HypothesisCheck:
     def pytest_collection_finish(self, session: Any) -> None:
         if config().allow_hypothesis:
             return
+        if session.testsfailed and not session.config.getoption("continue_on_collection_errors"):
+            return  # A test file cannot be imported. Pytest runs no test then, and reports the error.
         # The pytest plugin of Hypothesis adds this marker to its tests.
         self.found = next((item.nodeid for item in session.items if item.get_closest_marker("hypothesis")), None)
         if self.found is not None:

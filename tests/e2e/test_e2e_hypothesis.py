@@ -89,3 +89,34 @@ def test_stops_when_the_stats_run_uses_xdist(project):
 def test_runs_when_the_hypothesis_tests_are_left_out(project):
     _assert_ran(_mutmut_run(project, 'pytest_add_cli_args_test_selection = ["-m", "not hypothesis"]'))
     assert not _property_test_ran(project)
+
+
+def test_stops_before_the_coverage_run(project):
+    config = "mutate_only_covered_lines = true"
+
+    _assert_stopped(_mutmut_run(project, config))
+    assert not _property_test_ran(project)
+    _assert_ran(_mutmut_run(project, config, "allow_hypothesis = true"))
+
+
+@pytest.mark.parametrize(
+    "config", ["", "mutate_only_covered_lines = true", 'pytest_add_cli_args_stats_run = ["-n", "2"]']
+)
+def test_a_test_file_that_cannot_be_imported_is_reported_first(project, config):
+    broken = project / "tests" / "test_z_broken.py"  # collected after the Hypothesis test
+    broken.write_text("import module_that_does_not_exist\n")
+
+    result = _mutmut_run(project, config)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "module_that_does_not_exist" in result.stdout + result.stderr
+    assert MESSAGE not in result.stderr
+
+    broken.unlink()
+    _assert_stopped(_mutmut_run(project, config))
+
+
+def test_stops_when_pytest_continues_on_collection_errors(project):
+    (project / "tests" / "test_broken.py").write_text("import module_that_does_not_exist\n")
+
+    _assert_stopped(_mutmut_run(project, 'pytest_add_cli_args = ["--continue-on-collection-errors", "--maxfail=0"]'))
+    assert not _property_test_ran(project)

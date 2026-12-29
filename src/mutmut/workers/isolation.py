@@ -160,6 +160,7 @@ def run_in_fork_with_result(
 
     Raises:
         ChildProcessError: If child exits with non-zero status.
+        click.ClickException: If fn raises it. It is a message for the user, so it needs no traceback.
     """
     # Create pipe for result transfer
     read_fd, write_fd = os.pipe()
@@ -183,6 +184,7 @@ def run_in_fork_with_result(
                         {
                             "ok": False,
                             "error": str(e),
+                            "click_exception": e if isinstance(e, click.ClickException) else None,
                             "traceback": traceback.format_exc(),
                             "output": _captured_output(),
                         },
@@ -206,6 +208,9 @@ def run_in_fork_with_result(
 
     _, status = os.waitpid(pid, 0)
     exit_code = os.waitstatus_to_exitcode(status)
+
+    if data and data.get("click_exception"):
+        raise data["click_exception"]
 
     if exit_code != 0 or data is None:
         error_msg = f"Child exited with code {exit_code}"
@@ -902,18 +907,13 @@ class ForkServerRunner(MutantRunner):
     def _run_in_child(self, operation: Callable[[TestRunner], T]) -> T:
         """Run `operation` against a fresh TestRunner in a child, return its result."""
 
-        def in_child() -> T | click.ClickException:
-            try:
-                return operation(self.test_runner_class(**self.test_runner_args))
-            except click.ClickException as e:
-                return e  # raised, it would reach the parent as a ChildProcessError with a traceback
+        def in_child() -> T:
+            return operation(self.test_runner_class(**self.test_runner_args))
 
-        result: T | click.ClickException
+        result: T
         result, output = run_in_fork_with_result(in_child, capture_output=True)
         if output:
             sys.stdout.write(output)
-        if isinstance(result, click.ClickException):
-            raise result
         return result
 
     def _exit_code_from_child(self, operation: Callable[[TestRunner], int]) -> int:
