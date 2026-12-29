@@ -459,6 +459,49 @@ z = 3
         ignored_code = _parse_ignored_code("test.py", source)
         assert ignored_code.ignore_node_lines == {4, 5}
 
+    def test_trailing_block_pragma_does_not_leak_to_next_function(self):
+        source = """
+def a():
+    x = 1
+    # pragma: no mutate block
+
+def b():
+    # pragma: no mutate block
+    y = 2
+    return y
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4, 7, 8, 9}
+        assert ignored_code.ignore_node_lines == set()
+
+    def test_trailing_block_pragma_does_not_leak_into_selection(self):
+        source = """
+def a():
+    x = 1
+    # pragma: no mutate block
+
+def b():
+    # pragma: no mutate start
+    y = 2
+    # pragma: no mutate end
+    return y
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {4, 7, 8, 9}
+
+    def test_trailing_block_pragma_in_match_case_does_not_leak_to_next_case(self):
+        source = """
+match value:
+    case 1:
+        x = 1
+        # pragma: no mutate block
+    case _:
+        # pragma: no mutate block
+        y = 2
+"""
+        ignored_code = _parse_ignored_code("test.py", source)
+        assert ignored_code.no_mutate_lines == {5, 7, 8}
+
 
 class TestSelectionPragma:
     """Tests for # pragma: no mutate start / end pairs."""
