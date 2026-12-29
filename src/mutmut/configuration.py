@@ -389,6 +389,8 @@ class Config:
                     # Tagged, so that a pattern moved from one option to the other changes the hash.
                     *(("line", pattern) for pattern in self.do_not_mutate_patterns),
                     *(("node", pattern) for pattern in self.do_not_mutate_node_patterns),
+                    # Only when set, so that the default config keeps the hash, and the results, of earlier versions.
+                    *((("mutate_only_covered_lines", True),) if self.mutate_only_covered_lines else ()),
                 )
             ),
         }

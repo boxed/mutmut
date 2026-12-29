@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PYPROJECT = """\
 [tool.mutmut]
 source_paths = ["covered_pkg/"]
@@ -19,6 +21,7 @@ pythonpath = ["."]
 
 SOURCE = """\
 import os
+
 
 
 def helper(a, b):
@@ -129,4 +132,33 @@ def test_edit_with_the_old_mtime_refreshes_the_copy_before_measuring_coverage(tm
     shutil.rmtree(project / "mutants")
     from_scratch = run_mutmut(project)
     assert any("x_other" in key for key in from_scratch)
+    assert rerun == from_scratch
+
+
+@pytest.mark.parametrize(
+    "meta_content",
+    [
+        None,
+        "{",
+        '{"exit_code_by_key": {"x": []}, "durations_by_key": {}, "estimated_durations_by_key": {}}',
+    ],
+    ids=["missing", "truncated", "invalid_structure"],
+)
+def test_rerun_with_unusable_meta_restores_source_before_measuring_coverage(tmp_path: Path, meta_content: str | None):
+    project = make_project(tmp_path)
+    assert run_mutmut(project).keys() == {"covered_pkg.thing.x_helper__mutmut_1"}
+
+    (project / "tests" / "test_thing.py").write_text(TEST_OF_BOTH)
+    meta_path = project / "mutants" / "covered_pkg" / "thing.py.meta"
+    if meta_content is None:
+        meta_path.unlink()
+    else:
+        meta_path.write_text(meta_content, encoding="utf-8")
+
+    rerun = run_mutmut(project)
+
+    shutil.rmtree(project / "mutants")
+    from_scratch = run_mutmut(project)
+
+    assert len(from_scratch) == 9
     assert rerun == from_scratch

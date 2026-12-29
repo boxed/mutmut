@@ -87,11 +87,11 @@ def fail_after(seconds: int):
         signal.signal(signal.SIGALRM, previous_handler)
 
 
-def create_file_mutants_or_get_killed(path: Path):
+def create_file_mutants_or_get_killed(path: Path, *, check_up_to_date: bool = True):
     # Runs in a worker process. Die the way the kernel kills a process that uses too much memory.
     if path.name == "valid_syntax_3.py":
         os.kill(os.getpid(), signal.SIGKILL)
-    return create_file_mutants(path)
+    return create_file_mutants(path, check_up_to_date=check_up_to_date)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Uses SIGALRM and SIGKILL, which Windows lacks")
