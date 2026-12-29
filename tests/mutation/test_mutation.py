@@ -2513,7 +2513,6 @@ def _config_for_invalidation(**overrides):
         timeout_multiplier=15.0,
         timeout_constant=1.0,
         type_check_command=[],
-        use_setproctitle=False,
         track_dependencies=True,
         dependency_tracking_depth=-1,
         cache_invalidation_files=[],

@@ -5,6 +5,7 @@ import os
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 from mutmut.configuration import ForkServerWarmup
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
+from mutmut.fork_stats import merge_fork_hits
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
 from mutmut.reachability import forget_line_data_of_tests
@@ -26,6 +28,7 @@ from mutmut.utils.file_utils import change_cwd
 from mutmut.utils.format_utils import strip_prefix
 
 if TYPE_CHECKING:
+    import pytest
     from coverage import Coverage
 
     from mutmut.configuration import Config
@@ -210,7 +213,7 @@ class PytestRunner(TestRunner):
         mutants_dir = get_mutants_dir()
         prefix = f"{mutants_dir.as_posix().rstrip('/')}/"
 
-        class StatsCollector(xdist_worker.CopiedFunctionStats):
+        class StatsCollector(xdist_worker.CopiedFunctionStats, xdist_worker.ForkStatsCollector):
             # noinspection PyMethodMayBeStatic
             def pytest_collection_finish(self, session: Any) -> None:
                 # Importing test and source modules during collection calls
@@ -222,21 +225,23 @@ class PytestRunner(TestRunner):
 
             # noinspection PyMethodMayBeStatic
             def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+                unused(location)
                 state().duration_by_test[nodeid] = 0
 
             # noinspection PyMethodMayBeStatic
             # trylast: credit what fixture teardowns run to this test, not to the next one
             @pytest.hookimpl(trylast=True)
-            def pytest_runtest_teardown(self, item: Any, nextitem: Any) -> None:
+            def pytest_runtest_teardown(self, item: pytest.Item, nextitem: pytest.Item | None) -> None:
                 unused(nextitem)
                 test_name = strip_prefix(item.nodeid, prefix=prefix)
+                credit_line_hits(test_name, state().lines_by_function_and_test)
+                merge_fork_hits(test_name, state().lines_by_function_and_test)
                 for function in state()._stats:
                     state().tests_by_mangled_function_name[function].add(test_name)
                 state()._stats.clear()
-                credit_line_hits(test_name, state().lines_by_function_and_test)
 
             # noinspection PyMethodMayBeStatic
-            def pytest_runtest_makereport(self, item: Any, call: Any) -> None:
+            def pytest_runtest_makereport(self, item: pytest.Item, call: pytest.CallInfo[None]) -> None:
                 if call.when != "call":
                     return
                 state().duration_by_test[item.nodeid] += call.duration
@@ -336,10 +341,10 @@ class PytestRunner(TestRunner):
                 self.collected_nodeids: set[str] = set()
                 self.deselected_nodeids: set[str] = set()
 
-            def pytest_collection_modifyitems(self, items: Any) -> None:
+            def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
                 self.collected_nodeids |= {item.nodeid for item in items}
 
-            def pytest_deselected(self, items: Any) -> None:
+            def pytest_deselected(self, items: Sequence[pytest.Item]) -> None:
                 self.deselected_nodeids |= {item.nodeid for item in items}
 
         collector = TestsCollector()
