@@ -15,10 +15,13 @@ import pytest
 from typing_extensions import Self
 
 import mutmut.mutation.trampoline
+import mutmut.reachability
+from mutmut.core import MutmutProgrammaticFailException
 from mutmut.mutation.trampoline import get_mutant_under_test
 from mutmut.mutation.trampoline import set_dependency_tracking_depth
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.mutation.trampoline import wrap_in_trampoline
+from mutmut.mutation.trampoline_templates import build_mutants_dict_and_name
 
 mutants_simple_func = {}
 mutants_generator_func = {}
@@ -690,3 +693,225 @@ def test_call_from_class_body_before_mutants_dict_is_filled():
         CONST = compute(21)
 
     assert C.CONST == 42
+
+
+class TestDispatch:
+    def test_calls_follow_every_change_of_the_active_mutant(self):
+        """
+        Each call of a trampoline goes to the function of the mutant active at that moment, however often it changes.
+
+        The trampoline looks the function up once per active mutant and keeps it, so a stale
+        lookup would call the previous mutant's function.
+        """
+        set_mutant_under_test("")
+        assert simple_func(2, 3) == 5
+        set_mutant_under_test(f"{__name__}.simple_func__mutmut_1")
+        assert simple_func(2, 3) == -1
+        set_mutant_under_test(f"other_{__name__}.simple_func__mutmut_1")
+        assert simple_func(2, 3) == 5
+        set_mutant_under_test(f"{__name__}.simple_func__mutmut_1")
+        assert simple_func(2, 3) == -1
+        set_mutant_under_test("fail")
+        with pytest.raises(MutmutProgrammaticFailException):
+            simple_func(2, 3)
+        set_mutant_under_test("")
+        assert simple_func(2, 3) == 5
+
+    def test_a_mutant_name_equal_to_the_last_one_is_found_again(self):
+        """
+        A mutant name that equals the active one but is another string object selects the same function.
+
+        The trampoline keeps its lookup for the string object it was made for; another object
+        with the same text has to give the same result.
+        """
+        name = f"{__name__}.simple_func__mutmut_1"
+        set_mutant_under_test(name)
+        assert simple_func(2, 3) == -1
+        set_mutant_under_test("".join(name))
+        assert simple_func(2, 3) == -1
+
+    @pytest.mark.parametrize(
+        ("active_mutant", "expected", "expected_hits"),
+        [
+            pytest.param("", "original", [], id="no-mutant"),
+            pytest.param(f"{__name__}.x_compute__mutmut_1", "mutant", [], id="own-mutant"),
+            pytest.param("stats", "original", [f"{__name__}.x_compute"], id="stats-run"),
+        ],
+    )
+    def test_a_call_before_the_mutants_dict_is_filled_is_not_kept(
+        self, monkeypatch, active_mutant, expected, expected_hits
+    ):
+        """
+        A function called before its mutants dict is filled still reaches its mutant and the stats run afterwards.
+
+        A method called from its own class body runs before the dict is filled, and falls back to
+        the undecorated function. Keeping that function for the active mutant would leave the
+        mutant untested, and the function without stats.
+        """
+        hits = []
+        monkeypatch.setattr(
+            mutmut.mutation.trampoline, "record_trampoline_hit", lambda name, caller=None: hits.append(name)
+        )
+        monkeypatch.setattr(mutmut.reachability, "_line_recorder", None)
+        set_dependency_tracking_depth(-1)
+        set_mutant_under_test(active_mutant)
+        mutants = {}
+
+        @wrap_in_trampoline(mutants)
+        def compute():
+            return "undecorated"
+
+        assert compute() == "undecorated"
+        assert hits == []
+
+        def x_compute__mutmut_orig():
+            return "original"
+
+        def x_compute__mutmut_1():
+            return "mutant"
+
+        mutants["_mutmut_orig"] = x_compute__mutmut_orig
+        mutants["x_compute__mutmut_1"] = x_compute__mutmut_1
+
+        assert compute() == expected
+        assert hits == expected_hits
+
+    def test_a_call_before_the_mutants_dict_is_filled_does_not_fail_the_forced_fail_run(self):
+        """
+        A function called before its mutants dict is filled does not raise in the forced fail run, and raises afterwards.
+
+        A method called from its own class body would otherwise make the import of its module
+        fail, which stops pytest itself instead of failing a test.
+        """
+        set_mutant_under_test("fail")
+        mutants = {}
+
+        @wrap_in_trampoline(mutants)
+        def compute():
+            return "undecorated"
+
+        assert compute() == "undecorated"
+
+        mutants["_mutmut_orig"] = compute.__wrapped__
+        with pytest.raises(MutmutProgrammaticFailException):
+            compute()
+
+    def test_a_call_while_the_mutants_dict_is_being_filled_is_not_kept(self):
+        """
+        A function called between the generated assignments to its mutants dict still reaches its mutant afterwards.
+
+        Another thread or a ``__del__`` can call it there. Finding the original but not yet the
+        active mutant, and keeping the original, would leave the mutant untested.
+        """
+
+        def x_compute__mutmut_orig():
+            return "original"
+
+        def x_compute__mutmut_1():
+            return "mutant"
+
+        mutants = {}
+
+        @wrap_in_trampoline(mutants)
+        def compute():
+            return "undecorated"
+
+        namespace = {
+            "mutants": mutants,
+            "x_compute__mutmut_orig": x_compute__mutmut_orig,
+            "x_compute__mutmut_1": x_compute__mutmut_1,
+        }
+        code = build_mutants_dict_and_name(
+            mangled_name="x_compute__mutmut",
+            mutants=["x_compute__mutmut_1"],
+            mutants_dict_name="mutants",
+            class_name=None,
+        )
+        set_mutant_under_test(f"{__name__}.x_compute__mutmut_1")
+
+        for assignment in code.splitlines():
+            compute()
+            exec(assignment, namespace)
+
+        assert compute() == "mutant"
+
+    def test_a_synchronous_function_runs_one_frame_below_its_caller(self):
+        """
+        A synchronous mutated function is called through a single trampoline frame.
+
+        Every call of a mutated function goes through the trampoline, millions of times in a
+        large test suite, so a second wrapper frame is measurable. One frame of mutmut stays
+        between a function and its caller, which ``warnings.warn(stacklevel=...)`` counts too.
+        """
+        mutants = {}
+
+        @wrap_in_trampoline(mutants)
+        def get_caller_names() -> list[str]:
+            raise AssertionError("the trampoline calls the original, not this function")
+
+        def x_get_caller_names__mutmut_orig() -> list[str]:
+            frame = sys._getframe(1)
+            return [frame.f_code.co_name, frame.f_back.f_code.co_name]
+
+        mutants["_mutmut_orig"] = x_get_caller_names__mutmut_orig
+        set_mutant_under_test("")
+
+        assert get_caller_names() == ["trampoline", "test_a_synchronous_function_runs_one_frame_below_its_caller"]
+        assert get_caller_names.__name__ == "get_caller_names"
+        assert inspect.signature(get_caller_names) == inspect.signature(x_get_caller_names__mutmut_orig)
+
+    def test_a_classmethod_mutant_binds_to_the_subclass(self):
+        """
+        An active mutant of a classmethod is bound to the class it is called on, also a subclass.
+
+        The trampoline gets the mutant from the class by name on every call.
+        """
+        set_mutant_under_test(f"{__name__}.SomeNumberǁadd_zero__mutmut_1")
+        result = SomeNumberChild.add_zero(123)
+        assert type(result) is SomeNumberChild
+        assert result.number == 124
+
+
+class TestLineTracking:
+    def test_the_original_is_handed_to_each_new_line_recorder_once(self, monkeypatch):
+        """
+        In the stats run, a trampoline hands its original function to each line recorder once, not on every call.
+
+        A new recorder, as a new stats run starts one, gets the function on the next call.
+        """
+        tracked = []
+        monkeypatch.setattr(
+            mutmut.mutation.trampoline,
+            "track_function_lines",
+            lambda key, orig: tracked.append((key, orig, mutmut.reachability._line_recorder)),
+        )
+        monkeypatch.setattr(mutmut.mutation.trampoline, "record_trampoline_hit", lambda name, caller=None: None)
+        set_mutant_under_test("stats")
+        set_dependency_tracking_depth(-1)
+        first_recorder, second_recorder = object(), object()
+
+        monkeypatch.setattr(mutmut.reachability, "_line_recorder", first_recorder)
+        for _ in range(3):
+            assert return_value(2) == 2
+        monkeypatch.setattr(mutmut.reachability, "_line_recorder", second_recorder)
+        for _ in range(3):
+            assert return_value(2) == 2
+
+        key = f"{__name__}.x_return_value"
+        assert tracked == [
+            (key, x_return_value__mutmut_orig, first_recorder),
+            (key, x_return_value__mutmut_orig, second_recorder),
+        ]
+
+    def test_no_function_is_tracked_without_a_line_recorder(self, monkeypatch):
+        """
+        A stats run without a line recorder (Python before 3.12) hands no function to the recorder.
+        """
+        tracked = []
+        monkeypatch.setattr(mutmut.mutation.trampoline, "track_function_lines", lambda key, orig: tracked.append(key))
+        monkeypatch.setattr(mutmut.mutation.trampoline, "record_trampoline_hit", lambda name, caller=None: None)
+        monkeypatch.setattr(mutmut.reachability, "_line_recorder", None)
+        set_mutant_under_test("stats")
+
+        assert return_value(2) == 2
+        assert tracked == []

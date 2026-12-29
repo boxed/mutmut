@@ -7,8 +7,11 @@ from typing import Any
 from typing import ParamSpec
 from typing import TypeVar
 
-from mutmut.core import MutmutCallStack
+from mutmut import reachability
 from mutmut.core import MutmutProgrammaticFailException
+from mutmut.core import get_call_context
+from mutmut.core import reset_call_context
+from mutmut.core import set_call_context
 from mutmut.reachability import track_function_lines
 from mutmut.stats import record_trampoline_hit
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
@@ -82,6 +85,10 @@ def get_class_attribute(owner: Any, name: str) -> Any:
     return getattr(owner, name)
 
 
+# The mutant a trampoline has seen before its first call: no mutant name is this object.
+_UNRESOLVED = object()
+
+
 def wrap_in_trampoline(
     mutants_dict: dict[str, F], is_classmethod: bool = False
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
@@ -91,72 +98,90 @@ def wrap_in_trampoline(
         (see ``set_mutant_under_test``), either to a copy of the original method,
         or to the currently active mutated method.
         """
+        module = decorated_func.__module__
 
         # The qualified name of the original function, built on the first call in the stats run.
         # It cannot be built here: the mutants dict is filled after the function is defined.
         orig_qual_name: str | None = None
+        # The line recorder that the original function was last handed to.
+        tracked_by: object = None
 
-        def trampoline(*args: P.args, **kwargs: P.kwargs) -> R:
-            nonlocal orig_qual_name
+        # The value of the active mutant last seen, and the function a call goes to for it: the
+        # active mutant if it is one of this function's, else the original; None for "fail" and
+        # "stats". It is looked up again only when the active mutant changes: a trampoline runs on
+        # every call of a mutated function, so splitting the mutant name on every call is
+        # measurable. One tuple, so that a thread never sees the function of another mutant.
+        resolved: tuple[object, Callable[..., Any] | None] = (_UNRESOLVED, None)
+
+        def find_target(mutant_under_test: str) -> Callable[..., Any] | None:
+            if mutant_under_test in ("fail", "stats"):
+                return None
             # orig_func is the non-mutated implementation.
             # we do not use `decorated_func` directly,
             # because using the func via SomeClass.foo makes it easier for classmethod wrapping
-            orig_func = mutants_dict.get("_mutmut_orig")
-            if orig_func is None:
-                # The mutants dict is only filled after the class body has run, so a
-                # method called from the class body itself, for example
-                # ``CONST = compute(21)``, has no entry yet. Fall back to the
-                # undecorated function instead of raising KeyError.
-                return decorated_func(*args, **kwargs)
-            call_args: list[Any] = list(args)
+            orig_func = mutants_dict["_mutmut_orig"]
+            # mutant under test is {module}.{mutant_name}
+            mutant_module, _, mutant_name = mutant_under_test.rpartition(".")
+            if mutant_module != module:
+                # no mutant or a mutant of another module is active -> call original function
+                return orig_func
+            return mutants_dict.get(mutant_name, orig_func)
 
-            if is_classmethod:
-                # for @classmethod, the first arg is cls
-                # with get_class_attribute(cls, 'some_method'), we get cls.some_method
-                # which is necessary to get the method bound to the subclass, even if it's declared on the parent class
-                call_args = list(args[1:])
-                orig_func = get_class_attribute(args[0], orig_func.__name__)
-
+        def trampoline(*args: P.args, **kwargs: P.kwargs) -> R:
+            nonlocal orig_qual_name, tracked_by, resolved
             # Read the module globals directly: a function call per trampoline call is measurable.
             mutant_under_test = _mutant_under_test
+            resolved_for, target = resolved
+            if mutant_under_test is not resolved_for:
+                if "_mutmut_orig" not in mutants_dict:
+                    # The mutants dict is only filled after the class body has run, so a method
+                    # called from the class body itself, for example ``CONST = compute(21)``, has
+                    # no entry yet. Call the undecorated function, and do not keep it in
+                    # ``resolved``: once the dict is filled, calls have to reach the mutant.
+                    return decorated_func(*args, **kwargs)
+                target = find_target(mutant_under_test)
+                resolved = (mutant_under_test, target)
+
+            if target is not None:
+                if is_classmethod:
+                    # for @classmethod, the first arg is cls. Getting the method from cls binds it
+                    # to the subclass, even if it's declared on the parent class. Inlined
+                    # get_class_attribute(), which costs a call.
+                    cls = args[0]
+                    name = target.__name__
+                    func = type.__getattribute__(cls, name) if isinstance(cls, type) else getattr(cls, name)
+                    return func(*args[1:], **kwargs)
+                return target(*args, **kwargs)
 
             if mutant_under_test == "fail":
                 raise MutmutProgrammaticFailException(
                     "Verifying setup. At least one test should fail if mutations cause errors."
                 )
 
-            if mutant_under_test == "stats":
-                if orig_qual_name is None:
-                    orig = mutants_dict["_mutmut_orig"]
-                    orig_qual_name = f"{orig.__module__}.{mangled_name_from_mutant_name(orig.__name__)}"
-                track_function_lines(orig_qual_name, mutants_dict["_mutmut_orig"])
-                caller_name, depth = MutmutCallStack.get()
-                max_depth = _dependency_tracking_depth
-                if max_depth == -1 or depth < max_depth:
-                    record_trampoline_hit(orig_qual_name, caller=caller_name)
-                    token = MutmutCallStack.set((orig_qual_name, depth + 1))
-                    try:
-                        return orig_func(*call_args, **kwargs)
-                    finally:
-                        MutmutCallStack.reset(token)
-                else:
-                    return orig_func(*call_args, **kwargs)
-
-            # mutant under test is {module}.{mutant_name}
-            module, _, mutant_name = mutant_under_test.rpartition(".")
-
-            if module != decorated_func.__module__:
-                # mutant of another module is active -> call original function
-                return orig_func(*call_args, **kwargs)
-
-            mutated_func = mutants_dict.get(mutant_name)
-            if mutated_func is None:
-                # No mutant being tested -> call original function
-                return orig_func(*call_args, **kwargs)
-
+            # the stats run
+            orig_func = mutants_dict["_mutmut_orig"]
+            call_args: tuple[Any, ...] = args
             if is_classmethod:
-                mutated_func = get_class_attribute(args[0], mutated_func.__name__)
-            return mutated_func(*call_args, **kwargs)
+                call_args = args[1:]
+                orig_func = get_class_attribute(args[0], orig_func.__name__)
+            if orig_qual_name is None:
+                orig = mutants_dict["_mutmut_orig"]
+                orig_qual_name = f"{orig.__module__}.{mangled_name_from_mutant_name(orig.__name__)}"
+            line_recorder = reachability._line_recorder
+            if line_recorder is not tracked_by:
+                tracked_by = line_recorder
+                if line_recorder is not None:
+                    track_function_lines(orig_qual_name, mutants_dict["_mutmut_orig"])
+            caller_name, depth = get_call_context()
+            max_depth = _dependency_tracking_depth
+            if max_depth == -1 or depth < max_depth:
+                record_trampoline_hit(orig_qual_name, caller=caller_name)
+                token = set_call_context((orig_qual_name, depth + 1))
+                try:
+                    return orig_func(*call_args, **kwargs)
+                finally:
+                    reset_call_context(token)
+            return orig_func(*call_args, **kwargs)
 
         # ensure that inspect calls still produce the same result for the trampoline
         # @wraps sadly does not preserve this, so we do all cases manually here
@@ -205,10 +230,9 @@ def wrap_in_trampoline(
                 finally:
                     await gen.aclose()  # type: ignore
         else:
-
-            @wraps(decorated_func)
-            def _trampoline_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-                return trampoline(*args, **kwargs)
+            # A synchronous function needs no second frame: the trampoline itself takes the
+            # function's name, docstring, ``__wrapped__`` and so its signature.
+            _trampoline_wrapper = wraps(decorated_func)(trampoline)  # type: ignore[assignment]
 
         # ``wraps`` copies neither of these, and code that reads a function's defaults from the
         # function, not from ``inspect.signature``, would get None for every mutated function.
