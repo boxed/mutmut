@@ -70,7 +70,7 @@ class _JobLoop:
         yield
         self._call_must_end_at = None
 
-    def _send(self, **message: bool) -> None:
+    def _send(self, **message: bool | str | None) -> None:
         self._results.write(json.dumps(message) + "\n")
         self._results.flush()
 
@@ -102,7 +102,7 @@ class _JobLoop:
             except (Exception, pytest.fail.Exception, pytest.skip.Exception):
                 pass  # What the mutant broke in a fixture is for the new process to find.
 
-    def _is_killed(self, mutant_name: str, items: list[Any], seconds: float, project: ProjectState) -> bool:
+    def _killing_test(self, mutant_name: str, items: list[Any], seconds: float, project: ProjectState) -> str | None:
         def failing_item(name: str, items: list[Any]) -> Any:
             # Restoring may call code of the project, such as __hash__, so without a mutant.
             set_mutant_under_test("")
@@ -112,7 +112,7 @@ class _JobLoop:
 
         start = _monotonic()
         item = failing_item(mutant_name, items)
-        return (
+        if (
             item is not None
             # Slow fixtures, set up for each run, would make the rest slower than a new process.
             and _monotonic() - start < seconds
@@ -120,7 +120,9 @@ class _JobLoop:
             and failing_item("", [item]) is None
             and {outcome for _, outcome in self._outcomes} == {"passed"}
             and failing_item(mutant_name, [item]) is not None
-        )
+        ):
+            return str(item.nodeid)
+        return None
 
     @staticmethod
     def _remove_temporary_files(config: Any) -> None:
@@ -162,14 +164,12 @@ class _JobLoop:
             job = json.loads(line)
             tests = [items.get(test) for test in job["tests"]]
             self._seconds_per_call = job["seconds_per_call"]
-            killed = (
-                None not in tests
-                and mangled_name_from_mutant_name(job["mutant_name"]) not in called_by_imports
-                and self._is_killed(job["mutant_name"], tests, job["seconds"], project)
-            )
+            killed_by = None
+            if None not in tests and mangled_name_from_mutant_name(job["mutant_name"]) not in called_by_imports:
+                killed_by = self._killing_test(job["mutant_name"], tests, job["seconds"], project)
             set_mutant_under_test("")
             self._remove_temporary_files(session.config)
-            self._send(killed=killed)
+            self._send(killed_by=killed_by)
             session.testsfailed = 0
             if reporter is not None and not config().debug:
                 reporter.stats.clear()  # It keeps every report for the summary, which only debug mode shows.
