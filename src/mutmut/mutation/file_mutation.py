@@ -240,6 +240,26 @@ class _MatchPatternUnaryCollector(cst.CSTVisitor):
         return True
 
 
+def _literal_value(node: cst.CSTNode) -> object:
+    """The value of a literal, or `node` itself if it is something else (e.g. `Color.RED`)."""
+    try:
+        return ast.literal_eval(cst.Module([]).code_for_node(node))
+    except (ValueError, SyntaxError):
+        return node
+
+
+class _NodeCollector(cst.CSTVisitor):
+    """Collect a node and everything inside it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: list[cst.CSTNode] = []
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        self.nodes.append(node)
+        return True
+
+
 class _BreakCollector(cst.CSTVisitor):
     """Collect the `break` statements that cannot become a `return`.
 
@@ -290,6 +310,8 @@ class MutationVisitor(cst.CSTVisitor):
         self._enum_creation_hooks: set[cst.FunctionDef] = set()
         self._match_pattern_unary_ops: set[int] = set()
         self._breaks_that_cannot_return: set[int] = set()
+        # id of a node in the key of a mapping pattern -> that key, and the values of the other keys
+        self._mapping_pattern_keys: dict[int, tuple[cst.CSTNode, list[object]]] = {}
         # names that `typing.Protocol` is imported as (`Protocol`, or an alias), and that its modules are imported as
         self._protocol_names: set[str] = set()
         self._protocol_module_names: set[str] = set()
@@ -304,6 +326,15 @@ class MutationVisitor(cst.CSTVisitor):
             collector = _MatchPatternUnaryCollector()
             node.pattern.visit(collector)
             self._match_pattern_unary_ops.update(map(id, collector.nodes))
+
+        if isinstance(node, cst.MatchMapping):
+            keys = [element.key for element in node.elements]
+            values = [_literal_value(key) for key in keys]
+            for i, key in enumerate(keys):
+                key_collector = _NodeCollector()
+                key.visit(key_collector)
+                for key_node in key_collector.nodes:
+                    self._mapping_pattern_keys[id(key_node)] = (key, values[:i] + values[i + 1 :])
 
         if isinstance(node, cst.ExceptStarHandler | cst.ClassDef):
             break_collector = _BreakCollector()
@@ -328,6 +359,8 @@ class MutationVisitor(cst.CSTVisitor):
                 if operator is operator_keywords and id(node) in self._breaks_that_cannot_return:
                     continue
                 for mutated_node in operator(node):
+                    if self._duplicates_mapping_key(node, mutated_node):
+                        continue
                     if self._removes_ignored_code(node, mutated_node):
                         continue
                     if self._changes_only_ignored_nodes(node, mutated_node):
@@ -342,6 +375,15 @@ class MutationVisitor(cst.CSTVisitor):
                         else None,
                     )
                     self.mutations.append(mutation)
+
+    def _duplicates_mapping_key(self, node: cst.CSTNode, mutated_node: cst.CSTNode) -> bool:
+        """Whether the mutation makes two keys of a mapping pattern equal, which is a syntax error
+        (e.g. `case {0: a, 1: b}` becomes `case {1: a, 1: b}`)."""
+        if id(node) not in self._mapping_pattern_keys:
+            return False
+        key, other_values = self._mapping_pattern_keys[id(node)]
+        mutated_key = mutated_node if key is node else key.deep_replace(node, mutated_node)
+        return _literal_value(mutated_key) in other_values
 
     def _source_span(self, node: cst.CSTNode) -> SourceSpan | None:
         position = self.get_metadata(PositionProvider, node, None)
