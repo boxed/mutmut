@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Add a ``confirm_survivors`` config that runs the whole test suite on every mutant that survived its selected tests, to find the survivors that only look like it because the selection missed a test (`#535`)
 * Remove ``setproctitle`` and the ``use_setproctitle`` config. Mutmut no longer shows the name of the mutant in the process list. The config is ignored if you still set it. This also fixes ``mutmut --help`` failing with ``FileNotFoundError`` in a directory without a project to mutate (`#736`)
 * Fix ``cache_invalidation_exclude`` and the default exclusions not matching changed files when the project is in a subdirectory of its git repository. Mutmut took the paths from ``git diff``, which are relative to the root of the repository
 * Treat a bare string for a list config in ``pyproject.toml`` (such as ``source_paths = "src"``) as a one-item list, like ``setup.cfg``, instead of iterating it character by character

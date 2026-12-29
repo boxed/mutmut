@@ -8,10 +8,12 @@ import pytest
 
 from mutmut.__main__ import collect_or_load_stats
 from mutmut.__main__ import compute_test_file_hashes
+from mutmut.configuration import reset_config
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.state import reset_state
 from mutmut.state import state
+from mutmut.stats import KILLED_BY_WHOLE_SUITE_EXIT_CODE
 from mutmut.stats import load_stats
 from mutmut.stats import save_stats
 from mutmut.workers.isolation import MutantRunner
@@ -82,6 +84,17 @@ def _reporting_run() -> Mock:
     return runner
 
 
+def _cached_result_of_bar(*, confirm_survivors: str, exit_code: int = 0) -> None:
+    Path("pyproject.toml").write_text(
+        f'[tool.mutmut]\nsource_paths = ["src"]\nconfirm_survivors = {confirm_survivors}\n'
+    )
+    reset_config()
+    data = SourceFileMutationData(path=Path("src/mymod.py"))
+    data.load()
+    data.exit_code_by_key[f"{BAR}__mutmut_1"] = exit_code
+    data.save()
+
+
 def _results() -> dict[str, int | None]:
     data = SourceFileMutationData(path=Path("src/mymod.py"))
     data.load()
@@ -110,6 +123,66 @@ def test_edited_test_file_is_recollected_and_its_verdicts_reset():
     runner = _incremental_run()
 
     runner.collect_stats.assert_not_called()
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("confirm_survivors, verdict", [("false", 0), ("true", None)])
+def test_confirmed_survivors_are_tested_again_after_any_test_change(confirm_survivors, verdict):
+    _cached_result_of_bar(confirm_survivors=confirm_survivors)
+    # this file's test never calls bar
+    Path("tests/test_a.py").write_text("def test_foo(): assert False\n")
+
+    _incremental_run()
+
+    assert _results()[f"{BAR}__mutmut_1"] == verdict
+
+
+@pytest.mark.usefixtures("project")
+def test_a_source_change_alone_keeps_other_confirmed_survivors(monkeypatch):
+    _cached_result_of_bar(confirm_survivors="true")
+    # foo's test is collected again, although no test changed
+    monkeypatch.setitem(FUNCTION_HASHES, FOO, "new-foo-hash")
+
+    runner = _incremental_run()
+
+    runner.collect_stats.assert_called_once_with({TEST_FOO})
+    assert _results()[f"{BAR}__mutmut_1"] == 0
+
+
+# A second run can also end in a timeout or a crash, and any test may be behind that. A kill by the selected tests
+# (1) and "no tests" (33) are not from a second run.
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("exit_code, verdict", [(-24, None), (36, None), (-11, None), (-6, None), (1, 1), (33, 33)])
+def test_confirmed_timeouts_and_crashes_are_tested_again_after_any_test_change(exit_code, verdict):
+    _cached_result_of_bar(confirm_survivors="true", exit_code=exit_code)
+    Path("tests/test_a.py").write_text("def test_foo(): assert False\n")
+
+    _incremental_run()
+
+    assert _results()[f"{BAR}__mutmut_1"] == verdict
+
+
+# a kill that no selected test made: also reset when the setting has been turned off since
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("confirm_survivors", ["false", "true"])
+def test_a_kill_by_the_whole_suite_is_tested_again_after_any_test_change(confirm_survivors):
+    _cached_result_of_bar(confirm_survivors=confirm_survivors, exit_code=KILLED_BY_WHOLE_SUITE_EXIT_CODE)
+    Path("tests/test_a.py").write_text("def test_foo(): assert False\n")
+
+    _incremental_run()
+
+    assert _results()[f"{BAR}__mutmut_1"] is None
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("exit_code", [0, KILLED_BY_WHOLE_SUITE_EXIT_CODE])
+def test_a_conftest_change_alone_keeps_the_results_of_the_whole_suite(exit_code):
+    _cached_result_of_bar(confirm_survivors="true", exit_code=exit_code)
+    Path("tests/conftest.py").write_text("# changed\n")
+
+    _incremental_run()
+
+    assert _results()[f"{BAR}__mutmut_1"] == exit_code
 
 
 @pytest.mark.usefixtures("project")

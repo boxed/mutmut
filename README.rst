@@ -246,6 +246,40 @@ default argument values always get every test that calls the function. On
 older Pythons, mutants get every test that calls their function.
 
 
+Confirm survivors with the whole test suite
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The tests selected for a mutant can miss one that would kill it. For instance, when a session-scoped fixture
+calls a function, only the first test that uses the fixture is seen to call it. Set ``confirm_survivors`` to
+run the whole test suite on every mutant that survived its selected tests:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    confirm_survivors = true
+
+The result of the second run is the result of the mutant. The second run takes as long as the whole suite, for
+every survivor, and runs in the order pytest gives it. ``max_stack_depth`` does not limit it.
+
+The whole suite has to pass without a mutant, also when you name mutants on the command line, so mutmut first
+runs it once in a worker process. So ``mutmut run <mutant>`` runs the whole suite twice before it gets to the
+mutant. Any failing test counts as a kill, so the tests have to be stable; if they cannot run several times at
+the same time, use ``--max-children 1``. If the run in the worker takes too long, for example after a parallel
+clean run, raise ``timeout_multiplier``.
+
+A new, edited or deleted test file makes mutmut test again every survivor, timeout and crash, and every mutant
+that only the second run killed. ``conftest.py`` files do not count here: ``on_dependency_change`` handles them,
+as for other mutants. A change to source code alone does not do this either, even if it is code that only the
+killing test uses.
+
+Only survivors are run again, not mutants reported as "no tests", such as those of a function that only runs
+while a module is imported. A value that was computed and cached before the mutant was switched on stays as it
+was, and the mutant survives. For a value computed at import, that happens with ``fork`` and with
+``forkserver`` and its default warmup. For a value cached at its first use, it happens with ``fork``, whose
+mutant processes inherit what the earlier test runs left in mutmut's main process.
+
+
 Exclude files from mutation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
