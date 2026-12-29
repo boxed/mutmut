@@ -27,7 +27,7 @@ def test_stats_collector_records_only_the_call_phase(tmp_path, monkeypatch):
     mutmut._reset_globals()
     try:
         PytestRunner().run_stats(tests=[])
-        (collector,) = captured
+        collector, _ = captured
 
         nodeid = "test_example.py::test_fast"
         item = SimpleNamespace(nodeid=nodeid)

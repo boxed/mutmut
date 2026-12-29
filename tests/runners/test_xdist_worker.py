@@ -78,7 +78,7 @@ def test_a_worker_of_the_stats_run_loads_the_config_from_the_project_root(tmp_pa
     xdist_worker.pytest_configure(config)
 
     assert seen == [tmp_path]
-    ((plugin, name),) = config.pluginmanager.registered
+    (plugin, name), _ = config.pluginmanager.registered
     assert isinstance(plugin, xdist_worker.WorkerStatsCollector)
     assert name == "mutmut_worker_stats"
 

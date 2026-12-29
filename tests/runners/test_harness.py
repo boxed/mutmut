@@ -87,7 +87,7 @@ class TestStatsCollectorCollectionHits:
         state()._stats.clear()
 
         PytestRunner().run_stats(tests=[])
-        (collector,) = captured
+        collector, _ = captured
 
         # Importing a module during collection calls a trampolined function.
         state()._stats.add("pkg.mod.x_table")
@@ -228,7 +228,7 @@ class TestStatsRunUnderXdist:
 
         def fake_execute_pytest(self, params, **kwargs):
             captured["params"] = params
-            (captured["collector"],) = kwargs["plugins"]
+            captured["collector"], _ = kwargs["plugins"]
             return 0
 
         patch_config("pytest_add_cli_args_stats_run", stats_run_args)

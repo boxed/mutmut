@@ -935,6 +935,49 @@ Use ``mutmut.is_mutmut_generated_name`` to skip them:
     ]
 
 
+Hypothesis
+----------
+
+Mutmut stops when your tests use Hypothesis (``@given``), because the results can be wrong:
+
+- A ``@given`` method of a class fails when it runs again in the same process, since pytest
+  creates a new instance of the class each time (``called from multiple different
+  executors``). The first ``mutmut run`` then fails at the clean tests, and with
+  ``process_isolation = "fork"``, the default on Linux and macOS, the next one reports
+  every mutant that the test covers as killed.
+- Hypothesis tries new random examples in each run, so a mutant that is killed in one run
+  can survive in the next.
+
+To leave these tests out, add ``-m "not hypothesis"`` to your test selection:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    pytest_add_cli_args_test_selection = ["tests/", "-m", "not hypothesis"]
+
+Pytest only uses the last ``-m``, so if you already have one, also in
+``pytest_add_cli_args``, combine them there: ``"not slow and not hypothesis"``.
+
+To run them anyway:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    allow_hypothesis = true  # default: false
+
+If an earlier run used these tests, delete the ``mutants/`` directory once. To avoid the
+first problem, do one of these:
+
+- Make the ``@given`` methods functions outside a class.
+- Put ``@settings(suppress_health_check=[HealthCheck.differing_executors])`` on them.
+- Use ``process_isolation = "forkserver"`` (not on Windows, see `Process isolation`_).
+
+For the second problem, ``@settings(derandomize=True)`` makes Hypothesis try the same
+examples in every run.
+
+
 Django
 ------
 

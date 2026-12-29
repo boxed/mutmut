@@ -424,6 +424,7 @@ timeout_constant = 0.5
         assert config.type_check_command == []
         assert config.disable_mutation_types == []
         assert config.do_not_mutate_node_patterns == []
+        assert config.allow_hypothesis is False
         assert config.track_dependencies is True
         assert config.dependency_tracking_depth == -1
 
