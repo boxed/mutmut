@@ -182,7 +182,7 @@ class TestImportFailureHandling:
     def _execute(monkeypatch, *, exit_code=0, mark_failure=False, raise_usage_error=False):
         def fake_execute_pytest(self, params, **kwargs):
             if mark_failure:
-                (collector,) = kwargs["plugins"]
+                (collector,) = [p for p in kwargs["plugins"] if isinstance(p, ImportFailureCollector)]
                 collector.import_failed = True
             if raise_usage_error:
                 raise BadTestExecutionCommandsException(params)
@@ -201,8 +201,7 @@ class TestImportFailureHandling:
 
         assert PytestRunner().run_tests(mutant_name="pkg.mod.x_table__mutmut_1", tests=[]) == 0
 
-        (collector,) = captured["plugins"]
-        assert isinstance(collector, ImportFailureCollector)
+        assert any(isinstance(plugin, ImportFailureCollector) for plugin in captured["plugins"])
 
     def test_usage_error_with_an_import_failure_is_a_kill(self, monkeypatch):
         self._execute(monkeypatch, mark_failure=True, raise_usage_error=True)

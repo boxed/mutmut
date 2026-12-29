@@ -123,6 +123,8 @@ class SourceFileMutationData:
         self.hash_by_function_name: dict[str, str] = {}
         self.durations_by_key: dict[str, float] = {}
         self.type_check_error_by_key: dict[str, str | None] = {}
+        #: The test that each killed mutant's run stopped at
+        self.first_failing_test_by_key: dict[str, str] = {}
         #: The code in the source file that each mutant changes
         self.source_span_by_key: dict[str, SourceSpan] = {}
         #: The code that mutants like `a = b` -> `a = None` remove, see `shadowed_by_key`
@@ -141,6 +143,7 @@ class SourceFileMutationData:
         self.exit_code_by_key = meta.pop("exit_code_by_key")
         self.hash_by_function_name = meta.pop("hash_by_function_name", {})
         self.type_check_error_by_key = meta.pop("type_check_error_by_key", {})
+        self.first_failing_test_by_key = meta.pop("first_failing_test_by_key", {})
         self.durations_by_key = meta.pop("durations_by_key")
         self.estimated_time_of_tests_by_mutant = meta.pop("estimated_durations_by_key")
         self.source_span_by_key = {k: SourceSpan(*v) for k, v in meta.pop("source_span_by_key", {}).items()}
@@ -155,6 +158,7 @@ class SourceFileMutationData:
                 "exit_code_by_key": self.exit_code_by_key,
                 "hash_by_function_name": self.hash_by_function_name,
                 "type_check_error_by_key": self.type_check_error_by_key,
+                "first_failing_test_by_key": self.first_failing_test_by_key,
                 "durations_by_key": self.durations_by_key,
                 "estimated_durations_by_key": self.estimated_time_of_tests_by_mutant,
                 "source_span_by_key": self.source_span_by_key,

@@ -811,8 +811,12 @@ def test_kills_1_after_a_moment():
 
     def test_one_worker_kills_many_mutants(self, make_runner):
         runner = make_runner()
-        assert self._exit_code(runner, 1, "test_passes", "test_kills_1") == 1
-        assert self._exit_code(runner, 2, "test_passes", "test_kills_2") == 1
+        for number in (1, 2):
+            self._submit(runner, number, "test_passes", f"test_kills_{number}")
+            result = runner.wait_for_result()
+            assert result.mutant_name == f"mod.x_foo__mutmut_{number}"
+            assert result.exit_code == 1
+            assert result.first_failing_test == f"tests/test_sample.py::test_kills_{number}"
         assert (runner.started["warm"].call_count, runner.started["new"].call_count) == (1, 0)
 
     def test_a_mutant_that_survives_is_tested_again_in_a_new_process(self, make_runner):
