@@ -1147,14 +1147,30 @@ class SpawnRunner(MutantRunner):
         process = self._idle.pop() if self._idle else self._start_worker()
         # Run fast tests first.
         tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+        cfg = config()
+        test_durations = {
+            test_name: state().duration_by_test[test_name]
+            for test_name in tests_sorted
+            if test_name in state().duration_by_test
+        }
         # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
-        job = json.dumps({"mutant_name": mutant_name, "tests": tests_sorted}) + "\n"
+        job = (
+            json.dumps(
+                {
+                    "mutant_name": mutant_name,
+                    "tests": tests_sorted,
+                    "test_durations": test_durations,
+                    "timeout_constant": cfg.timeout_constant,
+                    "timeout_multiplier": cfg.timeout_multiplier,
+                }
+            )
+            + "\n"
+        )
         # A worker reads its job only once it has imported pytest. A job larger than the pipe
         # buffer (4 KiB on Windows) would block this thread until then, and no other worker
         # would get a job meanwhile.
         Thread(target=self._send_job, args=(process, job), daemon=True).start()
 
-        cfg = config()
         wall_time_limit_s = (estimated_time + cfg.timeout_constant) * cfg.timeout_multiplier
         self._running[process.pid] = _SpawnedJob(
             process=process,
