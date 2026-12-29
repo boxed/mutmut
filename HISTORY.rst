@@ -5,6 +5,7 @@ Unreleased
 ~~~~~~~~~~
 
 * Remove ``setproctitle`` and the ``use_setproctitle`` config. Mutmut no longer shows the name of the mutant in the process list. The config is ignored if you still set it. This also fixes ``mutmut --help`` failing with ``FileNotFoundError`` in a directory without a project to mutate (`#736`)
+* Fix ``cache_invalidation_exclude`` and the default exclusions not matching changed files when the project is in a subdirectory of its git repository. Mutmut took the paths from ``git diff``, which are relative to the root of the repository
 * Treat a bare string for a list config in ``pyproject.toml`` (such as ``source_paths = "src"``) as a one-item list, like ``setup.cfg``, instead of iterating it character by character
 * Fix an edited source file keeping its old mutants and results if a tool set the file's old modification time again. Mutmut now compares the content of Python source files, and generates existing mutants once more to save what they were made from. Results of unchanged functions are kept. A ``check_only_ctime`` config reads only the files whose ``ctime`` changed, for projects where reading all of them is slow (`#728`)
 * Re-test callers when a helper outside ``only_mutate`` changes. Rebuild existing stats once to record which tests call those helpers (`#720`)

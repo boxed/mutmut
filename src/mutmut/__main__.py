@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -811,8 +812,12 @@ def git_changed_non_py_files(since_ref: str) -> set[str] | None:
     diff = _run_git(["diff", "--name-only", since_ref, "--"])
     if diff is None:
         return None
+    # Unlike ls-files, git diff prints paths relative to the root of the repository. Make them
+    # relative to the project as well, so that the patterns in the config match them.
+    project = (_run_git(["rev-parse", "--show-prefix"]) or "").rstrip("\n")
+    changed = {posixpath.relpath(line, project) for line in diff.splitlines() if line}
     untracked = _run_git(["ls-files", "--others", "--exclude-standard"]) or ""
-    files = {line for line in (diff + "\n" + untracked).splitlines() if line}
+    files = changed | {line for line in untracked.splitlines() if line}
     return {f for f in files if not f.endswith(".py")}
 
 

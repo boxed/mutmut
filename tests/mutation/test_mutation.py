@@ -3075,6 +3075,25 @@ def test_git_changed_non_py_files_detects_and_excludes_python(tmp_path, monkeypa
 
 
 @requires_git
+def test_git_changed_non_py_files_in_subdirectory_of_repo(tmp_path, monkeypatch):
+    project = tmp_path / "pkg"
+    (project / "data").mkdir(parents=True)
+    _init_repo(tmp_path)
+    (project / "data" / "x.json").write_text("1")
+    (tmp_path / "other.json").write_text("1")
+    _commit_all(tmp_path)
+    monkeypatch.chdir(project)
+    base = git_head()
+
+    (project / "data" / "x.json").write_text("2")
+    (project / "new.sql").write_text("select 1")
+    (tmp_path / "other.json").write_text("2")  # outside of the project
+
+    # relative to the project, like the patterns in cache_invalidation_exclude
+    assert git_changed_non_py_files(base) == {"data/x.json", "new.sql", "../other.json"}
+
+
+@requires_git
 def test_git_changed_non_py_files_bad_ref_returns_none(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _init_repo(tmp_path)
