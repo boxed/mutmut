@@ -271,6 +271,8 @@ class PragmaVisitor(cst.CSTVisitor):
             raise PragmaParseError(
                 f"Missing no mutate end for start block at {self.filename}:{self._context_start_line}"
             )
+        if self._context_type == "block":
+            self._close_context()
 
     def visit_SimpleStatementLine(self, node: cst.SimpleStatementLine) -> bool | None:
         comment = node.trailing_whitespace.comment
@@ -378,6 +380,9 @@ class PragmaVisitor(cst.CSTVisitor):
 
         self._scan_body_stmts(node.cases)
         self._scan_empty_lines(node.footer)
+        # A block pragma in a footer has no statements after it in this body to close its context.
+        if self._context_type == "block":
+            self._close_context()
         return True
 
     def visit_MatchCase(self, node: cst.MatchCase) -> bool | None:
@@ -387,4 +392,7 @@ class PragmaVisitor(cst.CSTVisitor):
     def visit_IndentedBlock(self, node: cst.IndentedBlock) -> bool | None:
         self._scan_body_stmts(node.body)
         self._scan_empty_lines(node.footer)
+        # A block pragma in a footer has no statements after it in this body to close its context.
+        if self._context_type == "block":
+            self._close_context()
         return True
