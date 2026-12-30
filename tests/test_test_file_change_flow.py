@@ -6,8 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from mutmut.__main__ import _new_functions_without_tests
 from mutmut.__main__ import collect_or_load_stats
 from mutmut.__main__ import compute_test_file_hashes
+from mutmut.configuration import reset_config
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.state import reset_state
@@ -125,3 +127,63 @@ def test_reporting_command_keeps_the_cache_it_reads():
     assert load_stats()
     assert state().tests_by_mangled_function_name[FOO] == {TEST_FOO}
     assert state().old_function_hashes == FUNCTION_HASHES
+
+
+NEW = "mymod.x_new"
+
+
+def _run_with_new_function(collect_stats) -> Mock:
+    """A run in which `new` is mutated for the first time, though no source or test file is new."""
+    reset_state()
+    state().current_function_hashes = {**FUNCTION_HASHES, NEW: "new-hash"}
+    runner = Mock(spec=MutantRunner)
+    runner.list_all_tests.return_value = ListAllTestsResult(ids={TEST_FOO, TEST_BAR})
+    runner.collect_stats.side_effect = collect_stats
+    collect_or_load_stats(runner)
+    return runner
+
+
+def _bar_calls_new(tests) -> int:
+    state().tests_by_mangled_function_name[NEW].add(TEST_BAR)
+    return 0
+
+
+@pytest.mark.usefixtures("project")
+def test_newly_mutated_function_gets_the_tests_that_already_called_it():
+    runner = _run_with_new_function(_bar_calls_new)
+
+    runner.collect_stats.assert_called_once_with([])  # all tests
+    assert state().tests_by_mangled_function_name[NEW] == {TEST_BAR}
+    # the other mutants keep their results
+    assert _results() == {f"{FOO}__mutmut_1": 1, f"{BAR}__mutmut_1": 1}
+
+    _run_with_new_function(_bar_calls_new).collect_stats.assert_not_called()
+
+
+@pytest.mark.usefixtures("project")
+def test_function_that_no_test_calls_collects_the_stats_only_once():
+    _run_with_new_function(lambda tests: 0).collect_stats.assert_called_once_with([])
+    _run_with_new_function(lambda tests: 0).collect_stats.assert_not_called()
+
+
+@pytest.mark.usefixtures("project")
+def test_tests_of_a_newly_mutated_function_are_looked_for_again_after_an_interrupted_run():
+    def interrupted(tests):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_with_new_function(interrupted)
+
+    _run_with_new_function(_bar_calls_new).collect_stats.assert_called_once_with([])
+    assert state().tests_by_mangled_function_name[NEW] == {TEST_BAR}
+
+
+@pytest.mark.usefixtures("project")
+def test_new_function_that_only_mutate_excludes_does_not_collect_the_stats():
+    Path("pyproject.toml").write_text('[tool.mutmut]\nsource_paths = ["src"]\nonly_mutate = ["src/other.py"]\n')
+    reset_config()
+    reset_state()
+    load_stats()
+    state().current_function_hashes = {**FUNCTION_HASHES, NEW: "new-hash"}
+
+    assert _new_functions_without_tests() == set()

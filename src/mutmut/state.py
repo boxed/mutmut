@@ -7,6 +7,8 @@ from dataclasses import field
 class MutmutState:
     old_function_hashes: dict[str, str] = field(default_factory=dict)
     current_function_hashes: dict[str, str] = field(default_factory=dict)
+    # Functions whose tests are still to be found. Their hashes are not saved, so that they stay new.
+    functions_without_stats: set[str] = field(default_factory=set)
     function_dependencies: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     # Fingerprints loaded from the previous run, used to detect config / dependency
     # changes the per-function source hashes cannot see. Empty when absent (pre-upgrade

@@ -221,7 +221,11 @@ def save_stats() -> None:
                 tests_by_mangled_function_name={k: list(v) for k, v in state().tests_by_mangled_function_name.items()},
                 duration_by_test=state().duration_by_test,
                 stats_time=state().stats_time,
-                function_hashes=state().current_function_hashes,
+                function_hashes={
+                    function: function_hash
+                    for function, function_hash in state().current_function_hashes.items()
+                    if function not in state().functions_without_stats
+                },
                 function_dependencies={k: list(v) for k, v in state().function_dependencies.items()},
                 config_fingerprint=config().config_fingerprint(),
                 watched_file_hashes=state().watched_file_hashes,

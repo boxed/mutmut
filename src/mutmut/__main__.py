@@ -571,15 +571,38 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
 
 def _copied_function_keys() -> set[str]:
     """The stats keys for source files copied because ``only_mutate`` excludes them."""
+    copied_modules = _copied_modules()
+    return {key for key in state().tests_by_mangled_function_name if get_module_from_key(key) in copied_modules}
+
+
+def _copied_modules() -> set[str]:
     cfg = config()
     if not cfg.only_mutate:
         return set()
-    copied_modules = {
+    return {
         get_module_from_key(get_mutant_name(path, ""))
         for path in walk_source_files()
         if not cfg._should_include_for_mutation(path)
     }
-    return {key for key in state().tests_by_mangled_function_name if get_module_from_key(key) in copied_modules}
+
+
+def _new_functions_without_tests() -> set[str]:
+    """Functions that are mutated for the first time and that no test is known to call.
+
+    The stats only have the tests of functions that were mutated when the stats were collected. A
+    function can be mutated later without being new, e.g. after a change of ``do_not_mutate`` or
+    ``source_paths``, without its pragma, or with an edit that gives it its first mutant. Tests that
+    did not change can call it, and only a stats run of all tests finds them.
+    """
+    old_hashes = state().old_function_hashes
+    if not old_hashes:
+        return set()
+    tests_by_function = state().tests_by_mangled_function_name
+    new = {f for f in state().current_function_hashes if f not in old_hashes and not tests_by_function.get(f)}
+    if not new:
+        return set()
+    copied_modules = _copied_modules()
+    return {f for f in new if get_module_from_key(f) not in copied_modules}
 
 
 def _cleanup_stale_stats() -> None:
@@ -1105,6 +1128,8 @@ def collect_or_load_stats(
             drop_stale_line_data(get_function_sources_by_key(walk_mutatable_files()))
         if config().track_dependencies and invalidate_stale_callers:
             _invalidate_stale_dependency_edges()
+        # until their tests are found, so that the next run looks again if this one is stopped
+        state().functions_without_stats = _new_functions_without_tests()
         save_stats()
 
         # tests in edited files are forgotten here so they get picked up as new tests below
@@ -1129,6 +1154,13 @@ def collect_or_load_stats(
             run_stats_collection(runner, tests=new_tests)
 
         _reset_results_for_test_changes(edited_functions, new_tests)
+
+        if new_functions := _new_functions_without_tests():
+            print(
+                f"Found {len(new_functions)} newly mutated function(s) without known tests, rerunning stats collection"
+            )
+            run_stats_collection(runner)
+        state().functions_without_stats = set()
 
     _refresh_test_file_baseline(full_run=full_run)
     save_stats()
