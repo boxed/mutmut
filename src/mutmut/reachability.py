@@ -41,14 +41,20 @@ from mutmut.utils.format_utils import get_module_from_key
 from mutmut.utils.format_utils import get_mutant_name
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
 
-# sys.monitoring tool ids that tools commonly claim: debugger, coverage, profiler and optimizer.
-_RESERVED_TOOL_IDS = {0, 1, 2, 5}
+# The sys.monitoring tool ids mutmut may claim. 0 to 2 are for debuggers, coverage and profilers, and
+# Hypothesis always uses 3. 5 is meant for optimizers, but one of our recorders needs it next to 4.
+_TOOL_IDS = (4, 5)
 _TOOL_NAME = "mutmut-line-reach"
 
 
 def get_monitoring() -> Any:
     """Return ``sys.monitoring``, which only exists from Python 3.12 on."""
     return getattr(sys, "monitoring", None)
+
+
+def find_free_tool_id(monitoring: Any) -> int | None:
+    """Return a ``sys.monitoring`` tool id that mutmut may claim, or None if they are all in use."""
+    return next((i for i in _TOOL_IDS if monitoring.get_tool(i) is None), None)
 
 
 class LineRecorder:
@@ -170,11 +176,11 @@ def start_line_recorder() -> LineRecorder | None:
     monitoring = get_monitoring()
     if monitoring is None:
         return None
-    free_ids = [i for i in range(6) if i not in _RESERVED_TOOL_IDS and monitoring.get_tool(i) is None]
-    if not free_ids:
+    tool_id = find_free_tool_id(monitoring)
+    if tool_id is None:
         return None
-    monitoring.use_tool_id(free_ids[0], _TOOL_NAME)
-    _line_recorder = LineRecorder(free_ids[0])
+    monitoring.use_tool_id(tool_id, _TOOL_NAME)
+    _line_recorder = LineRecorder(tool_id)
     return _line_recorder
 
 

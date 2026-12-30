@@ -33,6 +33,7 @@ from mutmut.fork_stats import merge_fork_hits
 from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
+from mutmut.reachability import find_free_tool_id
 from mutmut.reachability import get_monitoring
 from mutmut.reachability import start_line_recorder
 from mutmut.reachability import stop_line_recorder
@@ -87,7 +88,7 @@ class CopiedFunctionStats:
             return monitoring.DISABLE if monitoring else None
 
         monitoring = get_monitoring()
-        tool = next((i for i in (3, 4) if monitoring and monitoring.get_tool(i) is None), None)
+        tool = find_free_tool_id(monitoring) if monitoring is not None else None
         if monitoring is not None and tool is not None:
             monitoring.use_tool_id(tool, "mutmut-copied-functions")
             try:
