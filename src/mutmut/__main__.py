@@ -43,6 +43,7 @@ from mutmut.code_coverage import gather_coverage
 from mutmut.code_coverage import get_covered_lines_for_file
 from mutmut.code_coverage import get_excluded_lines_for_file
 from mutmut.configuration import Config
+from mutmut.configuration import ProcessIsolation
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 from mutmut.core import MutmutProgrammaticFailException
@@ -78,6 +79,7 @@ from mutmut.runners.harness import killers_dir
 from mutmut.runners.harness import killers_file
 from mutmut.runners.harness import take_first_failure
 from mutmut.state import state
+from mutmut.stats import KILLED_BY_WHOLE_SUITE_EXIT_CODE
 from mutmut.stats import PYTEST_EXIT_INTERNAL_ERROR
 from mutmut.stats import calculate_summary_stats
 from mutmut.stats import emoji_by_status
@@ -781,14 +783,25 @@ def _reset_results_for_test_changes(edited_functions: set[str], recollected_test
     newly_covered = {
         f for f, tests in state().tests_by_mangled_function_name.items() if tests & recollected_tests
     } - edited_functions
-    if not edited_functions and not newly_covered:
+    # The run of the whole suite is not tied to the tests that cover a function, so for its results any test
+    # file counts. Not asked of recollected_tests, which also holds tests that are collected again only because
+    # a function changed.
+    test_files_changed = any(not _is_conftest(p) for p in _changed_test_files())
+    recheck = config().confirm_survivors and test_files_changed
+    if not edited_functions and not newly_covered and not test_files_changed:
         return
 
     def should_reset(key: str, exit_code: int) -> bool:
         function = mangled_name_from_mutant_name(key)
         if function in edited_functions:
             return True
-        return function in newly_covered and status_by_exit_code[exit_code] in ("survived", "no tests")
+        if test_files_changed and exit_code == KILLED_BY_WHOLE_SUITE_EXIT_CODE:
+            return True
+        status = status_by_exit_code[exit_code]
+        # The run of the whole suite can also end in a timeout or a crash, which any test may be behind
+        if recheck and status not in ("killed", "no tests", "caught by type check"):
+            return True
+        return function in newly_covered and status in ("survived", "no tests")
 
     count = _reset_mutant_results(should_reset)
     if count:
@@ -1072,6 +1085,10 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
         return True
 
     reset = 0
+
+    # A cached survivor ran only the tests selected for it.
+    if "confirm_survivors" in changed_groups and config().confirm_survivors:
+        reset += _reset_mutant_results(lambda key, exit_code: status_by_exit_code[exit_code] == "survived")
 
     # Filtering can shift the numeric IDs of every later mutant in a function.
     if "mutant_generation" in changed_groups:
@@ -1637,13 +1654,18 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
     set_mutant_under_test("")
+    clean_run_seconds = 0.0
     # The clean run and the forced fail test only gate the mutants tested below. When no
     # mutant will run a test, there is nothing to gate: a re-run with nothing changed skips both.
-    if mutant_names or _any_mutant_to_test(mutants, mutants_caught_by_type_checker):
+    runs_tests = bool(mutant_names) or _any_mutant_to_test(mutants, mutants_caught_by_type_checker)
+    if runs_tests:
         with CatchOutput(spinner_title="Running clean tests") as output_catcher:
-            tests = tests_for_mutant_names(mutant_names)
+            # With confirm_survivors a survivor runs the whole suite, so the whole suite has to pass without a mutant
+            tests = set() if config().confirm_survivors else tests_for_mutant_names(mutant_names)
 
+            clean_run_start = datetime.now()
             clean_test_exit_code = runner.run_clean_tests(tests=tests)
+            clean_run_seconds = (datetime.now() - clean_run_start).total_seconds()
             if clean_test_exit_code != 0:
                 output_catcher.dump_output()
                 print("Failed to run clean test")
@@ -1656,12 +1678,33 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     # Maps each submitted mutant to its mutation data, for result registration.
     mutation_data_by_mutant_name: dict[str, SourceFileMutationData] = {}
     count_tried = 0
+    # With confirm_survivors, the mutants that did not get every test: surviving does not settle them yet
+    unconfirmed: set[str] = set()
+    # The mutants of those that are now running the whole suite
+    confirming: set[str] = set()
+    all_tests = collected_test_names()
+    # The durations of the tests leave out setup and collection, which the clean run includes
+    whole_suite_seconds = max(sum(state().duration_by_test.values()), clean_run_seconds)
+
+    def submit(mutant_name: str, tests: list[str] | None, estimated_time_of_tests: float) -> None:
+        cfg = config()
+        # signal SIGXCPU after this many CPU seconds; the runner adds one more before SIGKILL.
+        cpu_time_limit_s = ceil((estimated_time_of_tests + cfg.timeout_constant) * cfg.timeout_multiplier * 2)
+        runner.submit(mutant_name, tests, cpu_time_limit_s, estimated_time_of_tests)
 
     def drain_one_result() -> None:
         nonlocal count_tried
         result = runner.wait_for_result()
         if config().debug:
             print("    worker exit code", result.exit_code)
+        if result.exit_code == 0 and result.mutant_name in unconfirmed:
+            unconfirmed.remove(result.mutant_name)
+            confirming.add(result.mutant_name)
+            # The result just drained left a worker free
+            submit(result.mutant_name, None, whole_suite_seconds)  # None: the whole suite
+            return
+        if result.mutant_name in confirming and status_by_exit_code[result.exit_code] == "killed":
+            result.exit_code = KILLED_BY_WHOLE_SUITE_EXIT_CODE
         _register_mutant_result(result, mutation_data_by_mutant_name)
         count_tried += 1
 
@@ -1677,6 +1720,25 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     previous_handlers = _stop_on_termination_signals()
     try:
         print("Running mutation testing")
+
+        # A test that fails in a worker without any mutant would kill every survivor in its second run
+        if config().confirm_survivors and runs_tests:
+            submit("no_mutant", None, whole_suite_seconds)
+            check = runner.wait_for_result()
+            killers_file(check.mutant_name).unlink(missing_ok=True)  # written with record_all_killers
+            take_first_failure(check.mutant_name)
+            if status_by_exit_code[check.exit_code] == "timeout":
+                print("The whole test suite ran out of time in a worker process without a mutant.")
+                print("Raise timeout_multiplier or timeout_constant.")
+                raise SystemExit(1)
+            if check.exit_code != 0:
+                print(f"The whole test suite fails in a worker process without a mutant (exit code {check.exit_code}),")
+                print("so confirm_survivors would count every survivor as killed. Another process_isolation may help.")
+                if config().process_isolation != ProcessIsolation.FORKSERVER:  # its workers never show their output
+                    print("Set debug = true to see which test failed.")
+                raise SystemExit(1)
+            # A worker can need longer than the clean run did, e.g. when that one ran in parallel
+            whole_suite_seconds = max(whole_suite_seconds, check.duration)
 
         # Now do mutation. _any_mutant_to_test() repeats which of these mutants run tests: keep them in step.
         for mutation_data, mutant_name, result in mutants:
@@ -1705,19 +1767,19 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
                 mutation_data.save()
                 continue
 
-            cfg = config()
-            # signal SIGXCPU after this many CPU seconds; the runner adds one more before SIGKILL.
-            cpu_time_limit_s = ceil((estimated_time_of_tests + cfg.timeout_constant) * cfg.timeout_multiplier * 2)
-
             # Block for a free worker slot before submitting more work.
             while not runner.has_capacity():
                 drain_one_result()
 
             mutation_data_by_mutant_name[mutant_name] = mutation_data
             take_first_failure(mutant_name)  # an interrupted run can leave one, which is not about this run
-            runner.submit(mutant_name, list(tests), cpu_time_limit_s, estimated_time_of_tests)
+            if config().confirm_survivors and not tests >= all_tests:
+                unconfirmed.add(mutant_name)
+            submit(mutant_name, list(tests), estimated_time_of_tests)
 
-        runner.signal_work_complete()
+        # A survivor can be submitted again while the results come in. shutdown() ends the work then.
+        if not config().confirm_survivors:
+            runner.signal_work_complete()
 
         try:
             while runner.pending_count() > 0:
