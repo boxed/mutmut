@@ -15,6 +15,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Iterator
 from colorsys import hls_to_rgb
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import as_completed
@@ -78,6 +79,7 @@ from mutmut.runners.harness import describe_killers
 from mutmut.runners.harness import killers_dir
 from mutmut.runners.harness import killers_file
 from mutmut.runners.harness import take_first_failure
+from mutmut.runners.import_time import find_import_time_functions
 from mutmut.state import state
 from mutmut.stats import KILLED_BY_WHOLE_SUITE_EXIT_CODE
 from mutmut.stats import PYTEST_EXIT_INTERNAL_ERROR
@@ -105,6 +107,7 @@ from mutmut.utils.format_utils import get_mutant_name
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
 from mutmut.workers.isolation import MutantResult
 from mutmut.workers.isolation import MutantRunner
+from mutmut.workers.isolation import SpawnRunner
 from mutmut.workers.isolation import get_mutant_runner
 
 if sys.platform == "win32":
@@ -540,7 +543,7 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
             for function, tests in state().tests_by_mangled_function_name.items()
             if function not in copied_function_keys
         )
-        if num_associated_tests == 0:
+        if num_associated_tests == 0 and not (config().test_import_time_mutants and find_import_time_functions()):
             output_catcher.dump_output()
             print(
                 "Stopping early, because we could not find any test case for any mutant. It seems that the selected tests do not cover any code that we mutated."
@@ -788,6 +791,9 @@ def _reset_results_for_test_changes(edited_functions: set[str], recollected_test
     # a function changed.
     test_files_changed = any(not _is_conftest(p) for p in _changed_test_files())
     recheck = config().confirm_survivors and test_files_changed
+    recheck_functions = (
+        state().import_time_functions if config().test_import_time_mutants and test_files_changed else set()
+    )
     if not edited_functions and not newly_covered and not test_files_changed:
         return
 
@@ -801,11 +807,54 @@ def _reset_results_for_test_changes(edited_functions: set[str], recollected_test
         # The run of the whole suite can also end in a timeout or a crash, which any test may be behind
         if recheck and status not in ("killed", "no tests", "caught by type check"):
             return True
+        if function in recheck_functions and status not in ("killed", "caught by type check"):
+            return True
         return function in newly_covered and status in ("survived", "no tests")
 
     count = _reset_mutant_results(should_reset)
     if count:
         print(f"    Re-testing {count} mutant(s) affected by the test changes")
+
+
+def _update_import_time_functions() -> float:
+    """Find the functions that run at import, and reset the results of those that did not in the last run, or no longer do.
+
+    With ``test_import_time_mutants`` off there are none. So turning it on or off resets the results that it changes.
+
+    Returns how many seconds a new process needs to collect the tests.
+    """
+    old = state().import_time_functions
+    new: set[str] = set()
+    collection_seconds = 0.0
+    if config().test_import_time_mutants:
+        start = datetime.now()
+        with CatchOutput(spinner_title="Finding functions that run at import") as output_catcher:
+            try:
+                new = find_import_time_functions()
+            except CollectTestsFailedException:
+                output_catcher.dump_output()
+                print("Failed to collect the tests in a new process, which test_import_time_mutants needs")
+                exit(1)
+        collection_seconds = (datetime.now() - start).total_seconds()
+
+    if new == old:
+        return collection_seconds
+
+    def should_reset(key: str, exit_code: int) -> bool:
+        function = mangled_name_from_mutant_name(key)
+        status = status_by_exit_code[exit_code]
+        if function in new - old:
+            return status in ("survived", "no tests")
+        if function in old - new:
+            return exit_code == KILLED_BY_WHOLE_SUITE_EXIT_CODE or status not in ("killed", "caught by type check")
+        return False
+
+    count = _reset_mutant_results(should_reset)
+    if count:
+        print(f"    Re-testing {count} mutant(s) of functions that started or stopped being tested at import")
+    state().import_time_functions = new
+    save_stats()
+    return collection_seconds
 
 
 def _reset_results_for_function_changes() -> None:
@@ -1606,6 +1655,52 @@ def _stop_on_termination_signals() -> dict[int, Any]:
     return previous
 
 
+def _seconds_of_suite_in_new_process(estimated_seconds: float) -> float:
+    """Run the whole suite in a new process without a mutant, and end mutmut if it fails: every mutant would look killed."""
+    with CatchOutput(spinner_title="Running clean tests in a new process"):
+        [check] = _run_in_new_processes(["no_mutant"], 1, estimated_seconds)
+    killers_file(check.mutant_name).unlink(missing_ok=True)  # written with record_all_killers
+    take_first_failure(check.mutant_name)
+    if status_by_exit_code[check.exit_code] == "timeout":
+        print("The whole test suite ran out of time in a new process without a mutant.")
+        print("Raise timeout_multiplier or timeout_constant.")
+        raise SystemExit(1)
+    if check.exit_code != 0:
+        print(f"The whole test suite fails in a new process without a mutant (exit code {check.exit_code}),")
+        print("so test_import_time_mutants would count every mutant as killed.")
+        print("Set debug = true to see which test failed.")
+        raise SystemExit(1)
+    print("    done")
+    return max(estimated_seconds, check.duration)
+
+
+def _run_in_new_processes(
+    mutant_names: list[str], max_children: int, estimated_seconds: float
+) -> Iterator[MutantResult]:
+    """Run the whole suite on each mutant in a process that imports the project with the mutant active."""
+    if not mutant_names:
+        return
+    # Whatever process_isolation is: a forked worker inherits modules that are already imported.
+    runner = SpawnRunner(
+        max_workers=min(max_children, len(mutant_names)), test_runner=PytestRunner(), debug=config().debug
+    )
+    runner.startup()
+    try:
+        for mutant_name in mutant_names:
+            while not runner.has_capacity():
+                yield runner.wait_for_result()
+            take_first_failure(mutant_name)  # an interrupted run can leave one, which is not about this run
+            runner.submit(mutant_name, None, 0, estimated_seconds)  # it has no CPU time limit
+        runner.signal_work_complete()
+        while runner.pending_count() > 0:
+            yield runner.wait_for_result()
+    except BaseException:
+        runner.stop_all_workers()
+        raise
+    finally:
+        runner.shutdown()
+
+
 # separate function, so we can call it directly from the tests
 def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> int:
     """Run mutation testing, and return the exit code of ``mutmut run --exit-code``."""
@@ -1649,6 +1744,8 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         apply_config_invalidation=True,
     )
 
+    collection_seconds = _update_import_time_functions()
+
     mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=mutant_names)
 
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
@@ -1686,6 +1783,16 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     # The durations of the tests leave out setup and collection, which the clean run includes
     whole_suite_seconds = max(sum(state().duration_by_test.values()), clean_run_seconds)
 
+    import_time_functions = state().import_time_functions if config().test_import_time_mutants else set()
+    # The mutants that still need the whole suite in a new process, which imports the project with the mutant active
+    import_time_mutants: list[str] = []
+
+    def runs_at_import(mutant_name: str) -> bool:
+        return (
+            mangled_name_from_mutant_name(mutant_name) in import_time_functions
+            and mutant_name not in mutants_caught_by_type_checker
+        )
+
     def submit(mutant_name: str, tests: list[str] | None, estimated_time_of_tests: float) -> None:
         cfg = config()
         # signal SIGXCPU after this many CPU seconds; the runner adds one more before SIGKILL.
@@ -1697,6 +1804,10 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         result = runner.wait_for_result()
         if config().debug:
             print("    worker exit code", result.exit_code)
+        if result.exit_code == 0 and runs_at_import(result.mutant_name):
+            # That run also is the second run of confirm_survivors
+            import_time_mutants.append(result.mutant_name)
+            return
         if result.exit_code == 0 and result.mutant_name in unconfirmed:
             unconfirmed.remove(result.mutant_name)
             confirming.add(result.mutant_name)
@@ -1714,6 +1825,14 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
 
     # Run estimated fast mutants first, calculated as the estimated time for a surviving mutant.
     mutants = sorted(mutants, key=lambda x: estimated_worst_case_time(x[0], x[1]))
+    # Before the other mutants, so that a suite that cannot run like this ends the run right away
+    import_time_suite_seconds = 0.0
+    if any(
+        (mutant_names or result is None) and runs_at_import(mutant_name.replace("__init__.", ""))
+        for _, mutant_name, result in mutants
+    ):
+        import_time_suite_seconds = _seconds_of_suite_in_new_process(whole_suite_seconds + collection_seconds)
+
     start = datetime.now()
     interrupted = False
     runner.startup()
@@ -1755,6 +1874,11 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             if forget_killers:
                 killers_file(mutant_name).unlink(missing_ok=True)
 
+            if not tests and runs_at_import(mutant_name):
+                mutation_data_by_mutant_name[mutant_name] = mutation_data
+                import_time_mutants.append(mutant_name)
+                continue
+
             if not tests:
                 mutation_data.exit_code_by_key[mutant_name] = 33
                 mutation_data.save()
@@ -1786,6 +1910,13 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
                 drain_one_result()
         except ChildProcessError:
             pass
+
+        for import_time_result in _run_in_new_processes(import_time_mutants, max_children, import_time_suite_seconds):
+            if status_by_exit_code[import_time_result.exit_code] == "killed":
+                import_time_result.exit_code = KILLED_BY_WHOLE_SUITE_EXIT_CODE
+            _register_mutant_result(import_time_result, mutation_data_by_mutant_name)
+            count_tried += 1
+            print_stats(source_file_mutation_data_by_path)
     except KeyboardInterrupt:
         print("Stopping...")
         runner.stop_all_workers()

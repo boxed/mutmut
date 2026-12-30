@@ -18,7 +18,8 @@ from mutmut.ui.terminal import print_status
 
 PYTEST_EXIT_INTERNAL_ERROR = 3
 SUSPICIOUS_EXIT_CODE = 35
-# Set by mutmut itself for a mutant that only the second run of confirm_survivors killed
+# Set by mutmut itself for a mutant that only a run of the whole suite killed, which confirm_survivors
+# and test_import_time_mutants do
 KILLED_BY_WHOLE_SUITE_EXIT_CODE = 38
 
 status_by_exit_code = defaultdict(
@@ -194,6 +195,7 @@ def load_stats() -> bool:
                 for function, lines_by_test in data.pop("lines_by_function_and_test", {}).items()
             }
             state().line_source_hash_by_function = data.pop("line_source_hash_by_function", {})
+            state().import_time_functions = set(data.pop("import_time_functions", []))
             state().test_file_hashes = state().old_test_file_hashes
             # Preserve the loaded baseline; only a full run refreshes it.
             state().watched_file_hashes = state().old_watched_file_hashes
@@ -239,6 +241,7 @@ def save_stats() -> None:
                     for function, lines_by_test in state().lines_by_function_and_test.items()
                 },
                 line_source_hash_by_function=state().line_source_hash_by_function,
+                import_time_functions=sorted(state().import_time_functions),
             ),
             f,
             indent=4,

@@ -65,7 +65,7 @@ While it runs, and when it is done, `mutmut run` prints a count per result:
 - 🎉 killed: a test failed with the mutant, which is what you want
 - 🫥 no tests: no test runs the mutated code, so nothing was run for the mutant. A function that only runs while its module is
   imported, e.g. one that builds a table at module level, is also reported like this:
-  it has already run when the first test starts, so no test is seen to call it
+  it has already run when the first test starts, so no test is seen to call it. See ``test_import_time_mutants``
 - ⏰ timeout: the tests took much longer with the mutant than without it, e.g. because of an endless loop
 - 🤔 suspicious: the test run ended in a way mutmut can't tell apart from a broken setup, e.g. with an unknown exit code
 - 🙁 survived: every test passed with the mutant. These are the ones to look at
@@ -274,10 +274,38 @@ as for other mutants. A change to source code alone does not do this either, eve
 killing test uses.
 
 Only survivors are run again, not mutants reported as "no tests", such as those of a function that only runs
-while a module is imported. A value that was computed and cached before the mutant was switched on stays as it
-was, and the mutant survives. For a value computed at import, that happens with ``fork`` and with
+while a module is imported; ``test_import_time_mutants`` is for those. A value that was computed and cached
+before the mutant was switched on stays as it was, and the mutant survives. For a value computed at import,
+that happens with ``fork`` and with
 ``forkserver`` and its default warmup. For a value cached at its first use, it happens with ``fork``, whose
 mutant processes inherit what the earlier test runs left in mutmut's main process.
+
+
+Test code that runs at import
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A function can run while a module is imported, for instance to build a table or to register a class. When a test
+starts, the module is already imported, with the value that the original function gave. So the mutants of such a
+function are reported as "no tests", or as survived if a test also calls the function. Set
+``test_import_time_mutants`` to test them:
+
+.. code-block:: toml
+
+    # pyproject.toml
+    [tool.mutmut]
+    test_import_time_mutants = true
+
+Mutmut then collects the tests in a new process in every run, to find the functions that run meanwhile. Their
+mutants first run their selected tests, if they have any. Those that are not killed run the whole test suite in a
+new process that imports your code with the mutant active, whatever ``process_isolation`` is.
+
+That takes up to one run of the whole suite for every such mutant, so it can be slow in a project with much code
+that runs at import. As with ``confirm_survivors``, the whole suite has to pass in a new process without a mutant,
+any failing test counts as a kill, and a changed test file makes mutmut test these mutants again, but a change to
+other source code does not.
+
+Two kinds of code are not covered: a module that is first imported while a test runs, and a method that is called
+in the body of its own class, whose mutants do not exist yet at that time.
 
 
 Exclude files from mutation

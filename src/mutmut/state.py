@@ -34,6 +34,9 @@ class MutmutState:
     lines_by_function_and_test: dict[str, dict[str, set[int]]] = field(default_factory=dict)
     # Hash of each function's source text when its lines were recorded.
     line_source_hash_by_function: dict[str, str] = field(default_factory=dict)
+    # With test_import_time_mutants, the functions that ran while the tests were collected, in the last run
+    # until this run has found its own.
+    import_time_functions: set[str] = field(default_factory=set)
     # Whether the stats run could not record which tests call functions that only_mutate excludes.
     copied_functions_not_tracked: bool = False
     _covered_lines: dict[str, set[int]] | None = None

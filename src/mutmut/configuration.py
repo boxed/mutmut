@@ -283,6 +283,7 @@ def _load_config() -> Config:
         debug=s("debug", False),
         record_all_killers=s("record_all_killers", False),
         confirm_survivors=s("confirm_survivors", False),
+        test_import_time_mutants=s("test_import_time_mutants", False),
         mutate_only_covered_lines=s("mutate_only_covered_lines", False),
         source_paths=source_paths,
         resolved_mutated_source_paths=resolved_mutated_source_paths,
@@ -350,6 +351,8 @@ class Config:
     do_not_mutate_node_patterns: list[str] = field(default_factory=list)
     record_all_killers: bool = False
     confirm_survivors: bool = False
+    # Not in the fingerprint: the saved import_time_functions show which results it changes.
+    test_import_time_mutants: bool = False
     # Only how a verdict is reached, like process_isolation, so it stays out of the fingerprint.
     spawn_mutants_per_worker: int = 1
     preload_modules: list[str] = field(default_factory=list)
