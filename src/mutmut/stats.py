@@ -18,6 +18,8 @@ from mutmut.ui.terminal import print_status
 
 PYTEST_EXIT_INTERNAL_ERROR = 3
 SUSPICIOUS_EXIT_CODE = 35
+# Set by mutmut itself for a mutant that only the second run of confirm_survivors killed
+KILLED_BY_WHOLE_SUITE_EXIT_CODE = 38
 
 status_by_exit_code = defaultdict(
     lambda: "suspicious",
@@ -33,6 +35,7 @@ status_by_exit_code = defaultdict(
         SUSPICIOUS_EXIT_CODE: "suspicious",
         36: "timeout",
         37: "caught by type check",
+        KILLED_BY_WHOLE_SUITE_EXIT_CODE: "killed",
         -24: "timeout",  # SIGXCPU
         24: "timeout",  # SIGXCPU
         152: "timeout",  # SIGXCPU

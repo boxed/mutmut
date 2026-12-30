@@ -282,6 +282,7 @@ def _load_config() -> Config:
         max_stack_depth=s("max_stack_depth", -1),
         debug=s("debug", False),
         record_all_killers=s("record_all_killers", False),
+        confirm_survivors=s("confirm_survivors", False),
         mutate_only_covered_lines=s("mutate_only_covered_lines", False),
         source_paths=source_paths,
         resolved_mutated_source_paths=resolved_mutated_source_paths,
@@ -348,6 +349,7 @@ class Config:
     disable_mutation_types: list[str] = field(default_factory=list)
     do_not_mutate_node_patterns: list[str] = field(default_factory=list)
     record_all_killers: bool = False
+    confirm_survivors: bool = False
     # Only how a verdict is reached, like process_isolation, so it stays out of the fingerprint.
     spawn_mutants_per_worker: int = 1
     preload_modules: list[str] = field(default_factory=list)
@@ -380,6 +382,8 @@ class Config:
             "test_selection": _hash(tuple(self.pytest_add_cli_args_test_selection)),
             # only reclassifies timeouts
             "timeout": _hash((self.timeout_multiplier, self.timeout_constant)),
+            # turning it on makes a cached survivor provisional
+            "confirm_survivors": _hash(self.confirm_survivors),
             # only changes the type-check pre-filter
             "type_check": _hash(tuple(self.type_check_command)),
             # Filtering changes mutant numbering, so no cached verdict is safe to reuse.

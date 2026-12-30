@@ -366,6 +366,15 @@ class RunningWorker(NamedTuple):
     estimated_time: float
 
 
+def _fastest_first(tests: list[str] | None) -> list[str]:
+    """The test ids in the order a worker runs them.
+
+    None means the whole suite, which gives no ids: pytest then runs its own test selection in its own order.
+    Naming every test instead would set up module fixtures again each time the order switches files.
+    """
+    return sorted(tests or [], key=lambda test_name: state().duration_by_test[test_name])
+
+
 class MutantRunner(ABC):
     """Abstract base class for mutation-test runners.
 
@@ -393,7 +402,7 @@ class MutantRunner(ABC):
         """Called once before mutation testing begins."""
 
     @abstractmethod
-    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
+    def submit(self, mutant_name: str, tests: list[str] | None, cpu_time_limit: int, estimated_time: float) -> None:
         """Submit a mutant for testing.
 
         Does not wait for the result, but may block while handing the work off
@@ -401,7 +410,7 @@ class MutantRunner(ABC):
 
         Args:
             mutant_name: The mutant identifier (e.g. 'module.func__mutmut_1').
-            tests: Test node ids to run.
+            tests: Test node ids to run, or None for the whole test suite. An empty list is "no tests".
             cpu_time_limit: CPU-time limit in seconds for the test run.
             estimated_time: Estimated test duration, used for timeout tracking.
         """
@@ -424,7 +433,8 @@ class MutantRunner(ABC):
 
         Called after all mutants have been submitted but before waiting for the
         final results. Runners with a coordinator process use this to close the
-        work pipe; others treat it as a no-op.
+        work pipe; others treat it as a no-op. ``confirm_survivors`` submits
+        while results come in, so it leaves this to ``shutdown()``.
         """
 
     def stop_all_workers(self) -> None:
@@ -778,8 +788,8 @@ class ForkServerRunner(MutantRunner):
             forkserver_logger.debug(f"Completed {child.mutant_name}: exit={exit_code} ({duration:.3f}s)")
             send_message(result_fd, (child.mutant_name, exit_code, duration))
 
-    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
-        if not tests:
+    def submit(self, mutant_name: str, tests: list[str] | None, cpu_time_limit: int, estimated_time: float) -> None:
+        if tests is not None and not tests:
             # Matches ForkRunner: nothing to run, so resolve it here as "no tests"
             # rather than paying for a round trip through the fork server.
             self._no_tests_results.append(MutantResult(mutant_name=mutant_name, exit_code=33, duration=0.0))
@@ -788,7 +798,7 @@ class ForkServerRunner(MutantRunner):
         if self.work_pipe_write is None:
             raise RuntimeError("ForkServerRunner not started - call startup() first")
         # Run fast tests first.
-        tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+        tests_sorted = _fastest_first(tests)
         send_message(self.work_pipe_write, (mutant_name, tests_sorted, cpu_time_limit))
         self._pending.add(mutant_name)
         self._pending_work[mutant_name] = (tests_sorted, cpu_time_limit, estimated_time, datetime.now())
@@ -987,8 +997,8 @@ class ForkRunner(MutantRunner):
         # thrash collecting objects the parent already owns.
         gc.freeze()
 
-    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
-        if not tests:
+    def submit(self, mutant_name: str, tests: list[str] | None, cpu_time_limit: int, estimated_time: float) -> None:
+        if tests is not None and not tests:
             self._no_tests_results.append(MutantResult(mutant_name=mutant_name, exit_code=33, duration=0.0))
             return
 
@@ -1000,7 +1010,7 @@ class ForkRunner(MutantRunner):
             set_mutant_under_test(mutant_name)
 
             # Run fast tests first.
-            tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+            tests_sorted = _fastest_first(tests)
 
             # Signal SIGXCPU after the CPU limit, and SIGKILL one second later if
             # it is still running.
@@ -1139,20 +1149,18 @@ class SpawnRunner(MutantRunner):
         process.wait()
         self._exited_pids.put(process.pid)
 
-    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
-        if not tests:
+    def submit(self, mutant_name: str, tests: list[str] | None, cpu_time_limit: int, estimated_time: float) -> None:
+        if tests is not None and not tests:
             self._no_tests_results.append(MutantResult(mutant_name=mutant_name, exit_code=33, duration=0.0))
             return
 
         process = self._idle.pop() if self._idle else self._start_worker()
         # Run fast tests first.
-        tests_sorted = sorted(tests, key=lambda test_name: state().duration_by_test[test_name])
+        tests_sorted = _fastest_first(tests)
         cfg = config()
-        test_durations = {
-            test_name: state().duration_by_test[test_name]
-            for test_name in tests_sorted
-            if test_name in state().duration_by_test
-        }
+        durations = state().duration_by_test
+        # None is the whole suite, whose tests need their limits too.
+        test_durations = dict(durations) if tests is None else {t: durations[t] for t in tests_sorted if t in durations}
         # json.dumps escapes non-ASCII, so the encoding of the worker's stdin does not matter.
         job = (
             json.dumps(
@@ -1348,7 +1356,10 @@ class WarmSpawnRunner(SpawnRunner):
         except (OSError, ValueError):
             pass  # The worker died or was killed, which _read_messages reports.
 
-    def submit(self, mutant_name: str, tests: list[str], cpu_time_limit: int, estimated_time: float) -> None:
+    def submit(self, mutant_name: str, tests: list[str] | None, cpu_time_limit: int, estimated_time: float) -> None:
+        if tests is None:
+            super().submit(mutant_name, tests, cpu_time_limit, estimated_time)
+            return
         quick_tests, seconds = self._quick_tests(tests)
         if not quick_tests or not self._warm_workers_pay_off():
             super().submit(mutant_name, tests, cpu_time_limit, estimated_time)
