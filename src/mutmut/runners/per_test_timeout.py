@@ -13,6 +13,7 @@ no recorded duration.
 
 from __future__ import annotations
 
+import _thread
 import os
 import threading
 import time
@@ -48,8 +49,9 @@ class PerTestTimeout:
         self._deadline: float | None = None
         self._stopped = False
         # Start before any conftest runs, so gevent cannot monkey-patch this into a greenlet.
-        self._watcher = threading.Thread(target=self._watch, daemon=True)
-        self._watcher.start()
+        # Not a threading.Thread: a test that checks threading.active_count() or enumerate() for
+        # leaked threads would find it and fail, which would count as a kill of every mutant.
+        _thread.start_new_thread(self._watch, ())
 
     def _watch(self) -> None:
         with self._lock:
@@ -67,7 +69,6 @@ class PerTestTimeout:
             self._stopped = True
             self._deadline = None
             self._lock.notify()
-        self._watcher.join(timeout=1.0)
 
     # An old-style hookwrapper: wrapper=True requires pluggy 1.2+, while mutmut supports older pytest.
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
