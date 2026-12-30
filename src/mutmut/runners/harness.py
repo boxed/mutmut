@@ -351,20 +351,27 @@ class PytestRunner(TestRunner):
         import_failure: ImportFailureCollector | None = None
         killer_collector: _KillerCollector | None = None
         first_failure: _FirstFailureRecorder | None = None
+        per_test_timeout: Any = None
         plugins: list[object] = []
         pytest_args = self._pytest_args_regular_run(tests)
         if mutant_name is not None:
             from mutmut.runners.import_failure import ImportFailureCollector
 
+            prefix = f"{get_mutants_dir().as_posix().rstrip('/')}/"
             import_failure = ImportFailureCollector()
             plugins.append(import_failure)
+            if state().duration_by_test:
+                from mutmut.runners.per_test_timeout import PerTestTimeout
+
+                per_test_timeout = PerTestTimeout(prefix=prefix, durations=state().duration_by_test)
+                plugins.append(per_test_timeout)
             if config().record_all_killers:
-                killer_collector = _KillerCollector(prefix=f"{get_mutants_dir().as_posix().rstrip('/')}/")
+                killer_collector = _KillerCollector(prefix=prefix)
                 plugins.append(killer_collector)
                 # --maxfail=0 (no limit) replaces -x, and also overrides an -x in the project's addopts.
                 pytest_args = ["--maxfail=0" if arg == "-x" else arg for arg in pytest_args]
             else:
-                first_failure = _FirstFailureRecorder(prefix=f"{get_mutants_dir().as_posix().rstrip('/')}/")
+                first_failure = _FirstFailureRecorder(prefix=prefix)
                 plugins.append(first_failure)
 
         with change_cwd(get_mutants_dir()):
@@ -375,6 +382,9 @@ class PytestRunner(TestRunner):
                     exit_code = 1
                 else:
                     raise
+            finally:
+                if per_test_timeout is not None:
+                    per_test_timeout.stop()
         # after an internal error of pytest the list would be incomplete
         if killer_collector is not None and exit_code != PYTEST_EXIT_INTERNAL_ERROR:
             assert mutant_name is not None

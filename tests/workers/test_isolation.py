@@ -604,6 +604,13 @@ def test_fails():
 def test_hangs():
     time.sleep(600)
 
+def test_slow_passes():
+    time.sleep(1.5)
+
+def test_leaves_no_threads():
+    import threading
+    assert threading.enumerate() == [threading.main_thread()]
+
 def test_crashes_the_interpreter():
     import os, signal, sys
     if sys.platform == "win32":
@@ -636,6 +643,53 @@ def test_crashes_the_interpreter():
         monkeypatch.setattr(config(), "timeout_multiplier", 1.0)
         monkeypatch.setattr(config(), "timeout_constant", 3.0)
         assert self._result_of(runner, "test_hangs") == ("mod.x_foo__mutmut_1", 36)
+
+    def test_hanging_first_test_times_out_on_its_own_budget(self, runner, monkeypatch):
+        """A mutant hanging in its first fast test must not hold a worker for the whole test list's budget."""
+        monkeypatch.setattr(config(), "timeout_multiplier", 1.0)
+        monkeypatch.setattr(config(), "timeout_constant", 1.5)
+        state().duration_by_test["tests/test_sample.py::test_hangs"] = 0.01
+        state().duration_by_test["tests/test_sample.py::test_passes"] = 10.0
+        runner.submit(
+            "mod.x_foo__mutmut_1",
+            ["tests/test_sample.py::test_hangs", "tests/test_sample.py::test_passes"],
+            cpu_time_limit=30,
+            estimated_time=10.01,
+        )
+        result = runner.wait_for_result()
+        assert (result.mutant_name, result.exit_code) == ("mod.x_foo__mutmut_1", 36)
+        assert result.duration < 8.0
+
+    def test_slow_test_within_its_own_budget_passes(self, runner, monkeypatch):
+        """A legitimately slow test gets its own duration budget and is not killed early."""
+        monkeypatch.setattr(config(), "timeout_multiplier", 1.0)
+        monkeypatch.setattr(config(), "timeout_constant", 0.5)
+        state().duration_by_test["tests/test_sample.py::test_passes"] = 0.01
+        state().duration_by_test["tests/test_sample.py::test_slow_passes"] = 3.0
+        runner.submit(
+            "mod.x_foo__mutmut_1",
+            ["tests/test_sample.py::test_passes", "tests/test_sample.py::test_slow_passes"],
+            cpu_time_limit=30,
+            estimated_time=3.01,
+        )
+        result = runner.wait_for_result()
+        assert (result.mutant_name, result.exit_code) == ("mod.x_foo__mutmut_1", 0)
+
+    def test_whole_suite_has_a_limit_per_test(self, runner, monkeypatch):
+        """confirm_survivors names no tests, which must not leave them without a limit."""
+        monkeypatch.setattr(config(), "timeout_multiplier", 1.0)
+        monkeypatch.setattr(config(), "timeout_constant", 1.5)
+        Path("mutants/tests/test_sample.py").write_text("import time\n\ndef test_hangs():\n    time.sleep(600)\n")
+        state().duration_by_test["tests/test_sample.py::test_hangs"] = 0.01
+        runner.submit("mod.x_foo__mutmut_1", None, cpu_time_limit=30, estimated_time=15.0)
+        result = runner.wait_for_result()
+        assert result.exit_code == 36
+        assert result.duration < 10.0
+
+    def test_timeout_watcher_is_not_visible_to_tests(self, runner):
+        """A test that looks for leaked threads would fail for every mutant, and so count as a kill."""
+        state().duration_by_test["tests/test_sample.py::test_leaves_no_threads"] = 0.01
+        assert self._result_of(runner, "test_leaves_no_threads") == ("mod.x_foo__mutmut_1", 0)
 
     def test_worker_failing_outside_the_tests_is_not_reported_as_killed(self, runner):
         """pytest cannot find this test, which is a usage error and not a verdict on the mutant."""

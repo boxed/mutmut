@@ -6,8 +6,10 @@ import json
 import sys
 import traceback
 
+from mutmut.configuration import config
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.runners.harness import PytestRunner
+from mutmut.state import state
 from mutmut.utils.file_utils import setup_source_paths
 
 # A worker that fails outside of the tests exits with this code ("suspicious"). Python's
@@ -27,6 +29,13 @@ def main() -> int:
         if not line:
             return 0  # The runner shut down without handing this worker a mutant.
         job = json.loads(line)
+        if test_durations := job.get("test_durations"):
+            state().duration_by_test.update(test_durations)
+        cfg = config()
+        if "timeout_constant" in job:
+            cfg.timeout_constant = job["timeout_constant"]
+        if "timeout_multiplier" in job:
+            cfg.timeout_multiplier = job["timeout_multiplier"]
         set_mutant_under_test(job["mutant_name"])
         return test_runner.run_tests(mutant_name=job["mutant_name"], tests=job["tests"])
     except Exception:

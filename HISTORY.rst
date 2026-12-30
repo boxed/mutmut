@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Give each test its own time limit when testing a mutant, ``(duration + timeout_constant) * timeout_multiplier``, so that a mutant that hangs in its first test no longer holds a worker for the time limit of all its tests (`#695`)
 * Fix mutants being reported as "no tests" when their code is mutated for the first time and its tests did not change, e.g. after a change of ``do_not_mutate`` or ``source_paths``, or without its ``# pragma: no mutate block``. Mutmut now collects the stats of all tests again when it knows no tests for a newly mutated function
 * Reuse generated mutants from a restored ``mutants/`` directory even when source files have newer modification times, as long as their contents match the recorded source digest and generation fingerprint, and the same version of mutmut generated them. Caches without per-file fingerprints fall back to modification-time checks until regenerated, ``mutate_only_covered_lines`` still re-copies files whose modification time is not older than their copy, and ``mutmut export-html`` no longer warns when a newer file matches its recorded digest (`#741`)
 * Add a ``confirm_survivors`` config that runs the whole test suite on every mutant that survived its selected tests, to find the survivors that only look like it because the selection missed a test (`#535`)
