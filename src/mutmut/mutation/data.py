@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -290,7 +291,15 @@ class SourceFileMutationData:
                 "removed_span_by_key": self.removed_span_by_key,
             }
         )
-        self.meta_path.write_text(meta, encoding="utf-8")
+        # Not in place: a run that is stopped while it writes, e.g. with Ctrl-C, must not lose the results of the file.
+        temporary_path = self.meta_path.with_name(f"{self.meta_path.name}.tmp")
+        temporary_path.write_text(meta, encoding="utf-8")
+        try:
+            os.replace(temporary_path, self.meta_path)
+        except PermissionError:
+            # Windows cannot replace a file that another process has open, e.g. `mutmut browse`, but can write to it.
+            self.meta_path.write_text(meta, encoding="utf-8")
+            temporary_path.unlink(missing_ok=True)
 
     def shadowed_by_key(self) -> dict[str, str]:
         """Find the mutants that are shadowed by a surviving mutant that removes their code.

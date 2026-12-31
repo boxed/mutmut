@@ -90,8 +90,6 @@ def test_mutants_being_tested_at_ctrl_c_are_not_checked(tmp_path, isolation):
             os.killpg(process.pid, signal.SIGKILL)
 
     assert "Stopping..." in output.read_text(encoding="utf-8")
-    if not (tmp_path / "mutants/src/shop/__init__.py.meta").read_text(encoding="utf-8"):
-        pytest.skip("Ctrl-C came while mutmut was writing the results, which leaves an empty file")
     statuses = _statuses(tmp_path)
     assert len(statuses) == 8
     assert "not checked" in statuses

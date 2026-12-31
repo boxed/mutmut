@@ -3337,6 +3337,44 @@ class TestSourceFileMutationDataLoad:
         assert reloaded.removed_span_by_key == data.removed_span_by_key
         assert reloaded.source_span_by_key["mymod.x_foo__mutmut_1"].start_line == 2
 
+    def test_a_save_that_is_interrupted_keeps_the_earlier_results(self, tmp_path, monkeypatch):
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = self._meta_path(tmp_path)
+        data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 1}
+        data.save()
+
+        def interrupted_write(path, *args, **kwargs):
+            path.write_bytes(b"")  # opening a file to write to it empties it
+            raise KeyboardInterrupt
+
+        data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 0}
+        with monkeypatch.context() as m:
+            m.setattr(Path, "write_text", interrupted_write)
+            with pytest.raises(KeyboardInterrupt):
+                data.save()
+
+        assert data.load() is True
+        assert data.exit_code_by_key == {"mymod.x_foo__mutmut_1": 1}
+
+        data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 0}
+        data.save()
+        assert [path.name for path in data.meta_path.parent.iterdir()] == ["mymod.py.meta"]
+
+    def test_save_while_another_program_reads_the_file_on_windows(self, tmp_path, monkeypatch):
+        data = SourceFileMutationData(path="mymod.py")
+        data.meta_path = self._meta_path(tmp_path)
+
+        def replace(source, destination):
+            raise PermissionError(5, "Access is denied", str(source))
+
+        monkeypatch.setattr(os, "replace", replace)
+        data.exit_code_by_key = {"mymod.x_foo__mutmut_1": 1}
+        data.save()
+
+        assert data.load() is True
+        assert data.exit_code_by_key == {"mymod.x_foo__mutmut_1": 1}
+        assert [path.name for path in data.meta_path.parent.iterdir()] == ["mymod.py.meta"]
+
     def test_missing_meta_file_is_fine(self, tmp_path):
         data = SourceFileMutationData(path="mymod.py")
         data.meta_path = self._meta_path(tmp_path)
