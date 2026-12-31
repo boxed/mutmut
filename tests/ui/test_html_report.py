@@ -592,3 +592,35 @@ def test_export_html_without_results(project: Path):
     assert result.exit_code == 0, result.output
     assert 'No previous mutation data found. Run "mutmut run" first.' in result.output
     assert not (project / "html").exists()
+
+
+def test_export_html_only_survivors_filters_files_within_selected_paths(project: Path):
+    a, b, _ = write_package()
+    data = SourceFileMutationData(path=b)
+    data.load()
+    data.exit_code_by_key = dict(
+        zip(data.exit_code_by_key, [KILLED, TIMEOUT, TYPE_CHECK, NO_TESTS, None, KILLED], strict=True)
+    )
+    data.save()
+    runner = CliRunner()
+    assert runner.invoke(cli, ["export-html"]).exit_code == 0
+
+    result = runner.invoke(cli, ["export-html", "src/pkg", "--only-survivors"])
+
+    assert result.exit_code == 0, result.output
+    assert reported_files(project / "html") == [a.as_posix()]
+    assert "Saved HTML report for 1 file" in result.output
+    assert not (project / "html" / page_path_for(b)).exists()
+
+
+def test_export_html_no_survivors_replaces_previous_report(project: Path):
+    write_package(KILLED)
+    runner = CliRunner()
+    assert runner.invoke(cli, ["export-html"]).exit_code == 0
+
+    result = runner.invoke(cli, ["export-html", "--only-survivors"])
+
+    assert result.exit_code == 0, result.output
+    assert "No surviving mutants" in result.output
+    assert reported_files(project / "html") == []
+    assert not list((project / "html").rglob("*.py.html"))
