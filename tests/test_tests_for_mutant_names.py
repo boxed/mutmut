@@ -38,3 +38,10 @@ def populated_stats() -> Iterator[None]:
 )
 def test_tests_for_mutant_names(patterns: list[str], expected: set[str]) -> None:
     assert resolve_tests(patterns) == expected
+
+
+def test_tests_for_mutants_of_function_whose_name_contains_the_marker() -> None:
+    state().tests_by_mangled_function_name["pkg.mod.x__mutmut_helper"] = {"tests/test_mod.py::test_helper"}
+
+    assert resolve_tests(["pkg.mod.x__mutmut_helper__mutmut_1"]) == {"tests/test_mod.py::test_helper"}
+    assert resolve_tests(["pkg.mod.x__mutmut_helper__mutmut_*"]) == {"tests/test_mod.py::test_helper"}
