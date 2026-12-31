@@ -577,6 +577,22 @@ def test_stopped_recorder_frees_its_tool_and_records_nothing(source_file: Path) 
     assert recorder._hits == set()
 
 
+@requires_monitoring
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+@pytest.mark.parametrize("extra_config", ["", 'only_mutate = ["src/two_branch_pkg/__init__.py"]\n'])
+def test_stats_run_leaves_the_tool_id_of_hypothesis_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_config: str
+) -> None:
+    """Hypothesis always claims tool id 3, and warns in a failing property when it is taken (#754)."""
+    with create_two_branch_project(monkeypatch, tmp_path / "project", extra_config) as pkg_name:
+        Path("src", pkg_name, "helper.py").write_text("def unmutated() -> None:\n    pass\n")
+        Path("tests", "test_tool_id.py").write_text(
+            "import sys\n\n\ndef test_tool_id() -> None:\n    assert sys.monitoring.get_tool(3) is None\n"
+        )
+
+        _run([], max_children=2)
+
+
 # The ways a stats run can collect stats: in mutmut's process, in the fork server, in xdist workers.
 STATS_RUN_CONFIGS = [
     pytest.param("", id="fork-runner"),
