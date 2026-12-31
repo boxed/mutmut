@@ -16,6 +16,7 @@ from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import digest_of_source
 from mutmut.mutation.source_index import stat_of_source
 from mutmut.mutation.source_index import target_path_identity
+from mutmut.utils.file_utils import ResourceCopies
 from mutmut.utils.file_utils import _also_copy_python_targets
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
@@ -935,3 +936,54 @@ def test_copy_src_dir_propagates_meta_permission_error_before_forgetting_index(p
     reloaded_meta = SourceFileMutationData(path=source)
     assert reloaded_meta.load() is True
     assert reloaded_meta.exit_code_by_key == {"src.mod.x_foo__mutmut_1": None, "src.mod.x_foo__mutmut_2": None}
+
+
+def test_watched_resources_share_index_writes_and_keep_test_edits(project, monkeypatch):
+    Path("src").mkdir()
+    paths = [Path(f"src/{i}.txt") for i in range(8)]
+    writes = []
+    replace = os.replace
+
+    def record_write(src, dst):
+        replace(src, dst)
+        if Path(dst).name == "mutmut-sources.json":
+            writes.append(dst)
+
+    monkeypatch.setattr(os, "replace", record_write)
+
+    def stage():
+        writes.clear()
+        watched = {p.as_posix(): digest_of_source(p.read_bytes())[:12] for p in paths}
+        copy_src_dir(copies=ResourceCopies(watched))
+
+    for path in paths:
+        path.write_text("a")
+    stage()
+    assert len(writes) <= 2
+    (Path("mutants") / paths[0]).write_text("test edit")
+    stage()
+    assert not writes
+    assert (Path("mutants") / paths[0]).read_text() == "test edit"
+    for path in paths:
+        stamp = path.stat().st_mtime_ns
+        path.write_text("b")
+        os.utime(path, ns=(stamp, stamp))
+    stage()
+    assert len(writes) <= 2
+    assert all((Path("mutants") / p).read_text() == "b" for p in paths)
+
+
+def test_watched_copy_replaces_a_link_without_writing_through_it(project):
+    Path("src").mkdir()
+    source = Path("src/config.txt")
+    source.write_text("new")
+    target = Path("mutants") / source
+    target.parent.mkdir()
+    Path("other").write_text("old")
+    try:
+        target.symlink_to(Path("other").resolve())
+    except OSError:
+        pytest.skip("creating symlinks is not allowed here")
+    copy_src_dir(copies=ResourceCopies({source.as_posix(): digest_of_source(source.read_bytes())[:12]}))
+    assert target.read_text() == "new"
+    assert Path("other").read_text() == "old"

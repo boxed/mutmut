@@ -59,6 +59,7 @@ from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
+from mutmut.mutation.source_index import ResourceCopy
 from mutmut.mutation.source_index import SourceIndex
 from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import digest_of_source
@@ -94,6 +95,7 @@ from mutmut.stats import status_by_exit_code
 from mutmut.ui.browse import run_result_browser
 from mutmut.ui.html_report import write_html_report
 from mutmut.ui.terminal import print_status
+from mutmut.utils.file_utils import ResourceCopies
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
 from mutmut.utils.file_utils import incomplete_packages_message
@@ -102,6 +104,7 @@ from mutmut.utils.file_utils import reset_stale_meta_verdicts
 from mutmut.utils.file_utils import setup_source_paths
 from mutmut.utils.file_utils import walk_mutatable_files
 from mutmut.utils.file_utils import walk_source_files
+from mutmut.utils.file_utils import watched_resource_key
 from mutmut.utils.format_utils import get_module_from_key
 from mutmut.utils.format_utils import get_mutant_name
 from mutmut.utils.format_utils import mangled_name_from_mutant_name
@@ -1109,7 +1112,9 @@ def _mutant_filters_changed() -> bool:
     return "mutant_generation" in _changed_config_groups(load_config_fingerprint())
 
 
-def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, object]) -> bool:
+def _apply_config_change_invalidation(
+    mutants_caught_by_type_checker: dict[str, object], *, resources_refreshed: bool = False
+) -> bool:
     """Reset only the cached verdicts a config / dependency change could have invalidated.
 
     Returns True if a full stats recollection is required (a global pytest config change
@@ -1121,11 +1126,13 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
 
     # Global groups change how *every* test runs / which tests map to a function, so no
     # subset of results is safe to keep -> full reset and full stats recollection.
-    if changed_groups & {"test_execution", "test_selection"} or dependency_rerun:
-        _reset_mutant_results(lambda key, exit_code: True)
-        # With on_dependency_change = "rerun", mutmut has already said that it re-tests all mutants.
+    if changed_groups & {"test_execution", "test_selection"} or dependency_rerun or resources_refreshed:
+        reset = _reset_mutant_results(lambda key, exit_code: True)
         if not dependency_rerun:
-            print("    Re-testing all mutants because the mutmut config changed")
+            if not resources_refreshed:
+                print("    Re-testing all mutants because the mutmut config changed")
+            elif reset:
+                print("    Re-testing all mutants because watched files were refreshed")
         state().duration_by_test.clear()
         state().tests_by_mangled_function_name.clear()
         state().function_dependencies.clear()
@@ -1177,8 +1184,19 @@ def collect_or_load_stats(
         state().current_function_hashes = dict(state().old_function_hashes)
 
     force_full = False
-    if did_load and apply_config_invalidation:
-        force_full = _apply_config_change_invalidation(mutants_caught_by_type_checker or {})
+    pending: set[str] = set()
+    if apply_config_invalidation:
+        # A prepare without stats can replace a test's copy and then restore the original
+        # source. Matching source hashes alone no longer prove the verdict is current.
+        if config().on_dependency_change == "rerun" and config().cache_invalidation_files:
+            index = SourceIndex.load()
+            pending = {key for key, copy in index.resources.items() if copy.pending}
+            if pending:
+                pending.intersection_update(_watched_resource_paths())
+        if did_load or pending:
+            force_full = _apply_config_change_invalidation(
+                mutants_caught_by_type_checker or {}, resources_refreshed=bool(pending)
+            )
 
     full_run = not did_load or force_full
     if full_run:
@@ -1230,6 +1248,11 @@ def collect_or_load_stats(
 
     _refresh_test_file_baseline(full_run=full_run)
     save_stats()
+    # Leave the invalidation pending if collecting or saving stats failed.
+    if force_full and pending:
+        for key in pending:
+            index.set_resource(key, ResourceCopy(index.resources[key].digest, False))
+        index.save()
 
 
 def save_cicd_stats(source_file_mutation_data_by_path: dict[str, SourceFileMutationData]) -> None:
@@ -1741,6 +1764,19 @@ def _run_in_new_processes(
         runner.shutdown()
 
 
+def _watched_resource_paths() -> dict[str, str]:
+    cfg = config()
+    if cfg.on_dependency_change != "rerun":
+        return {}
+    root = get_mutants_dir()
+    return {
+        watched_resource_key(root / path): path.as_posix()
+        for pattern in cfg.cache_invalidation_files
+        for path in Path(".").glob(pattern)
+        if path.suffix != ".py" and path.is_file() and not path.resolve().is_relative_to(root.resolve())
+    }
+
+
 def _generate_mutants(max_children: int) -> None:
     """The first step of ``mutmut run`` and ``mutmut prepare``."""
     _disable_macos_logging_in_forkserver_mode()  # before the first use of the logging, in the next line
@@ -1752,8 +1788,11 @@ def _generate_mutants(max_children: int) -> None:
     config()
     makedirs(get_mutants_dir(), exist_ok=True)
     with CatchOutput(spinner_title="Generating mutants"):
-        reusable = copy_src_dir(copy_python_files_again=_mutant_filters_changed())
-        copy_also_copy_files(reusable=reusable)
+        paths = _watched_resource_paths()
+        digests = _hash_files(paths.values())
+        copies = ResourceCopies({key: digests[path] for key, path in paths.items() if path in digests})
+        reusable = copy_src_dir(copy_python_files_again=_mutant_filters_changed(), copies=copies)
+        copy_also_copy_files(reusable=reusable, copies=copies)
         setup_source_paths()
         store_lines_covered_by_tests()
         stats = create_mutants(max_children, reusable=reusable)

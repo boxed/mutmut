@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* With ``on_dependency_change = "rerun"``, refresh explicitly watched non-Python files copied into ``mutants/`` before coverage and tests, even when an edit preserves the modification time. On the first run with an older cache, this can replace a test's edit to a watched copy and re-test all mutants once.
 * Avoid segfaults on macOS with ``process_isolation = "forkserver"`` when tests import a native library that queries the system proxy settings, such as pyarrow. Mutmut sets ``OS_ACTIVITY_MODE=disable`` for the test processes, which turns off the logging of macOS there, unless you set that variable yourself (`#757`)
 * Add ``mutmut prepare``, which generates the mutants and collects the stats like ``mutmut run``, and stops before it tests a mutant. With ``--no-stats`` it only generates the mutants, so that ``mutmut results --all true`` can list them without running any test (`#753`)
 * Fix the results of a source file getting lost when you stop the run at the moment that mutmut writes them

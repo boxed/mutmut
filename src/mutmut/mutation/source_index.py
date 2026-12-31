@@ -16,6 +16,12 @@ from mutmut.configuration import get_mutants_dir
 _CTIME_SHOWS_EDITS = os.name != "nt"
 
 
+class ResourceCopy(NamedTuple):
+    # None means the last copy may have been interrupted.
+    digest: str | None
+    pending: bool
+
+
 class SourceVersion(NamedTuple):
     """What a source file was when its mutants were generated."""
 
@@ -65,6 +71,7 @@ class SourceIndex:
         self.path = get_mutants_dir() / "mutmut-sources.json"
         self.version_by_source: dict[str, SourceVersion] = {}
         self.generation_fingerprint_by_source: dict[str, str] = {}
+        self.resources: dict[str, ResourceCopy] = {}
         self._changed = False
 
     @classmethod
@@ -89,12 +96,20 @@ class SourceIndex:
                         for source, fp in raw_fps.items()
                         if isinstance(source, str) and isinstance(fp, str) and source in index.version_by_source
                     }
+                for key, (digest, pending) in data.get("resources", {}).items():
+                    if (digest is None or isinstance(digest, str)) and isinstance(pending, bool):
+                        index.resources[key] = ResourceCopy(digest, pending)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass  # Missing or damaged, which only means that the mutants are generated again.
         return index
 
-    def save(self) -> None:
-        if not self._changed:
+    def set_resource(self, key: str, copy: ResourceCopy) -> None:
+        if self.resources.get(key) != copy:
+            self.resources[key] = copy
+            self._changed = True
+
+    def save(self, *, copying: builtins.set[str] | None = None) -> None:
+        if not self._changed and not copying:
             return
         # Not in place: a run that is stopped while it writes must not lose the whole index.
         temporary_path = self.path.with_suffix(".tmp")
@@ -105,9 +120,13 @@ class SourceIndex:
         }
         if self.generation_fingerprint_by_source:
             payload["generation_fingerprints"] = self.generation_fingerprint_by_source
+        # A hard stop during a batch leaves only its planned writes uncertain.
+        # Keep the live receipts intact until each actual copy starts.
+        if self.resources or copying:
+            payload["resources"] = self.resources | dict.fromkeys(copying or (), ResourceCopy(None, True))
         temporary_path.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(temporary_path, self.path)
-        self._changed = False
+        self._changed = bool(copying)
 
     def set(self, source: Path, version: SourceVersion, *, generation_fingerprint: str | None = None) -> None:
         key = str(source)
