@@ -584,8 +584,9 @@ def _copied_modules() -> set[str]:
     cfg = config()
     if not cfg.only_mutate:
         return set()
+    # not get_module_from_key(): without a function name it takes a module named `x_...` for one
     return {
-        get_module_from_key(get_mutant_name(path, ""))
+        get_mutant_name(path, "").removesuffix(".")
         for path in walk_source_files()
         if not cfg._should_include_for_mutation(path)
     }
