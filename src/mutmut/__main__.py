@@ -1616,6 +1616,31 @@ def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None, 
         sys.exit(code)
 
 
+@cli.command()
+@click.option("--max-children", type=int)
+@click.option(
+    "--no-stats",
+    is_flag=True,
+    default=False,
+    help="Only generate the mutants, without finding out which tests reach them.",
+)
+def prepare(*, max_children: int | None, no_stats: bool) -> None:
+    """Do what `mutmut run` does before it tests the mutants, and stop there.
+
+    That is generating the mutants and running the tests once without a mutant, to collect which tests reach which
+    function. The next `mutmut run` uses both. `mutmut results --all true` lists the mutants."""
+    if max_children is None:
+        max_children = os.cpu_count() or 4
+    _generate_mutants(max_children)
+    if not no_stats:
+        _type_check_and_collect_stats(max_children)
+    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=[])
+    if not no_stats:
+        _check_test_to_mutant_associations(source_file_mutation_data_by_path)
+    not_checked = sum(result is None for _, _, result in mutants)
+    print(f"{len(mutants)} mutants, {not_checked} of them not checked")
+
+
 def _pin_macos_proxy_settings() -> None:
     """Query macOS system proxy settings once, before forking, and reuse the answers.
 
@@ -1701,16 +1726,10 @@ def _run_in_new_processes(
         runner.shutdown()
 
 
-# separate function, so we can call it directly from the tests
-def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> int:
-    """Run mutation testing, and return the exit code of ``mutmut run --exit-code``."""
+def _generate_mutants(max_children: int) -> None:
+    """The first step of ``mutmut run`` and ``mutmut prepare``."""
     _pin_macos_proxy_settings()
-    # TODO: run no-ops once in a while to detect if we get false negatives
-    # TODO: we should be able to get information on which tests killed mutants, which means we can get a list of tests and how many mutants each test kills. Those that kill zero mutants are redundant!
     set_mutant_under_test("mutant_generation")
-
-    if max_children is None:
-        max_children = os.cpu_count() or 4
 
     start = datetime.now()
     # Validate full config before creating the output directory.
@@ -1728,6 +1747,12 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         f"    done in {round(time.total_seconds() * 1000)}ms ({stats.mutated} files mutated, {stats.ignored} ignored, {stats.unmodified} unmodified)",
     )
 
+
+def _type_check_and_collect_stats(max_children: int) -> tuple[MutantRunner, dict[str, FailedTypeCheckMutant], float]:
+    """The second step of ``mutmut run`` and ``mutmut prepare``, up to where the first test runs against a mutant.
+
+    Returns the runner, the mutants that the type checker rejects, and the seconds that collecting the tests in a new
+    process took, which only ``test_import_time_mutants`` does."""
     mutants_caught_by_type_checker: dict[str, FailedTypeCheckMutant] = {}
     if config().type_check_command:
         with CatchOutput(spinner_title="Filtering mutations with type checker"):
@@ -1744,7 +1769,19 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         apply_config_invalidation=True,
     )
 
-    collection_seconds = _update_import_time_functions()
+    return runner, mutants_caught_by_type_checker, _update_import_time_functions()
+
+
+# separate function, so we can call it directly from the tests
+def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> int:
+    """Run mutation testing, and return the exit code of ``mutmut run --exit-code``."""
+    # TODO: run no-ops once in a while to detect if we get false negatives
+    # TODO: we should be able to get information on which tests killed mutants, which means we can get a list of tests and how many mutants each test kills. Those that kill zero mutants are redundant!
+    if max_children is None:
+        max_children = os.cpu_count() or 4
+
+    _generate_mutants(max_children)
+    runner, mutants_caught_by_type_checker, collection_seconds = _type_check_and_collect_stats(max_children)
 
     mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=mutant_names)
 

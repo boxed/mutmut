@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Add ``mutmut prepare``, which generates the mutants and collects the stats like ``mutmut run``, and stops before it tests a mutant. With ``--no-stats`` it only generates the mutants, so that ``mutmut results --all true`` can list them without running any test (`#753`)
 * Fix the results of a source file getting lost when you stop the run at the moment that mutmut writes them
 * Count a mutant that raises ``KeyboardInterrupt`` in a test as killed. It was reported as "check was interrupted by user", in none of the counts of the progress line. Results of earlier runs are shown this way too. That status is gone: a mutant that is being tested when you stop the run is "not checked", as before. ``check_was_interrupted_by_user`` in ``mutmut-cicd-stats.json`` is now always 0 (`#758`)
 * Fix ``inspect.getfullargspec`` and ``inspect.signature(..., follow_wrapped=False)`` giving ``(*args, **kwargs)`` for mutated functions, which made ``mutmut run`` stop if the code or its tests read them. The function that replaces a mutated one now has exactly the same parameters. This also makes calls of mutated functions faster (`#691`)

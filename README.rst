@@ -121,6 +121,33 @@ In the `browse` TUI you can press `f` to retest a function, and `m` to retest
 an entire module.
 
 
+Preparing a run
+---------------
+
+`mutmut prepare` does what `mutmut run` does before it tests the mutants, and
+stops there: it generates the mutants, and collects which tests reach which
+function and how long they take. The next `mutmut run` uses what it saved, for
+example from a ``mutants/`` directory that you keep in a cache:
+
+.. code-block:: console
+
+    mutmut prepare
+    mutmut run "my_module*"
+
+Results you already have are kept, except those that `mutmut run` would test
+again, for example because their code changed. These become "not checked".
+`mutmut prepare` exits with 1 if it can't collect the stats, for example because
+a test fails.
+
+To only list the mutants, leave out the stats. That runs no tests, unless you use
+``mutate_only_covered_lines``:
+
+.. code-block:: console
+
+    mutmut prepare --no-stats
+    mutmut results --all true
+
+
 Exit code
 ---------
 
