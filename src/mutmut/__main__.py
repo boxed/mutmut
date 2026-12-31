@@ -1244,7 +1244,7 @@ def save_cicd_stats(source_file_mutation_data_by_path: dict[str, SourceFileMutat
                 skipped=s.skipped,
                 suspicious=s.suspicious,
                 timeout=s.timeout,
-                check_was_interrupted_by_user=s.check_was_interrupted_by_user,
+                check_was_interrupted_by_user=0,  # no longer a status, kept for programs that read this file
                 segfault=s.segfault,
                 pytest_error=s.pytest_error,
             ),
@@ -1293,7 +1293,7 @@ _ILLEGAL_XML_CHARACTERS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 def create_junitxml_report(*, suspicious_policy: str, untested_policy: str) -> str:
     """The results of the last run as JUnit XML, with one test case per mutant.
 
-    A survived mutant is a failure, and a timeout, a segfault, a pytest error or an interrupted check is an
+    A survived mutant is a failure, and a timeout, a segfault or a pytest error is an
     error; both carry the diff of the mutant. The policies say what a suspicious mutant and a
     mutant without a result are: "ignore" (a passed test case), "skipped", "error" or "failure".
     """
@@ -1315,7 +1315,7 @@ def create_junitxml_report(*, suspicious_policy: str, untested_policy: str) -> s
             status = status_by_exit_code[exit_code]
             if status == "survived":
                 outcome = "failure"
-            elif status in ("timeout", "segfault", "pytest error", "check was interrupted by user"):
+            elif status in ("timeout", "segfault", "pytest error"):
                 outcome = "error"
             elif status == "suspicious":
                 outcome = suspicious_policy

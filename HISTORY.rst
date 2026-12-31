@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Count a mutant that raises ``KeyboardInterrupt`` in a test as killed. It was reported as "check was interrupted by user", in none of the counts of the progress line. Results of earlier runs are shown this way too. That status is gone: a mutant that is being tested when you stop the run is "not checked", as before. ``check_was_interrupted_by_user`` in ``mutmut-cicd-stats.json`` is now always 0 (`#758`)
 * Fix ``inspect.getfullargspec`` and ``inspect.signature(..., follow_wrapped=False)`` giving ``(*args, **kwargs)`` for mutated functions, which made ``mutmut run`` stop if the code or its tests read them. The function that replaces a mutated one now has exactly the same parameters. This also makes calls of mutated functions faster (`#691`)
 * Add a ``test_import_time_mutants`` config that tests the mutants of functions that run while your code is imported, which were reported as "no tests" or survived. Each of them runs the whole test suite in a new process that imports the code with the mutant active (`#641`)
 * Give each test its own time limit when testing a mutant, ``(duration + timeout_constant) * timeout_multiplier``, so that a mutant that hangs in its first test no longer holds a worker for the time limit of all its tests (`#695`)

@@ -26,7 +26,7 @@ from mutmut.stats import status_by_exit_code
         ([-9], 16),
         ([3], 32),  # pytest error
         ([None], 1),  # not checked
-        ([2], 1),  # check was interrupted by user
+        ([2], 0),  # killed, by a KeyboardInterrupt
         ([1, 0, 36], 6),
         ([0, 33, 0], 2),
         ([1, 0, 36, 35, -11, 3, None], 63),

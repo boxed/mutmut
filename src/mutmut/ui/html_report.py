@@ -35,7 +35,6 @@ STATUS_ORDER = (
     "segfault",
     "pytest error",
     "not checked",
-    "check was interrupted by user",
     "skipped",
     "caught by type check",
     "killed",
@@ -49,7 +48,6 @@ STATUS_DESCRIPTIONS = {
     "segfault": "The test run crashed.",
     "pytest error": "Pytest itself failed with an internal error.",
     "not checked": "Not checked in the last mutmut run.",
-    "check was interrupted by user": "The check was interrupted.",
     "skipped": "Skipped.",
     "caught by type check": "The type checker rejected this mutant.",
     "killed": "A test failed with this mutant.",
@@ -82,7 +80,7 @@ pre, code { font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .status-survived { background: var(--survived); }
 .status-no-tests { background: var(--no-tests); }
 .status-timeout, .status-suspicious, .status-segfault, .status-pytest-error, .status-not-checked,
-.status-check-was-interrupted-by-user, .status-skipped { background: var(--other); }
+.status-skipped { background: var(--other); }
 .status-killed, .status-caught-by-type-check { background: var(--killed); }
 .mutants { margin: 0 0 4px 5em; white-space: normal; }
 details { margin: 2px 0; }
@@ -212,7 +210,6 @@ SUMMARY_COLUMNS = [
     ("suspicious", "Suspicious"),
     ("segfault", "Segfault"),
     ("pytest_error", "Pytest error"),
-    ("check_was_interrupted_by_user", "Interrupted"),
     ("skipped", "Skipped"),
     ("not_checked", "Not checked"),
     ("caught_by_type_check", "Type check"),

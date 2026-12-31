@@ -74,7 +74,6 @@ While it runs, and when it is done, `mutmut run` prints a count per result:
 - 💥 segfault: the tests crashed with the mutant (only shown when there is one)
 - 🚨 pytest error: pytest itself failed with an internal error with the mutant, e.g. because a hook in ``conftest.py``
   raised an exception, so no test result says if the mutant was caught (only shown when there is one)
-- 🛑 interrupted: you stopped the run while the mutant was being tested
 
 `mutmut export-cicd-stats` writes these counts to ``mutants/mutmut-cicd-stats.json``,
 and `mutmut badge` turns them into a mutation score.

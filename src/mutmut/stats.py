@@ -29,7 +29,9 @@ status_by_exit_code = defaultdict(
         PYTEST_EXIT_INTERNAL_ERROR: "pytest error",
         0: "survived",
         5: "no tests",
-        2: "check was interrupted by user",
+        # "Interrupted": the mutant raised KeyboardInterrupt, or broke the collection of the tests. A mutant that is being
+        # tested when the user stops the run gets no exit code at all.
+        2: "killed",
         None: "not checked",
         33: "no tests",
         34: "skipped",
@@ -53,7 +55,6 @@ emoji_by_status = {
     "suspicious": "🤔",
     "skipped": "🔇",
     "caught by type check": "🧙",
-    "check was interrupted by user": "🛑",
     "not checked": "?",
     "killed": "🎉",
     "segfault": "💥",
@@ -76,7 +77,6 @@ run_exit_code_by_status = {
     "pytest error": 32,
     # the run did not get a result for the mutant
     "not checked": 1,
-    "check was interrupted by user": 1,
 }
 
 
@@ -98,7 +98,6 @@ class Stat:
     skipped: int
     suspicious: int
     timeout: int
-    check_was_interrupted_by_user: int
     segfault: int
     pytest_error: int
     caught_by_type_check: int
@@ -126,7 +125,6 @@ def calculate_summary_stats(source_file_mutation_data_by_path: dict[str, SourceF
         skipped=sum(x.skipped for x in stats),
         suspicious=sum(x.suspicious for x in stats),
         timeout=sum(x.timeout for x in stats),
-        check_was_interrupted_by_user=sum(x.check_was_interrupted_by_user for x in stats),
         segfault=sum(x.segfault for x in stats),
         pytest_error=sum(x.pytest_error for x in stats),
         caught_by_type_check=sum(x.caught_by_type_check for x in stats),

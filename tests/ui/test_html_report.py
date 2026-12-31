@@ -39,7 +39,7 @@ def foo(a):
 # what the six mutants of SOURCE change, see tests/mutation/test_shadowing.py:
 # 1: `x = bar(a + 1)` -> `x = None` (removes `bar(a + 1)`), 2: `bar(a + 1)` -> `bar(None)` (removes `a + 1`),
 # 3: `a + 1` -> `a - 1`, 4: `a + 1` -> `a + 2`, 5: `x - 1` -> `x + 1`, 6: `x - 1` -> `x - 2`
-KILLED, SURVIVED, INTERRUPTED, NO_TESTS, TIMEOUT, TYPE_CHECK = 1, 0, 2, 33, 36, 37
+KILLED, SURVIVED, NO_TESTS, TIMEOUT, TYPE_CHECK = 1, 0, 33, 36, 37
 
 
 def write_project(
@@ -343,7 +343,7 @@ def test_a_missing_mutated_file_does_not_stop_the_report(project: Path):
 
 
 def test_index_counts_each_status_and_links_to_the_file(project: Path):
-    write_project([KILLED, INTERRUPTED, SURVIVED, TIMEOUT, NO_TESTS, NO_TESTS])
+    write_project([KILLED, KILLED, SURVIVED, TIMEOUT, NO_TESTS, NO_TESTS])
 
     write_html_report(project / "html", show_killed=False)
     index = (project / "html" / "index.html").read_text(encoding="utf-8")
@@ -356,13 +356,12 @@ def test_index_counts_each_status_and_links_to_the_file(project: Path):
         "Suspicious": "0",
         "Segfault": "0",
         "Pytest error": "0",
-        "Interrupted": "1",
         "Skipped": "0",
         "Not checked": "0",
         "Type check": "0",
-        "Killed": "1",
+        "Killed": "2",
         "Total": "6",
-        "Score": "33.3%",
+        "Score": "50.0%",
     }
 
 
@@ -452,7 +451,6 @@ def test_mutation_score_matches_the_badge():
         skipped=2,
         suspicious=0,
         timeout=1,
-        check_was_interrupted_by_user=0,
         segfault=0,
         pytest_error=0,
         caught_by_type_check=0,

@@ -162,8 +162,6 @@ def run_result_browser(*, show_killed: bool) -> None:
                         description = f"Survived ({exit_code=}): No test detected this mutant. {view_tests_description}"
                     case "skipped":
                         description = f"Skipped ({exit_code=})"
-                    case "check was interrupted by user":
-                        description = f"User interrupted ({exit_code=})"
                     case "caught by type check":
                         description = f"Caught by type checker ({exit_code=}): {type_check_error}"
                     case "timeout":
