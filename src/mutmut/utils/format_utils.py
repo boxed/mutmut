@@ -81,7 +81,6 @@ def get_mutant_name(relative_source_path: Path, mutant_method_name: str) -> str:
 
 def mangled_name_from_mutant_name(mutant_name: str) -> str:
     assert "__mutmut_" in mutant_name, mutant_name
-    # the last one: the name of the function can contain the marker too, like `_mutmut_helper` -> `x__mutmut_helper`
     return mutant_name.rpartition("__mutmut_")[0]
 
 
