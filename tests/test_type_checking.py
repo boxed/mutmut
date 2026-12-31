@@ -253,7 +253,7 @@ def test_filter_mutants_ignores_type_errors_on_generated_lines(tmp_path, monkeyp
     mutated_file.write_text(
         "from mutmut.mutation import _mutmut_mutated\n"
         "\n"
-        f"mutants_x_mutate_me__mutmut: MutantDict = {{}}  {GENERATED_MARKER}\n"
+        f"mutants_x_mutate_me__mutmut: MutantDict = MutantDict()  {GENERATED_MARKER}\n"
         "\n"
         "def x_mutate_me__mutmut_1():\n"
         "    return 2\n"

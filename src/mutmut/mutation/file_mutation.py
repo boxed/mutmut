@@ -884,7 +884,7 @@ def function_trampoline_arrangement(
     mangled_name = mangle_function_name(name=name, class_name=class_name) + "__mutmut"
     mutants_dict_name = f"mutants_{mangled_name}"
 
-    mutants_dict_empty_code = f"{mutants_dict_name}: MutantDict = {{}}  {GENERATED_MARKER}"
+    mutants_dict_empty_code = f"{mutants_dict_name}: MutantDict = MutantDict()  {GENERATED_MARKER}"
     mutant_dict_declaration_nodes = list(cst.parse_module(mutants_dict_empty_code).body)
 
     # trampoline with same signature, that forwards the calls to the activated mutant/original method

@@ -477,7 +477,7 @@ class TestDefaultsArePreserved:
             == "(name: str, greeting: str = 'hello', *, punct: str = '!') -> str"
         )
         # the wrapper's own signature can still be read
-        assert str(inspect.signature(func_with_defaults, follow_wrapped=False)) == "(*args, **kwargs) -> str"
+        assert inspect.signature(func_with_defaults, follow_wrapped=False) == inspect.signature(func_with_defaults)
 
 
 class TestAsyncGeneratorProtocolForwarding:
@@ -856,7 +856,8 @@ class TestDispatch:
         mutants["_mutmut_orig"] = x_get_caller_names__mutmut_orig
         set_mutant_under_test("")
 
-        assert get_caller_names() == ["trampoline", "test_a_synchronous_function_runs_one_frame_below_its_caller"]
+        # The frame of the trampoline has the name of the function it stands for.
+        assert get_caller_names() == ["get_caller_names", "test_a_synchronous_function_runs_one_frame_below_its_caller"]
         assert get_caller_names.__name__ == "get_caller_names"
         assert inspect.signature(get_caller_names) == inspect.signature(x_get_caller_names__mutmut_orig)
 

@@ -1534,7 +1534,9 @@ def twice(value: int | str) -> int | str:
         "def twice(value: int | str) -> int | str:"
     )
     assert expected_adjacent in mutated_source
-    assert mutated_source.index("mutants_x_twice__mutmut: MutantDict = {}") < mutated_source.index(expected_adjacent)
+    assert mutated_source.index("mutants_x_twice__mutmut: MutantDict = MutantDict()") < mutated_source.index(
+        expected_adjacent
+    )
 
 
 def test_multiple_overloaded_functions():
@@ -1577,8 +1579,8 @@ def bar(value: int | str) -> int | str:
     )
     assert foo_adjacent in mutated_source
     assert bar_adjacent in mutated_source
-    assert mutated_source.index("mutants_x_foo__mutmut: MutantDict = {}") < mutated_source.index(foo_adjacent)
-    assert mutated_source.index("mutants_x_bar__mutmut: MutantDict = {}") < mutated_source.index(bar_adjacent)
+    assert mutated_source.index("mutants_x_foo__mutmut: MutantDict = MutantDict()") < mutated_source.index(foo_adjacent)
+    assert mutated_source.index("mutants_x_bar__mutmut: MutantDict = MutantDict()") < mutated_source.index(bar_adjacent)
 
 
 def test_version_dependent_overloads_stay_contiguous():
@@ -1600,7 +1602,7 @@ def twice(value: int | bytes | str) -> int | bytes | str:
 """.strip()
     mutated_source = mutated_module(source)
 
-    dict_idx = mutated_source.index("mutants_x_twice__mutmut: MutantDict = {}")
+    dict_idx = mutated_source.index("mutants_x_twice__mutmut: MutantDict = MutantDict()")
     if_idx = mutated_source.index("if sys.version_info >= (3, 11):")
     trampoline_import_idx = mutated_source.index("from mutmut.mutation.trampoline import wrap_in_trampoline")
     trampoline_idx = mutated_source.index("@_mutmut_mutated(mutants_x_twice__mutmut)\ndef twice")
@@ -1628,7 +1630,7 @@ def twice(value: int | bytes | str) -> int | bytes | str:
 """.strip()
     mutated_source = mutated_module(source)
 
-    dict_idx = mutated_source.index("mutants_x_twice__mutmut: MutantDict = {}")
+    dict_idx = mutated_source.index("mutants_x_twice__mutmut: MutantDict = MutantDict()")
     first_overload_idx = mutated_source.index("@overload\ndef twice(value: str)")
     if_idx = mutated_source.index("if sys.version_info >= (3, 9):")
     trampoline_idx = mutated_source.index("@_mutmut_mutated(mutants_x_twice__mutmut)\ndef twice")
