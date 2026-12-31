@@ -21,7 +21,9 @@ def restore_mutant_under_test():
     """
     trampoline = mutmut.mutation.trampoline
     saved_globals = {name: getattr(trampoline, name) for name in ("_mutant_under_test", "_dependency_tracking_depth")}
-    saved_env = {key: os.environ.get(key) for key in ("MUTANT_UNDER_TEST", "MUTMUT_DEPENDENCY_DEPTH")}
+    saved_env = {
+        key: os.environ.get(key) for key in ("MUTANT_UNDER_TEST", "MUTMUT_DEPENDENCY_DEPTH", "OS_ACTIVITY_MODE")
+    }
     yield
     for name, value in saved_globals.items():
         setattr(trampoline, name, value)

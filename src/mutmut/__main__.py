@@ -1641,6 +1641,21 @@ def prepare(*, max_children: int | None, no_stats: bool) -> None:
     print(f"{len(mutants)} mutants, {not_checked} of them not checked")
 
 
+def _disable_macos_logging_in_forkserver_mode() -> None:
+    """Keep native code in forked children, such as ``import pyarrow``, from crashing in the logging of macOS.
+
+    ``_pin_macos_proxy_settings`` queries SystemConfiguration before mutmut forks. If a native library queries it
+    again in a forked child, the child can segfault in ``_os_log_preferences_refresh``: the answers cached for urllib
+    do not help there. Without logging it does not get that far. See #757.
+
+    The variable has to stay set, as each forked child reads it again. That also turns off the macOS logging of
+    programs that the tests start, so it is only set for ``forkserver``. With ``fork``, the tests have already run
+    in this process before the first fork, and no crashes are known.
+    """
+    if sys.platform == "darwin" and config().process_isolation == ProcessIsolation.FORKSERVER:
+        os.environ.setdefault("OS_ACTIVITY_MODE", "disable")
+
+
 def _pin_macos_proxy_settings() -> None:
     """Query macOS system proxy settings once, before forking, and reuse the answers.
 
@@ -1728,6 +1743,7 @@ def _run_in_new_processes(
 
 def _generate_mutants(max_children: int) -> None:
     """The first step of ``mutmut run`` and ``mutmut prepare``."""
+    _disable_macos_logging_in_forkserver_mode()  # before the first use of the logging, in the next line
     _pin_macos_proxy_settings()
     set_mutant_under_test("mutant_generation")
 
