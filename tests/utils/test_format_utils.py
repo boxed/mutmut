@@ -3,8 +3,11 @@ import types
 import pytest
 
 import mutmut
+from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.utils.format_utils import is_mutmut_generated_name
+from mutmut.utils.format_utils import mangled_name_from_mutant_name
+from mutmut.utils.format_utils import orig_function_and_class_names_from_key
 
 SOURCE = '''
 from dataclasses import dataclass
@@ -84,3 +87,32 @@ def test_filters_every_generated_module_attribute():
 )
 def test_does_not_match_user_names(name):
     assert not is_mutmut_generated_name(name)
+
+
+@pytest.mark.parametrize(
+    "mutant_name, function_key, function_name",
+    [
+        ("mylib.calc.x_add__mutmut_12", "mylib.calc.x_add", "add"),
+        ("x_add__mutmut_orig", "x_add", "add"),
+        # `x_` + `_mutmut_helper` has the marker that separates the function from the number of the mutant
+        ("mylib.calc.x__mutmut_helper__mutmut_1", "mylib.calc.x__mutmut_helper", "_mutmut_helper"),
+        ("x__mutmut_helper__mutmut_orig", "x__mutmut_helper", "_mutmut_helper"),
+        ("mylib.calc.x_run__mutmut_check__mutmut_2", "mylib.calc.x_run__mutmut_check", "run__mutmut_check"),
+        # the marker starts in the name of the function and ends in what mutmut appends
+        ("mylib.calc.x__mutmut__mutmut_1", "mylib.calc.x__mutmut", "_mutmut"),
+    ],
+)
+def test_function_of_a_mutant_is_cut_at_the_last_marker(mutant_name, function_key, function_name):
+    assert mangled_name_from_mutant_name(mutant_name) == function_key
+    assert orig_function_and_class_names_from_key(mutant_name) == (function_name, None)
+
+
+def test_diff_of_mutant_in_function_whose_name_starts_with_mutmut():
+    source = "def _mutmut_helper(a):\n    return a + 1\n"
+    mutated_file = mutate_file_contents("calc.py", source)
+    assert mutated_file.mutant_names == ["x__mutmut_helper__mutmut_1", "x__mutmut_helper__mutmut_2"]
+
+    diff = get_diff_for_mutant("calc.x__mutmut_helper__mutmut_1", source=mutated_file.code, path="calc.py")
+
+    assert "-    return a + 1" in diff
+    assert "+    return a - 1" in diff
