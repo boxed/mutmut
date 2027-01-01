@@ -267,8 +267,9 @@ anything, like a mutant in a function that no test calls.
 changed since the stats run, its mutants get every test that calls it until the
 stats are collected again. A change elsewhere, say in a helper that decides
 which branch a test takes, is not noticed, just as with the tests per function:
-delete ``mutants/mutmut-stats.json`` to collect the stats again. Mutants in
-default argument values always get every test that calls the function. On
+delete ``mutants/mutmut-stats.json`` to collect the stats again.
+Mutmut then tests every mutant again: the file also holds what the results were made with, so without it mutmut cannot tell which of them are still right.
+Mutants in default argument values always get every test that calls the function. On
 older Pythons, mutants get every test that calls their function.
 
 

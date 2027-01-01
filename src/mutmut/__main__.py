@@ -1167,6 +1167,10 @@ def collect_or_load_stats(
     invalidate_stale_callers: bool = True,
 ) -> None:
     did_load = load_stats()
+    if not did_load:
+        reset = _reset_mutant_results(lambda key, exit_code: True)
+        if reset:
+            print(f"    Re-testing {reset} mutant(s) because the stats of the run that tested them are missing")
 
     # Only `run` generates mutants, so only `run` knows the hashes of the functions on
     # disk. For a command that just reads the cache the stored hashes are still the truth:

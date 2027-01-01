@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Fix mutants keeping their results after ``mutants/mutmut-stats.json`` was deleted, or was cut off by a run that was stopped while writing it. Mutmut took the next run for a first one and recorded the tests, the config and the watched files as they were then, so a test or a config that had changed since the results were made was never noticed, in later runs either. Every mutant is now tested again when the file is missing or cannot be read
 * Skip dict keyword mutations whose ``XX``-suffixed name collides with an existing keyword argument in the same call, avoiding a ``SyntaxError`` that breaks compilation of the mutated file
 * Fix ``mutmut show``, ``mutmut apply`` and ``mutmut export-html`` failing with ``AssertionError`` when a function has ``__mutmut_`` in its name, or is a top-level function whose name starts with ``_mutmut_``. Mutmut cut the name of the function out of the name of the mutant at the first ``__mutmut_``, not at the one it appends. If you have such a function, delete the ``mutants`` directory once: the tests of the function are recorded under the cut name there, and its mutants are reported as "no tests" when they are tested again
 * Avoid segfaults on macOS with ``process_isolation = "forkserver"`` when tests import a native library that queries the system proxy settings, such as pyarrow. Mutmut sets ``OS_ACTIVITY_MODE=disable`` for the test processes, which turns off the logging of macOS there, unless you set that variable yourself (`#757`)
