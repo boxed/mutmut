@@ -352,7 +352,6 @@ def copy_also_copy_files(reusable: set[Path] | None = None) -> None:
             shutil.copytree(path, destination, copy_function=_copy_file, dirs_exist_ok=True)
             remove_files_missing_from_source(path, destination)
 
-    # `test*.py` of the default list is expanded when the config is read, so a deleted test file is not in it
     for copied_test_file in mutants_dir.glob("test*.py"):
         if not os.path.lexists(copied_test_file.name):
             _remove_copy_of_missing_path(copied_test_file)
