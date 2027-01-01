@@ -59,7 +59,6 @@ from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import compute_function_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
-from mutmut.mutation.source_index import ResourceCopy
 from mutmut.mutation.source_index import SourceIndex
 from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import digest_of_source
@@ -1251,7 +1250,7 @@ def collect_or_load_stats(
     # Leave the invalidation pending if collecting or saving stats failed.
     if force_full and pending:
         for key in pending:
-            index.set_resource(key, ResourceCopy(index.resources[key].digest, False))
+            index.set_resource(key, index.resources[key]._replace(pending=False))
         index.save()
 
 

@@ -213,7 +213,9 @@ class ResourceCopies:
         return _copy_is_up_to_date(source, target, index)
 
     @contextmanager
-    def batch(self, index: SourceIndex, planned: set[str]) -> Iterator[Callable[[str | Path, str | Path], None]]:
+    def batch(
+        self, index: SourceIndex, planned: set[str], *, always_copy: bool = False
+    ) -> Iterator[Callable[[str | Path, str | Path], None]]:
         """Save once before overwriting, then record only the copies actually attempted."""
 
         def copy(src: str | Path, dst: str | Path) -> None:
@@ -225,19 +227,14 @@ class ResourceCopies:
             if not source.is_file():
                 return _copy_file(src, dst)
             digest = self.watched.get(key) or digest_of_source(source.read_bytes())[:12]
-            # An older cache can have verdicts even if the staged file is missing.
-            pending = previous is None or previous.pending or previous.digest != digest
+            # also_copy restores a disposable copy every run. Only a repeat of the
+            # same input and policy can reuse a verdict after overwriting the file.
+            pending = not always_copy or previous != ResourceCopy(digest, pending=False, always_copy=True)
             if target.is_symlink():
                 # Replace the staged file without writing through a link left by a test.
                 target.unlink()
-                pending = True
-            elif not pending:
-                try:
-                    pending = not target.is_file() or digest_of_source(target.read_bytes())[:12] != digest
-                except OSError:
-                    pending = True
             _copy_file(src, dst)
-            index.set_resource(key, ResourceCopy(digest, pending))
+            index.set_resource(key, ResourceCopy(digest, pending, always_copy))
 
         index.save(copying=planned)
         try:
@@ -404,7 +401,12 @@ def copy_also_copy_files(reusable: set[Path] | None = None, *, copies: ResourceC
         for key in copies.watched.keys() | source_index.resources.keys():
             if Path(key) in roots or roots.intersection(Path(key).parents):
                 planned.add(key)
-    with copies.batch(source_index, planned) as copy:
+        for key, previous in source_index.resources.items():
+            # A directory can still be copied after a watched child disappears.
+            # Reuse requires both the input and its copy policy to stay in effect.
+            if previous.always_copy and (key not in copies.watched or key not in planned):
+                source_index.set_resource(key, previous._replace(always_copy=False, pending=True))
+    with copies.batch(source_index, planned, always_copy=True) as copy:
         for path in config().also_copy:
             print("     also copying", path)
             path = Path(path)

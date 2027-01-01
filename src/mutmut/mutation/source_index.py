@@ -20,6 +20,7 @@ class ResourceCopy(NamedTuple):
     # None means the last copy may have been interrupted.
     digest: str | None
     pending: bool
+    always_copy: bool = False
 
 
 class SourceVersion(NamedTuple):
@@ -96,9 +97,13 @@ class SourceIndex:
                         for source, fp in raw_fps.items()
                         if isinstance(source, str) and isinstance(fp, str) and source in index.version_by_source
                     }
-                for key, (digest, pending) in data.get("resources", {}).items():
-                    if (digest is None or isinstance(digest, str)) and isinstance(pending, bool):
-                        index.resources[key] = ResourceCopy(digest, pending)
+                for key, (digest, pending, always_copy) in data.get("resources", {}).items():
+                    if (
+                        (digest is None or isinstance(digest, str))
+                        and isinstance(pending, bool)
+                        and isinstance(always_copy, bool)
+                    ):
+                        index.resources[key] = ResourceCopy(digest, pending, always_copy)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass  # Missing or damaged, which only means that the mutants are generated again.
         return index
