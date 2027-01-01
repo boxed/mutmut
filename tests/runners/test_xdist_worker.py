@@ -1,5 +1,6 @@
 """Tests for the stats collector that runs in pytest-xdist workers."""
 
+import importlib.util
 import pathlib
 from collections import defaultdict
 from types import SimpleNamespace
@@ -102,3 +103,11 @@ def test_the_controller_keeps_its_sys_path(monkeypatch):
     xdist_worker.pytest_load_initial_conftests(None, None, [])
 
     assert xdist_worker.sys.path == ["/frozen"]
+
+
+def test_the_plugin_imports_with_pytest_6(monkeypatch):
+    # Both are new in pytest 7.
+    monkeypatch.delattr(pytest, "Config", raising=False)
+    monkeypatch.delattr(pytest, "Parser", raising=False)
+    spec = importlib.util.find_spec(xdist_worker.__name__)
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))

@@ -15,6 +15,8 @@ module credits them to each test as that collector would, and returns them in
 for the lines of the mutated functions that each test runs (see ``mutmut.reachability``).
 """
 
+from __future__ import annotations
+
 import os
 import sys
 from collections import defaultdict
