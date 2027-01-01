@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import unicodedata
 import warnings
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -57,6 +58,7 @@ from mutmut.mutation.diff_apply import get_diffs_for_mutants
 from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import compute_function_hashes
+from mutmut.mutation.file_mutation import compute_mutant_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.source_index import SourceIndex
@@ -369,7 +371,7 @@ def create_mutants_for_file(filename: Path, output_path: Path, *, check_up_to_da
     # validate no syntax errors of mutants
     with open(output_path, encoding="utf-8") as f:
         try:
-            ast.parse(f.read())
+            mutated_module = ast.parse(f.read())
         except (IndentationError, SyntaxError) as e:
             invalid_syntax_error = InvalidGeneratedSyntaxException(output_path)
             invalid_syntax_error.__cause__ = e
@@ -381,17 +383,26 @@ def create_mutants_for_file(filename: Path, output_path: Path, *, check_up_to_da
     data.load()
     old_hashes = data.hash_by_function_name
     changed = {f for f, h in hash_by_function_name.items() if old_hashes.get(f) != h}
+    mutant_hashes = compute_mutant_hashes(mutated_module)
+    hash_by_key = {
+        # Python normalizes identifiers, e.g. the micro sign to the Greek letter.
+        get_mutant_name(filename, name): mutant_hashes[unicodedata.normalize("NFKC", name)]
+        for name in mutated_file.mutant_names
+    }
 
     merged: dict[str, int | None] = {}
     for name in mutated_file.mutant_names:
         key = get_mutant_name(filename, name)
         func = mangled_name_from_mutant_name(key).rpartition(".")[2]
-        if func not in hash_by_function_name or func in changed:
+        # A new pragma, newly covered lines or another version of mutmut can give this name to another mutant.
+        is_same_mutant = data.hash_by_key.get(key, hash_by_key[key]) == hash_by_key[key]
+        if func not in hash_by_function_name or func in changed or not is_same_mutant:
             merged[key] = None
         else:
             merged[key] = data.exit_code_by_key.get(key)
     data.exit_code_by_key = merged
     data.hash_by_function_name = dict(hash_by_function_name)
+    data.hash_by_key = hash_by_key
     data.source_span_by_key = {
         get_mutant_name(filename, name): span for name, span in mutated_file.source_span_by_mutant_name.items()
     }

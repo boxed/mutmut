@@ -879,6 +879,8 @@ and the mutants of every function that shares a test with a changed or
 deleted function, since that test can now pass or fail differently.
 Those tests are also run again to record which functions they reach now,
 so a function that a changed function newly calls gets its tests.
+Adding or removing a ``# pragma: no mutate`` renumbers the mutants after it in
+the same function, so mutmut re-tests those too.
 
 Mutmut hashes every Python source file to find those that changed, so an edit
 is also found if a tool set the old modification time of the file again. In a

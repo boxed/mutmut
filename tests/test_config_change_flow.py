@@ -304,6 +304,97 @@ def test_another_version_of_mutmut_generates_the_mutants_again_and_keeps_the_res
     assert _generate() == (MutantGenerationStats(unmodified=1), 3)
 
 
+def _set_source(text: str) -> None:
+    SOURCE.write_text(text, encoding="utf-8")
+    a_minute_ago = time.time() - 60
+    os.utime(SOURCE, (a_minute_ago, a_minute_ago))
+
+
+def _results() -> dict[str, int | None]:
+    data = SourceFileMutationData(path=SOURCE)
+    data.load()
+    return {key.rpartition(".")[2]: exit_code for key, exit_code in data.exit_code_by_key.items()}
+
+
+def _save_results(exit_code: int) -> None:
+    data = SourceFileMutationData(path=SOURCE)
+    data.load()
+    data.exit_code_by_key = dict.fromkeys(data.exit_code_by_key, exit_code)
+    data.save()
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize(
+    "edited, expected",
+    [
+        ("def foo(a):\n    print(-a)  # comment\n    a += 1\n    return a + 1\n", [1, 1, 1, 1, 1, 1, 1]),
+        ("def foo(a):\n    print(-a)\n    a += 1\n    return a + 1  # pragma: no mutate\n", [1, 1, 1, 1, 1]),
+        ("def foo(a):\n    print(-a)\n    a += 1  # pragma: no mutate\n    return a + 1\n", [1, 1, None, None]),
+        ("def foo(a):\n    print(-a)  # pragma: no mutate\n    a += 1\n    return a + 1\n", [None] * 5),
+    ],
+    ids=["comment", "pragma_on_last_line", "pragma_on_middle_line", "pragma_on_first_line"],
+)
+def test_comments_keep_only_the_results_of_the_same_mutants(edited, expected):
+    _set_source("def foo(a):\n    print(-a)\n    a += 1\n    return a + 1\n")
+    _generate()
+    _save_results(1)
+
+    _set_source(edited)
+    _generate()
+    assert list(_results().values()) == expected
+
+
+@pytest.mark.usefixtures("project")
+def test_pragma_in_one_of_two_functions_with_the_same_name():
+    first = "def foo(a):\n    print(-a)\n    return a + 1\n"
+    second = "def foo(a):\n    return -a\n"
+    _set_source(first + second)
+    _generate()
+    _save_results(1)
+
+    _set_source(first.replace("print(-a)", "print(-a)  # pragma: no mutate") + second)
+    _generate()
+    assert set(_results().values()) == {None}
+
+
+@pytest.mark.usefixtures("project")
+def test_function_name_normalized_by_python():
+    _set_source("def to_\N{MICRO SIGN}s(a):\n    return a + 1\n")
+    assert _generate() == (MutantGenerationStats(mutated=1), 2)
+
+
+@pytest.mark.usefixtures("project")
+def test_newly_covered_lines_keep_only_the_results_of_the_same_mutants():
+    config = "mutate_only_covered_lines = true"
+    _set_source("def foo(a):\n    if a:\n        return a - 1\n    return a + 1\n")
+    covered_file = str((Path("mutants") / SOURCE).resolve())
+    state()._covered_lines = {covered_file: {2, 4}}
+    _generate(config)
+    before = _results()
+    _save_results(1)
+
+    state()._covered_lines = {covered_file: {2, 3, 4}}
+    os.utime(SOURCE)
+    _generate(config)
+    after = _results()
+    assert len(after) > len(before)
+    assert set(after.values()) == {None}
+
+
+@pytest.mark.usefixtures("project")
+def test_results_of_versions_without_mutant_hashes_are_kept(monkeypatch):
+    _generate()
+    _save_results(1)
+    meta_path = Path("mutants", f"{SOURCE}.meta")
+    meta = json.loads(meta_path.read_text())
+    del meta["hash_by_key"]
+    meta_path.write_text(json.dumps(meta))
+
+    monkeypatch.setattr(source_index, "__version__", "another version")
+    assert _generate() == (MutantGenerationStats(mutated=1), 3)
+    assert set(_results().values()) == {1}
+
+
 @pytest.mark.usefixtures("project")
 @pytest.mark.parametrize("also_copy", ['also_copy = ["src/"]', 'also_copy = ["src/mymod.py"]'])
 def test_also_copy_overlapping_source_paths_regenerates_mutants(also_copy):

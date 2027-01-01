@@ -1,3 +1,4 @@
+import ast
 import codecs
 import dataclasses
 import os
@@ -47,6 +48,7 @@ from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.diff_apply import apply_mutant
 from mutmut.mutation.diff_apply import get_diff_for_mutant
 from mutmut.mutation.file_mutation import compute_function_hashes
+from mutmut.mutation.file_mutation import compute_mutant_hashes
 from mutmut.mutation.file_mutation import create_mutations
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.trampoline import get_mutant_under_test
@@ -2229,6 +2231,22 @@ def bar():
     for name in mutant_names:
         func = mangled_name_from_mutant_name(name).rpartition(".")[2]
         assert func in hashes, f"{func!r} not in hashes {set(hashes)}"
+
+
+def test_compute_mutant_hashes_finds_each_mutant():
+    source = """
+def foo():
+    return 1
+
+class Foo:
+    class Bar:
+        async def baz(self):
+            return 2
+""".strip()
+    mutated_file = mutate_file_contents("test.py", source)
+    hashes = compute_mutant_hashes(ast.parse(mutated_file.code))
+    assert set(mutated_file.mutant_names) <= hashes.keys()
+    assert len(set(hashes.values())) == len(hashes)
 
 
 def test_hashing_preserves_unchanged_function_results():

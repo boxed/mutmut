@@ -200,6 +200,8 @@ class SourceFileMutationData:
         self.meta_path = get_mutants_dir() / (str(path) + ".meta")
         self.exit_code_by_key: dict[str, int | None] = {}
         self.hash_by_function_name: dict[str, str] = {}
+        #: Hash of the mutated function of each mutant. Empty in files saved by older versions
+        self.hash_by_key: dict[str, str] = {}
         self.durations_by_key: dict[str, float] = {}
         self.type_check_error_by_key: dict[str, str | None] = {}
         #: The test that each killed mutant's run stopped at
@@ -212,6 +214,7 @@ class SourceFileMutationData:
     def _reset(self) -> None:
         self.exit_code_by_key = {}
         self.hash_by_function_name = {}
+        self.hash_by_key = {}
         self.type_check_error_by_key = {}
         self.first_failing_test_by_key = {}
         self.durations_by_key = {}
@@ -242,6 +245,7 @@ class SourceFileMutationData:
             hash_by_function_name = _validate_str_map(
                 meta.pop("hash_by_function_name", {}), "hash_by_function_name", self.meta_path
             )
+            hash_by_key = _validate_str_map(meta.pop("hash_by_key", {}), "hash_by_key", self.meta_path)
             type_check_error_by_key = _validate_optional_str_map(
                 meta.pop("type_check_error_by_key", {}), "type_check_error_by_key", self.meta_path
             )
@@ -268,6 +272,7 @@ class SourceFileMutationData:
         assert not meta, f"Meta file {self.meta_path} constains unexpected keys: {set(meta.keys())}"
         self.exit_code_by_key = exit_code_by_key
         self.hash_by_function_name = hash_by_function_name
+        self.hash_by_key = hash_by_key
         self.type_check_error_by_key = type_check_error_by_key
         self.first_failing_test_by_key = first_failing_test_by_key
         self.durations_by_key = durations_by_key
@@ -283,6 +288,7 @@ class SourceFileMutationData:
             {
                 "exit_code_by_key": self.exit_code_by_key,
                 "hash_by_function_name": self.hash_by_function_name,
+                "hash_by_key": self.hash_by_key,
                 "type_check_error_by_key": self.type_check_error_by_key,
                 "first_failing_test_by_key": self.first_failing_test_by_key,
                 "durations_by_key": self.durations_by_key,
