@@ -587,7 +587,7 @@ def _copied_modules() -> set[str]:
     if not cfg.only_mutate:
         return set()
     return {
-        get_module_from_key(get_mutant_name(path, ""))
+        get_mutant_name(path, "").removesuffix(".")
         for path in walk_source_files()
         if not cfg._should_include_for_mutation(path)
     }
@@ -2062,7 +2062,7 @@ def tests_for_mutant_names(mutant_names: tuple[str, ...] | list[str]) -> set[str
     tests: set[str] = set()
     for mutant_name in mutant_names:
         if any(ch in mutant_name for ch in "*?["):
-            function_pattern = mutant_name.partition("__mutmut_")[0] if "__mutmut_" in mutant_name else mutant_name
+            function_pattern = mutant_name.rpartition("__mutmut_")[0] if "__mutmut_" in mutant_name else mutant_name
             for name, tests_of_this_name in state().tests_by_mangled_function_name.items():
                 if fnmatch.fnmatch(name, function_pattern):
                     tests |= set(tests_of_this_name)
