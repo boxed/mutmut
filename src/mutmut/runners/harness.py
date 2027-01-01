@@ -242,7 +242,14 @@ class PytestRunner(TestRunner):
     def execute_pytest(self, params: list[str], **kwargs: Any) -> int:
         import pytest
 
-        params = ["--rootdir=.", "--tb=native"] + params + self._pytest_add_cli_args
+        params = [
+            "-p",
+            "mutmut.runners.parametrize_ids",
+            "--rootdir=.",
+            "--tb=native",
+            *params,
+            *self._pytest_add_cli_args,
+        ]
         if config().debug:
             params = ["-vv"] + params
             print("python -m pytest ", " ".join([f'"{param}"' for param in params]))
