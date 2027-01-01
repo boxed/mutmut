@@ -585,7 +585,7 @@ def _copied_modules() -> set[str]:
     if not cfg.only_mutate:
         return set()
     return {
-        get_module_from_key(get_mutant_name(path, ""))
+        get_mutant_name(path, "").removesuffix(".")
         for path in walk_source_files()
         if not cfg._should_include_for_mutation(path)
     }
