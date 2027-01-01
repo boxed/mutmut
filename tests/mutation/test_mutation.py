@@ -461,6 +461,16 @@ def concat():
     assert sorted(mutants) == []
 
 
+@pytest.mark.parametrize("other_key", ["aXX", "ａXX"])
+def test_dict_keyword_mutation_does_not_duplicate_a_keyword(other_key):
+    source = f"def foo():\n    return dict(a=1, {other_key}=2)\n"
+    mutants = mutants_for_source(source)
+
+    for mutant in mutants:
+        compile(mutant, "<mutant>", "exec")
+    assert source.replace(f"{other_key}=2", f"{other_key}XX=2") in mutants
+
+
 def test_match_case_does_not_flip_unary_sign():
     # Flipping `-` to `+` inside a match-case pattern produces `case +2`,
     # which is a syntax error (see #583).

@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Skip dict keyword mutations whose ``XX``-suffixed name collides with an existing keyword argument in the same call, avoiding a ``SyntaxError`` that breaks compilation of the mutated file
 * Avoid segfaults on macOS with ``process_isolation = "forkserver"`` when tests import a native library that queries the system proxy settings, such as pyarrow. Mutmut sets ``OS_ACTIVITY_MODE=disable`` for the test processes, which turns off the logging of macOS there, unless you set that variable yourself (`#757`)
 * Add ``mutmut prepare``, which generates the mutants and collects the stats like ``mutmut run``, and stops before it tests a mutant. With ``--no-stats`` it only generates the mutants, so that ``mutmut results --all true`` can list them without running any test (`#753`)
 * Fix the results of a source file getting lost when you stop the run at the moment that mutmut writes them
