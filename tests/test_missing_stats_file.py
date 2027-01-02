@@ -100,7 +100,7 @@ def test_stats_file_cut_off_while_it_was_written_and_a_changed_config(project):
 
 
 def test_deleted_stats_file_and_print_time_estimates_before_the_run(project):
-    """print-time-estimates collects the stats too, so the run after it can no longer see the edited test."""
+    """Older versions collected stats for estimates, hiding the edited test from the following run."""
     STATS.unlink()
     Path("tests/test_a.py").write_text("def test_foo(): assert True\n")
 

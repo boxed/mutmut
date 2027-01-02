@@ -840,7 +840,7 @@ def test_print_time_estimates_under_new_config_does_not_reuse_stale_mutants(tmp_
     data_a.exit_code_by_key = dict.fromkeys(data_a.exit_code_by_key, 1)
     data_a.save()
 
-    # Simulate `mutmut print-time-estimates` under config B rewriting mutmut-stats.json without regenerating mutants.
+    # Simulate a cache saved by an older `print-time-estimates` under B without regenerating mutants.
     (first_checkout / "pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config_b}\n')
     reset_config()
     reset_state()
@@ -990,7 +990,7 @@ def test_mismatched_fp_interrupted_after_copy_src_dir_does_not_inherit_stale_ver
     data_a.exit_code_by_key = dict(zip(keys_a, [1, 0, 0], strict=True))
     data_a.save()
 
-    # Switch to config B and simulate `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
+    # Simulate an older `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
     Path("pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config_b}\n')
     reset_config()
     reset_state()
@@ -1073,7 +1073,7 @@ def test_mismatched_fp_meta_permission_error_on_copy_src_dir_does_not_inherit_st
     data_a.exit_code_by_key = dict(zip(keys_a, [1, 0, 0], strict=True))
     data_a.save()
 
-    # Switch to config B and simulate `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
+    # Simulate an older `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
     Path("pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config_b}\n')
     reset_config()
     reset_state()
