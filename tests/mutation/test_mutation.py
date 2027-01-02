@@ -3308,6 +3308,106 @@ def test_baseline_records_git_files_for_gitless_fallback(tmp_path, monkeypatch):
     reset_state()
 
 
+def _repo_with_committed_file(tmp_path, monkeypatch, **config_overrides):
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    _init_repo(tmp_path)
+    (tmp_path / "config.yaml").write_text("committed")
+    _commit_all(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(**config_overrides))
+
+
+def _record_full_run():
+    """The baseline that a full run saves, as the next run loads it."""
+    _refresh_change_detection_baseline()
+    state().old_git_commit = state().git_commit
+    state().old_watched_file_hashes = dict(state().watched_file_hashes)
+
+
+@requires_git
+def test_file_edited_at_the_full_run_and_restored_later_is_reported(tmp_path, monkeypatch):
+    """The results were made with the edited file, and git compares with the commit, which the file equals again."""
+    _repo_with_committed_file(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text("edited, not committed")
+    _record_full_run()
+
+    (tmp_path / "config.yaml").write_text("committed")
+
+    assert _changed_dependency_files() == {"config.yaml"}
+    reset_state()
+
+
+@requires_git
+def test_file_restored_after_the_full_run_resets_the_results_with_rerun(tmp_path, monkeypatch):
+    _repo_with_committed_file(tmp_path, monkeypatch, on_dependency_change="rerun")
+    _write_meta({"mymod.x_foo__mutmut_1": 1})
+    (tmp_path / "config.yaml").write_text("edited, not committed")
+    _record_full_run()
+    state().old_config_fingerprint = _config_for_invalidation().config_fingerprint()
+
+    (tmp_path / "config.yaml").write_text("committed")
+
+    assert _apply_config_change_invalidation({}) is True
+    assert _load_results() == {"mymod.x_foo__mutmut_1": None}
+    reset_state()
+
+
+@requires_git
+def test_file_edited_at_the_full_run_is_not_reported_while_it_stays_as_it_was(tmp_path, monkeypatch):
+    _repo_with_committed_file(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text("edited, not committed")
+    _record_full_run()
+
+    assert _changed_dependency_files() == set()
+    reset_state()
+
+
+@requires_git
+def test_untracked_file_is_reported_only_when_it_changes(tmp_path, monkeypatch):
+    _repo_with_committed_file(tmp_path, monkeypatch)
+    (tmp_path / "data.sql").write_text("select 1")
+    _record_full_run()
+
+    assert _changed_dependency_files() == set()
+
+    (tmp_path / "data.sql").write_text("select 2")
+
+    assert _changed_dependency_files() == {"data.sql"}
+    reset_state()
+
+
+@requires_git
+def test_setup_py_is_watched_with_git_as_without(tmp_path, monkeypatch):
+    """`setup.py` is a watched file, and git detection leaves out every `.py` file."""
+    _repo_with_committed_file(tmp_path, monkeypatch)
+    (tmp_path / "setup.py").write_text("from setuptools import setup\n\nsetup(name='a')\n")
+    _commit_all(tmp_path)
+    _record_full_run()
+
+    (tmp_path / "setup.py").write_text("from setuptools import setup\n\nsetup(name='b')\n")
+
+    assert _changed_dependency_files() == {"setup.py"}
+    reset_state()
+
+
+@requires_git
+@pytest.mark.parametrize("commit", [False, True])
+def test_edited_deleted_and_new_files_are_reported_committed_or_not(tmp_path, monkeypatch, commit):
+    _repo_with_committed_file(tmp_path, monkeypatch)
+    (tmp_path / "gone.yaml").write_text("a file that is deleted")
+    _commit_all(tmp_path)
+    _record_full_run()
+
+    (tmp_path / "config.yaml").write_text("edited")
+    (tmp_path / "gone.yaml").unlink()
+    (tmp_path / "new.sql").write_text("a new file with another content, so that git does not see a rename")
+    if commit:
+        _commit_all(tmp_path)
+
+    assert _changed_dependency_files() == {"config.yaml", "gone.yaml", "new.sql"}
+    reset_state()
+
+
 class TestRegisterMutantResult:
     """_register_mutant_result writes a finished worker's verdict onto its meta file."""
 

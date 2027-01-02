@@ -1010,8 +1010,8 @@ def _changed_dependency_files() -> set[str]:
     if cfg.use_git_change_detection and old_commit is not None:
         git_changed = git_changed_non_py_files(old_commit)
         if git_changed is not None:
-            # also catch explicitly-registered files that git ignores
-            changed = git_changed | _changed_hashed_files(restrict_to=cfg.cache_invalidation_files)
+            known = state().old_watched_file_hashes
+            changed = {p for p in git_changed if p not in known} | _changed_hashed_files()
         else:
             changed = _changed_hashed_files()
     else:
