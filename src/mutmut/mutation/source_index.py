@@ -16,15 +16,8 @@ from mutmut.configuration import get_mutants_dir
 _CTIME_SHOWS_EDITS = os.name != "nt"
 
 
-class ResourceCopy(NamedTuple):
-    # None means the last copy may have been interrupted.
-    digest: str | None
-    pending: bool
-    always_copy: bool = False
-
-
 class SourceVersion(NamedTuple):
-    """What a source file was when its mutants were generated."""
+    """What a source file was when its mutants were generated, or a non-Python file when it was copied."""
 
     digest: str
     #: mtime, ctime, size and inode. Tools can set the mtime back after an edit, but not the ctime.
@@ -38,6 +31,14 @@ def stat_of_source(path: Path) -> tuple[int, int, int, int]:
 
 def digest_of_source(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def digest_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while block := file.read(2**20):  # a data file can be larger than the memory
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def target_path_identity(path: Path) -> str:
@@ -64,6 +65,7 @@ class SourceIndex:
     It is one small file, so that checking every source file takes little more than reading them.
     A source file without an entry gets its mutants generated again. So the entry must be removed
     before the generated file is overwritten, for the case that mutmut is stopped in between.
+    The same goes for the non-Python files in the source paths and their copies.
     """
 
     format_version = 1
@@ -72,7 +74,6 @@ class SourceIndex:
         self.path = get_mutants_dir() / "mutmut-sources.json"
         self.version_by_source: dict[str, SourceVersion] = {}
         self.generation_fingerprint_by_source: dict[str, str] = {}
-        self.resources: dict[str, ResourceCopy] = {}
         self._changed = False
 
     @classmethod
@@ -97,24 +98,12 @@ class SourceIndex:
                         for source, fp in raw_fps.items()
                         if isinstance(source, str) and isinstance(fp, str) and source in index.version_by_source
                     }
-                for key, (digest, pending, always_copy) in data.get("resources", {}).items():
-                    if (
-                        (digest is None or isinstance(digest, str))
-                        and isinstance(pending, bool)
-                        and isinstance(always_copy, bool)
-                    ):
-                        index.resources[key] = ResourceCopy(digest, pending, always_copy)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass  # Missing or damaged, which only means that the mutants are generated again.
         return index
 
-    def set_resource(self, key: str, copy: ResourceCopy) -> None:
-        if self.resources.get(key) != copy:
-            self.resources[key] = copy
-            self._changed = True
-
-    def save(self, *, copying: builtins.set[str] | None = None) -> None:
-        if not self._changed and not copying:
+    def save(self) -> None:
+        if not self._changed:
             return
         # Not in place: a run that is stopped while it writes must not lose the whole index.
         temporary_path = self.path.with_suffix(".tmp")
@@ -125,13 +114,9 @@ class SourceIndex:
         }
         if self.generation_fingerprint_by_source:
             payload["generation_fingerprints"] = self.generation_fingerprint_by_source
-        # A hard stop during a batch leaves only its planned writes uncertain.
-        # Keep the live receipts intact until each actual copy starts.
-        if self.resources or copying:
-            payload["resources"] = self.resources | dict.fromkeys(copying or (), ResourceCopy(None, True))
         temporary_path.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(temporary_path, self.path)
-        self._changed = bool(copying)
+        self._changed = False
 
     def set(self, source: Path, version: SourceVersion, *, generation_fingerprint: str | None = None) -> None:
         key = str(source)
@@ -203,7 +188,8 @@ class SourceIndex:
             stat = stat_of_source(source)
             if config().check_only_ctime and _CTIME_SHOWS_EDITS and stat == known.stat:
                 return True
-            if digest_of_source(source.read_bytes()) != known.digest:
+            digest = digest_of_source(source.read_bytes()) if source.suffix == ".py" else digest_of_file(source)
+            if digest != known.digest:
                 return False
         except OSError:
             return False

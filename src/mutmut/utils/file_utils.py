@@ -4,12 +4,9 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from dataclasses import field
 from os import walk
 from os.path import isdir
 from os.path import isfile
@@ -18,10 +15,11 @@ from pathlib import Path
 from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import SourceFileMutationData
-from mutmut.mutation.source_index import ResourceCopy
 from mutmut.mutation.source_index import SourceIndex
+from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import current_generation_fingerprint
-from mutmut.mutation.source_index import digest_of_source
+from mutmut.mutation.source_index import digest_of_file
+from mutmut.mutation.source_index import stat_of_source
 from mutmut.mutation.source_index import target_path_identity
 
 
@@ -115,6 +113,11 @@ def _copy_file(source: str | Path, destination: str | Path) -> None:
     # service in the project. Such a file cannot be copied, and reading one can block.
 
 
+def _resolves_into_mutants_dir(target_path: Path) -> bool:
+    """An absolute source path or one like "../shared" can point at the project's own files."""
+    return target_path.parent.resolve().is_relative_to(get_mutants_dir().resolve())
+
+
 def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: SourceIndex) -> bool:
     """Whether the copy of a source file in the mutants directory can stay as it is.
 
@@ -133,8 +136,9 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: Sour
     unmutated source rather than old mutated code (including when a coarse file system clock
     gives both the same timestamp).
 
-    For non-Python files, a copy is as old as its source and is copied again only when the source
-    is newer.
+    Refresh a data file when the source is newer or its contents changed since the last copy.
+    A test may have edited the copy, so compare the source with the index. Outside the mutants
+    directory, keep the existing timestamp check.
     """
     if not target_path.exists():
         return False
@@ -167,7 +171,9 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: Sour
         target_mtime = os.path.getmtime(target_path)
     except OSError:
         return False
-    return source_mtime <= target_mtime
+    return source_mtime <= target_mtime and (
+        not isfile(source_path) or source_index.is_unchanged(source_path) or not _resolves_into_mutants_dir(target_path)
+    )
 
 
 def _reset_meta_verdicts(path: Path | str) -> None:
@@ -193,57 +199,7 @@ def reset_stale_meta_verdicts(source_index: SourceIndex, targets: set[str]) -> N
         _reset_meta_verdicts(stale_key)
 
 
-def watched_resource_key(target: Path) -> str:
-    return Path(os.path.relpath(target_path_identity(target), get_mutants_dir().resolve())).as_posix()
-
-
-@dataclass
-class ResourceCopies:
-    """Source digests for explicitly watched non-Python files under the rerun policy."""
-
-    watched: dict[str, str] = field(default_factory=dict)
-
-    def up_to_date(self, source: Path, target: Path, index: SourceIndex) -> bool:
-        if self.watched and source.suffix != ".py":
-            key = watched_resource_key(target)
-            if key in self.watched:
-                # A test may have edited its copy. Compare the original with what we last copied.
-                previous = index.resources.get(key)
-                return previous is not None and previous.digest == self.watched[key] and target.is_file()
-        return _copy_is_up_to_date(source, target, index)
-
-    @contextmanager
-    def batch(
-        self, index: SourceIndex, planned: set[str], *, always_copy: bool = False
-    ) -> Iterator[Callable[[str | Path, str | Path], None]]:
-        """Save once before overwriting, then record only the copies actually attempted."""
-
-        def copy(src: str | Path, dst: str | Path) -> None:
-            if not planned or (key := watched_resource_key(Path(dst))) not in planned:
-                return _copy_file(src, dst)
-            source, target = Path(src), Path(dst)
-            previous = index.resources.get(key)
-            index.set_resource(key, ResourceCopy(None, True))
-            if not source.is_file():
-                return _copy_file(src, dst)
-            digest = self.watched.get(key) or digest_of_source(source.read_bytes())[:12]
-            # also_copy restores a disposable copy every run. Only a repeat of the
-            # same input and policy can reuse a verdict after overwriting the file.
-            pending = not always_copy or previous != ResourceCopy(digest, pending=False, always_copy=True)
-            if target.is_symlink():
-                # Replace the staged file without writing through a link left by a test.
-                target.unlink()
-            _copy_file(src, dst)
-            index.set_resource(key, ResourceCopy(digest, pending, always_copy))
-
-        index.save(copying=planned)
-        try:
-            yield copy
-        finally:
-            index.save()
-
-
-def copy_src_dir(*, copy_python_files_again: bool = False, copies: ResourceCopies | None = None) -> set[Path]:
+def copy_src_dir(*, copy_python_files_again: bool = False) -> set[Path]:
     """Copy the source files to the mutants directory, except those whose copy is up to date.
 
     With `copy_python_files_again`, every Python file is copied again, like a changed one, so that
@@ -257,13 +213,12 @@ def copy_src_dir(*, copy_python_files_again: bool = False, copies: ResourceCopie
     mutant generation can reuse them without hashing them again."""
     mutants_dir = get_mutants_dir()
     source_index = SourceIndex.load()
-    copies = copies or ResourceCopies()
     outdated: list[tuple[Path, Path]] = []
     reusable: set[Path] = set()
     for root, name in walk_all_files():
         source_path = Path(root) / name
         target_path = mutants_dir / root / name
-        if (copy_python_files_again and source_path.suffix == ".py") or not copies.up_to_date(
+        if (copy_python_files_again and source_path.suffix == ".py") or not _copy_is_up_to_date(
             source_path, target_path, source_index
         ):
             outdated.append((source_path, target_path))
@@ -276,23 +231,28 @@ def copy_src_dir(*, copy_python_files_again: bool = False, copies: ResourceCopie
         reset_stale_meta_verdicts(source_index, outdated_targets)
 
     source_index.forget(source_path for source_path, _ in outdated)
+    source_index.save()
+
     if outdated_targets and reusable:
         reusable.difference_update([p for p in reusable if target_path_identity(mutants_dir / p) in outdated_targets])
 
-    planned = {
-        watched_resource_key(target)
-        for _, target in outdated
-        if target.suffix != ".py" and (copies.watched or source_index.resources)
-    }
-    planned.intersection_update(copies.watched.keys() | source_index.resources.keys())
-    with copies.batch(source_index, planned) as copy:
-        for source_path, target_path in outdated:
-            if isdir(source_path):
-                shutil.copytree(source_path, target_path, copy_function=copy)
+    for source_path, target_path in outdated:
+        if isdir(source_path):
+            shutil.copytree(source_path, target_path, copy_function=_copy_file)
+        else:
+            target_path.parent.mkdir(exist_ok=True, parents=True)
+            if source_path.suffix != ".py" and isfile(source_path) and _resolves_into_mutants_dir(target_path):
+                # A test can leave a link here. copy2 would follow it, even to a directory.
+                if target_path.is_symlink() or not target_path.is_dir():
+                    target_path.unlink(missing_ok=True)
+                else:
+                    _remove_copy_of_missing_path(target_path)  # a directory replaced by a file
+                source_stat = stat_of_source(source_path)
+                _copy_file(source_path, target_path)
+                source_index.set(source_path, SourceVersion(digest_of_file(target_path), source_stat))
             else:
-                target_path.parent.mkdir(exist_ok=True, parents=True)
-                # copy mtime, so we later know that when source_mtime == target_mtime, the file is not (yet) mutated.
-                copy(source_path, target_path)
+                _copy_file(source_path, target_path)
+    source_index.save()
 
     for path in config().source_paths:
         if isdir(path):
@@ -376,12 +336,11 @@ def _also_copy_python_targets(path: Path, destination: Path) -> list[str]:
     return targets
 
 
-def copy_also_copy_files(reusable: set[Path] | None = None, *, copies: ResourceCopies | None = None) -> None:
+def copy_also_copy_files(reusable: set[Path] | None = None) -> None:
     assert isinstance(config().also_copy, list)
     mutants_dir = get_mutants_dir()
     source_index = SourceIndex.load()
 
-    copies = copies or ResourceCopies()
     # Forget overwritten Python files before copying so overlapping also_copy entries
     # cannot leave raw source files looking like generated mutants.
     if source_index.version_by_source or reusable:
@@ -393,37 +352,26 @@ def copy_also_copy_files(reusable: set[Path] | None = None, *, copies: ResourceC
         if overwritten_targets:
             reset_stale_meta_verdicts(source_index, overwritten_targets)
             source_index.forget_targets(overwritten_targets)
+            source_index.save()
             if reusable is not None:
                 reusable.difference_update(
                     [p for p in reusable if target_path_identity(mutants_dir / p) in overwritten_targets]
                 )
 
-    planned = set()
-    if copies.watched or source_index.resources:
-        roots = {Path(watched_resource_key(mutants_dir / path)) for path in config().also_copy if Path(path).exists()}
-        for key in copies.watched.keys() | source_index.resources.keys():
-            if Path(key) in roots or roots.intersection(Path(key).parents):
-                planned.add(key)
-        for key, previous in source_index.resources.items():
-            # A directory can still be copied after a watched child disappears.
-            # Reuse requires both the input and its copy policy to stay in effect.
-            if previous.always_copy and (key not in copies.watched or key not in planned):
-                source_index.set_resource(key, previous._replace(always_copy=False, pending=True))
-    with copies.batch(source_index, planned, always_copy=True) as copy:
-        for path in config().also_copy:
-            print("     also copying", path)
-            path = Path(path)
-            destination = mutants_dir / path
-            if not path.exists():
-                if not os.path.lexists(path):
-                    _remove_copy_of_missing_path(destination)
-                continue
-            if path.is_file():
-                destination.parent.mkdir(exist_ok=True, parents=True)
-                copy(path, destination)
-            else:
-                shutil.copytree(path, destination, copy_function=copy, dirs_exist_ok=True)
-                remove_files_missing_from_source(path, destination)
+    for path in config().also_copy:
+        print("     also copying", path)
+        path = Path(path)
+        destination = mutants_dir / path
+        if not path.exists():
+            if not os.path.lexists(path):
+                _remove_copy_of_missing_path(destination)
+            continue
+        if path.is_file():
+            destination.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy2(path, destination)
+        else:
+            shutil.copytree(path, destination, copy_function=_copy_file, dirs_exist_ok=True)
+            remove_files_missing_from_source(path, destination)
 
     for copied_test_file in mutants_dir.glob("test*.py"):
         if not os.path.lexists(copied_test_file.name):
