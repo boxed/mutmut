@@ -1,5 +1,5 @@
 """collect_or_load_stats end to end: an edited test file between two runs (#635), and a
-reporting command that loads the cache without generating mutants."""
+legacy reporting command that loads the cache without generating mutants."""
 
 from pathlib import Path
 from unittest.mock import Mock
@@ -77,7 +77,7 @@ def _incremental_run() -> Mock:
 
 
 def _reporting_run() -> Mock:
-    """Load the cache the way `print-time-estimates` does: no mutant generation, so no hashes."""
+    """Load the cache the way `print-time-estimates` used to: no mutant generation, so no hashes."""
     reset_state()
     runner = Mock(spec=MutantRunner)
     runner.list_all_tests.return_value = ListAllTestsResult(ids={TEST_FOO, TEST_BAR})

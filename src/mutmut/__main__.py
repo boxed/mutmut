@@ -1521,14 +1521,19 @@ def estimated_worst_case_time(mutation_data: SourceFileMutationData, mutant_name
 @cli.command()
 @click.argument("mutant_names", required=False, nargs=-1)
 def print_time_estimates(mutant_names: tuple[str, ...]) -> None:
+    """Estimate from saved test statistics. Run mutmut prepare if they are missing or out of date."""
     assert isinstance(mutant_names, (tuple, list)), mutant_names
 
-    runner = get_mutant_runner()
-
-    collect_or_load_stats(runner)
+    if not load_stats():
+        raise click.ClickException("No saved test statistics. Run mutmut prepare or mutmut run first.")
 
     mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=mutant_names)
 
+    saved = state().old_function_hashes
+    for data, key, _ in mutants:
+        function = mangled_name_from_mutant_name(key)
+        if saved.get(function) != data.hash_by_function_name.get(function.rpartition(".")[2]):
+            raise click.ClickException("Saved statistics do not match these mutants. Run mutmut prepare first.")
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
     times_and_keys = [(estimated_worst_case_time(m, mutant_name), mutant_name) for m, mutant_name, result in mutants]
