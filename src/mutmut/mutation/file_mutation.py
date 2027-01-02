@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -1058,16 +1059,25 @@ def read_line(path: Path, line_number: int) -> str:
         return next(islice(file, line_number - 1, None), "")
 
 
+LINE_NUMBER_IN_MESSAGE = re.compile(r"\bline \d+\b")
+
+
 def _places_in_function(error: TypeCheckingError, location: MutatedMethodLocation) -> set[tuple[str, int, str]]:
     """Where a type error is in a generated function, in a form that is the same for all copies of that function.
 
     A mutant has the lines of the unmutated copy, except that a mutation can add or remove
     lines. The lines above it are then the same counted from the start, and those below it
     counted from the end.
+
+    A message can name the copy it is in: pyrefly calls a class defined in the function
+    ``x_f__mutmut_1.Local``, and mypy says ``already defined on line 12``. Messages are
+    compared without the name of the copy and without such lines.
     """
+    description = error.error_description.replace(location.function_name, "")
+    description = LINE_NUMBER_IN_MESSAGE.sub("line N", description)
     return {
-        ("from start", error.line_number - location.line_number_start, error.error_description),
-        ("from end", location.line_number_end - error.line_number, error.error_description),
+        ("from start", error.line_number - location.line_number_start, description),
+        ("from end", location.line_number_end - error.line_number, description),
     }
 
 
