@@ -1085,6 +1085,12 @@ def _report_watched_file_changes() -> bool:
     if policy == "rerun":
         print(f"    {len(listed)} dependency file(s) changed; rerunning all mutants: {', '.join(listed)}")
         return True
+    if policy == "confirm":
+        # Reset the results as ``rerun`` does, but keep the stats. A kill on those
+        # stats is real; a mutant that is not killed is tested again after the
+        # stats are collected again. See #755.
+        print(f"    {len(listed)} dependency file(s) changed; testing on the kept stats: {', '.join(listed)}")
+        return True
     # default: warn but keep the cache
     print(f"    Warning: {len(listed)} dependency file(s) changed since the last full run: {', '.join(listed)}")
     print("    These cannot be tracked for behavioral changes.")
@@ -1121,7 +1127,9 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
 
     # Global groups change how *every* test runs / which tests map to a function, so no
     # subset of results is safe to keep -> full reset and full stats recollection.
-    if changed_groups & {"test_execution", "test_selection"} or dependency_rerun:
+    if changed_groups & {"test_execution", "test_selection"} or (
+        dependency_rerun and config().on_dependency_change != "confirm"
+    ):
         _reset_mutant_results(lambda key, exit_code: True)
         # With on_dependency_change = "rerun", mutmut has already said that it re-tests all mutants.
         if not dependency_rerun:
@@ -1132,6 +1140,13 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
         state().lines_by_function_and_test.clear()
         state().line_source_hash_by_function.clear()
         return True
+
+    # ``confirm`` resets the results too, then tests on the kept stats. The stats
+    # are collected again only if a mutant of this run is not killed or caught by the type checker.
+    if dependency_rerun and config().on_dependency_change == "confirm":
+        _reset_mutant_results(lambda key, exit_code: True)
+        state().confirming_dependency_change = True
+        return False
 
     reset = 0
 
@@ -1807,6 +1822,122 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
 
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
+    confirm_dependency_change = state().confirming_dependency_change
+    state().confirming_dependency_change = False
+
+    start = datetime.now()
+    count_tried, interrupted = _run_mutants(
+        mutants,
+        mutant_names,
+        runner,
+        max_children,
+        source_file_mutation_data_by_path,
+        mutants_caught_by_type_checker,
+        collection_seconds,
+    )
+
+    # ``on_dependency_change = "confirm"`` tested on the kept stats. A kill (or type-check
+    # rejection) there is real, so the stats are collected again only when a mutant of this
+    # run has another verdict. Stats are collected in a fresh process so helpers that cached
+    # values during the first pass cannot hide calls in ``fork`` mode.
+    if not interrupted and confirm_dependency_change:
+        unconfirmed_stats: list[tuple[SourceFileMutationData, str, int | None]] = [
+            (mutation_data, mutant_name, None)
+            for mutation_data, mutant_name, _ in mutants
+            if status_by_exit_code[mutation_data.exit_code_by_key[mutant_name.replace("__init__.", "")]]
+            not in ("killed", "caught by type check")
+        ]
+        if unconfirmed_stats:
+            print(
+                f"    {len(unconfirmed_stats)} mutant(s) were not killed on the kept stats; collecting the stats again"
+            )
+            _recollect_stats_in_new_process(max_children)
+            state().duration_by_test.clear()
+            state().tests_by_mangled_function_name.clear()
+            state().function_dependencies.clear()
+            state().lines_by_function_and_test.clear()
+            state().line_source_hash_by_function.clear()
+            load_stats()
+            retested_runner = get_mutant_runner(max_children)
+            retested, interrupted = _run_mutants(
+                unconfirmed_stats,
+                mutant_names,
+                retested_runner,
+                max_children,
+                source_file_mutation_data_by_path,
+                mutants_caught_by_type_checker,
+                _update_import_time_functions(),
+            )
+            count_tried += retested
+        else:
+            _refresh_change_detection_baseline()
+            _refresh_test_file_baseline(full_run=True)
+            save_stats()
+
+    # The results of the mutants of this run, including those kept from an earlier run
+    exit_code_by_key = {mutant_name: m.exit_code_by_key[mutant_name] for m, mutant_name, result in mutants}
+
+    print_stats(source_file_mutation_data_by_path, force_output=True)
+    print()
+    # On Windows, Python before 3.13 reads a clock that moves in steps of 1 to 16 ms, so a run with
+    # nothing left to test can take no measurable time. ``confirm`` can add mutants after the first
+    # timing, so the rate counts those too.
+    elapsed_seconds = (datetime.now() - start).total_seconds()
+    mutations_per_second = count_tried / elapsed_seconds if elapsed_seconds else 0.0
+    print(f"{mutations_per_second:.2f} mutations/second")
+
+    if mutant_names:
+        print()
+        print("Mutant results")
+        print("--------------")
+        # If the user gave a specific list of mutants, print result for these specifically
+        for mutant_name, exit_code in sorted(exit_code_by_key.items()):
+            print(emoji_by_status.get(status_by_exit_code[exit_code], "?"), mutant_name)
+
+        print()
+
+    return run_exit_code(exit_code_by_key.values(), interrupted=interrupted)
+
+
+def _collect_fresh_stats_and_save(max_children: int) -> None:
+    """Collect a full stats cache and refresh change-detection baselines in the current process."""
+    load_stats()
+    state().current_function_hashes = dict(state().old_function_hashes)
+    state().duration_by_test.clear()
+    state().tests_by_mangled_function_name.clear()
+    state().function_dependencies.clear()
+    state().lines_by_function_and_test.clear()
+    state().line_source_hash_by_function.clear()
+    _refresh_change_detection_baseline()
+    runner = get_mutant_runner(max_children)
+    run_stats_collection(runner)
+    _refresh_test_file_baseline(full_run=True)
+    save_stats()
+
+
+def _recollect_stats_in_new_process(max_children: int) -> None:
+    """Run fresh stats collection in a new Python process so cached test helpers cannot hide calls."""
+    save_stats()
+    script = (
+        "import sys; "
+        "from mutmut.__main__ import _collect_fresh_stats_and_save; "
+        "_collect_fresh_stats_and_save(int(sys.argv[1]))"
+    )
+    result = subprocess.run([sys.executable, "-c", script, str(max_children)], check=False)
+    if result.returncode != 0:
+        exit(result.returncode)
+
+
+def _run_mutants(
+    mutants: list[tuple[SourceFileMutationData, str, int | None]],
+    mutant_names: tuple[str, ...] | list[str],
+    runner: MutantRunner,
+    max_children: int,
+    source_file_mutation_data_by_path: dict[str, SourceFileMutationData],
+    mutants_caught_by_type_checker: dict[str, FailedTypeCheckMutant],
+    collection_seconds: float,
+) -> tuple[int, bool]:
+    """Run ``mutants`` through ``runner`` and return ``(count_tried, interrupted)``."""
     set_mutant_under_test("")
     clean_run_seconds = 0.0
     # The clean run and the forced fail test only gate the mutants tested below. When no
@@ -1890,7 +2021,6 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     ):
         import_time_suite_seconds = _seconds_of_suite_in_new_process(whole_suite_seconds + collection_seconds)
 
-    start = datetime.now()
     interrupted = False
     runner.startup()
     previous_handlers = _stop_on_termination_signals()
@@ -1983,29 +2113,7 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
 
-    elapsed_seconds = (datetime.now() - start).total_seconds()
-
-    print_stats(source_file_mutation_data_by_path, force_output=True)
-    print()
-    # On Windows, Python before 3.13 reads a clock that moves in steps of 1 to 16 ms, so a run with
-    # nothing left to test can take no measurable time.
-    mutations_per_second = count_tried / elapsed_seconds if elapsed_seconds else 0.0
-    print(f"{mutations_per_second:.2f} mutations/second")
-
-    # The results of the mutants of this run, including those kept from an earlier run
-    exit_code_by_key = {mutant_name: m.exit_code_by_key[mutant_name] for m, mutant_name, result in mutants}
-
-    if mutant_names:
-        print()
-        print("Mutant results")
-        print("--------------")
-        # If the user gave a specific list of mutants, print result for these specifically
-        for mutant_name, exit_code in sorted(exit_code_by_key.items()):
-            print(emoji_by_status.get(status_by_exit_code[exit_code], "?"), mutant_name)
-
-        print()
-
-    return run_exit_code(exit_code_by_key.values(), interrupted=interrupted)
+    return count_tried, interrupted
 
 
 def _any_mutant_to_test(

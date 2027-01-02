@@ -2796,6 +2796,30 @@ def test_watched_file_change_rerun_policy(tmp_path, monkeypatch):
     reset_state()
 
 
+def test_watched_file_change_confirm_resets_results_and_keeps_stats(tmp_path, monkeypatch, capsys):
+    """``confirm`` re-tests every mutant on the kept stats (#755)."""
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    state().duration_by_test["tests/test_m.py::test_g"] = 1.0
+    state().tests_by_mangled_function_name["pkg.m.x_f"] = {"tests/test_m.py::test_g"}
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(on_dependency_change="confirm"))
+    pathlib.Path("data.txt").write_text("on")
+    state().old_watched_file_hashes = {"data.txt": "deadbeef0000"}
+    _write_meta({"pkg.m.x_f__mutmut_1": 33, "pkg.m.x_h__mutmut_1": 1})
+
+    assert _report_watched_file_changes() is True
+    assert _apply_config_change_invalidation({}) is False
+    assert state().confirming_dependency_change is True
+
+    assert _load_results() == {"pkg.m.x_f__mutmut_1": None, "pkg.m.x_h__mutmut_1": None}
+    assert state().duration_by_test["tests/test_m.py::test_g"] == 1.0
+    assert state().tests_by_mangled_function_name["pkg.m.x_f"] == {"tests/test_m.py::test_g"}
+    out = capsys.readouterr().out
+    assert "testing on the kept stats: data.txt" in out
+    assert "Running stats" not in out
+    reset_state()
+
+
 def test_watched_file_absent_old_hashes_is_silent(tmp_path, monkeypatch, capsys):
     reset_state()
     monkeypatch.chdir(tmp_path)
