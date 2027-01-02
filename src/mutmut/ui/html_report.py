@@ -218,7 +218,7 @@ SUMMARY_COLUMNS = [
 ]
 
 
-def render_index(reports: list[FileReport]) -> str:
+def render_index(reports: list[FileReport], *, only_survivors: bool = False) -> str:
     total = Stat(**{f.name: sum(getattr(r.stat, f.name) for r in reports) for f in fields(Stat)})
 
     def cells(stat: Stat) -> str:
@@ -231,8 +231,11 @@ def render_index(reports: list[FileReport]) -> str:
         for r in reports
     )
     headers = "".join(f"<th>{header}</th>" for _, header in SUMMARY_COLUMNS)
+    scope = ""
+    if only_survivors:
+        scope = "<p>Only files with surviving mutants are included.</p>" if reports else "<p>No surviving mutants.</p>"
     body = (
-        "<h1>Mutation testing report</h1>\n"
+        f"<h1>Mutation testing report</h1>\n{scope}"
         f'<p class="muted">Mutation score: {format_score(mutation_score(total))}. '
         "This is the share of mutants that were killed or timed out, out of all that were not skipped, "
         "as in <code>mutmut badge</code>.</p>\n"
@@ -380,19 +383,24 @@ def render_file(report: FileReport, *, show_killed: bool, source_index: SourceIn
     return FileRenderer(report, show_killed=show_killed, source_index=source_index).render()
 
 
-def write_html_report(output_dir: Path, *, show_killed: bool, selected: Sequence[Path] = ()) -> list[FileReport]:
+def write_html_report(
+    output_dir: Path, *, show_killed: bool, selected: Sequence[Path] = (), only_survivors: bool = False
+) -> list[FileReport] | None:
     """Write `index.html` and one page per source file to `output_dir`.
 
     :param selected: Only report on these source files, and the source files in these directories.
         Nothing selected means every source file with results.
-    :return: The source files in the report. Nothing is written when there are none."""
+    :param only_survivors: Keep files with surviving mutants, including all their results in the totals.
+    :return: The files in the report, or None if there was no mutation data to report."""
     reports = collect_file_reports(selected)
     if not reports:
-        return reports
+        return None
+    if only_survivors:
+        reports = [report for report in reports if report.stat.survived]
 
     source_index = SourceIndex.load()
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "index.html").write_text(render_index(reports), encoding="utf-8")
+    (output_dir / "index.html").write_text(render_index(reports, only_survivors=only_survivors), encoding="utf-8")
     written = set()
     for report in reports:
         target = output_dir / page_path_for(report.path)
