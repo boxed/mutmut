@@ -20,6 +20,7 @@ from mutmut.utils.file_utils import _also_copy_python_targets
 from mutmut.utils.file_utils import copy_also_copy_files
 from mutmut.utils.file_utils import copy_src_dir
 from mutmut.utils.file_utils import partition_source_files
+from mutmut.utils.file_utils import walk_all_files
 from mutmut.utils.file_utils import walk_mutatable_files
 
 
@@ -243,6 +244,39 @@ def test_project_root_as_source_path_is_not_pruned(project):
     copy_src_dir()
 
     assert Path("mutants/mutmut-stats.json").exists()
+
+
+def test_project_root_as_source_path_does_not_copy_the_mutants_directory(project):
+    project.source_paths = [Path(".")]
+    Path("calc.py").write_text("x = 1\n")
+
+    copy_src_dir()
+    Path("mutants/calc.py.meta").write_text("{}")
+    copy_src_dir()
+
+    assert not Path("mutants/mutants").exists()
+    assert Path("mutants/calc.py").exists()
+    assert not any("mutants" in Path(root).parts for root, _ in walk_all_files())
+
+
+def test_project_root_as_also_copy_does_not_copy_the_mutants_directory(project):
+    project.also_copy = [Path(".")]
+    Path("calc.py").write_text("x = 1\n")
+
+    copy_also_copy_files()
+    copy_also_copy_files()
+
+    assert not Path("mutants/mutants").exists()
+    assert Path("mutants/calc.py").exists()
+
+
+def test_directory_named_like_the_mutants_directory_elsewhere_is_copied(project):
+    Path("src/mutants").mkdir(parents=True)
+    Path("src/mutants/zoo.py").write_text("x = 1\n")
+
+    copy_src_dir()
+
+    assert Path("mutants/src/mutants/zoo.py").exists()
 
 
 def make_dangling_symlink(path):
