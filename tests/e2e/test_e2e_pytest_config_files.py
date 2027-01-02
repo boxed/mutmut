@@ -47,3 +47,25 @@ def test_conftest_of_the_project_directory_is_used(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1/1  🎉 1" in result.stdout
+
+
+def test_conftest_is_loaded_once_when_the_pytest_config_is_above_the_project(tmp_path):
+    """pytest loads the conftest.py of the project directory then. With a copy, its option would be added twice."""
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "tests").mkdir()
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (project / "src" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (project / "conftest.py").write_text(
+        'def pytest_addoption(parser):\n    parser.addoption("--slow", action="store_true")\n'
+    )
+    (project / "tests" / "test_calc.py").write_text(
+        "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+    )
+    (project / "pyproject.toml").write_text('[tool.mutmut]\nsource_paths = ["src"]\n')
+
+    result = _mutmut_run(project)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1/1  🎉 1" in result.stdout
+    assert not (project / "mutants" / "conftest.py").exists()
