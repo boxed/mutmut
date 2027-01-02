@@ -28,6 +28,7 @@ from mutmut.__main__ import _refresh_change_detection_baseline
 from mutmut.__main__ import _refresh_test_file_baseline
 from mutmut.__main__ import _register_mutant_result
 from mutmut.__main__ import _report_watched_file_changes
+from mutmut.__main__ import _retest_unconfirmed_mutants
 from mutmut.__main__ import _reset_mutant_results
 from mutmut.__main__ import _reset_results_for_function_changes
 from mutmut.__main__ import _reset_results_for_test_changes
@@ -43,6 +44,8 @@ from mutmut.configuration import ProcessIsolation
 from mutmut.core import MutmutProgrammaticFailException
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.data import SourceFileMutationData
+from mutmut.workers.isolation import MutantResult
+from mutmut.workers.isolation import MutantRunner
 from mutmut.mutation.data import SourceSpan
 from mutmut.mutation.diff_apply import apply_mutant
 from mutmut.mutation.diff_apply import get_diff_for_mutant
@@ -2755,6 +2758,70 @@ def test_watched_file_change_rerun_policy(tmp_path, monkeypatch):
     state().old_watched_file_hashes = {"uv.lock": "deadbeef0000"}
 
     assert _report_watched_file_changes() is True
+    reset_state()
+
+
+def test_watched_file_change_confirm_resets_results_and_keeps_stats(tmp_path, monkeypatch, capsys):
+    """``confirm`` re-tests every mutant on the kept stats (#755)."""
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    state().duration_by_test["tests/test_m.py::test_g"] = 1.0
+    state().tests_by_mangled_function_name["pkg.m.x_f"] = {"tests/test_m.py::test_g"}
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(on_dependency_change="confirm"))
+    pathlib.Path("data.txt").write_text("on")
+    state().old_watched_file_hashes = {"data.txt": "deadbeef0000"}
+    _write_meta({"pkg.m.x_f__mutmut_1": 33, "pkg.m.x_h__mutmut_1": 1})
+
+    assert _report_watched_file_changes() is True
+    assert _apply_config_change_invalidation({}) is False
+
+    assert _load_results() == {"pkg.m.x_f__mutmut_1": None, "pkg.m.x_h__mutmut_1": None}
+    assert state().duration_by_test["tests/test_m.py::test_g"] == 1.0
+    assert state().tests_by_mangled_function_name["pkg.m.x_f"] == {"tests/test_m.py::test_g"}
+    out = capsys.readouterr().out
+    assert "testing on the kept stats: data.txt" in out
+    assert "Running stats" not in out
+    reset_state()
+
+
+def test_confirm_recollects_stats_only_for_mutants_that_were_not_killed(tmp_path, monkeypatch):
+    """The second pass of ``confirm`` tests only the mutants the kept stats did not kill (#755)."""
+    reset_state()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(on_dependency_change="confirm"))
+    pathlib.Path("mutants/src").mkdir(parents=True)
+    killed = SourceFileMutationData(path=pathlib.Path("src/killed.py"))
+    missed = SourceFileMutationData(path=pathlib.Path("src/missed.py"))
+    state().duration_by_test["tests/test_m.py::test_h"] = 0.2
+
+    def tests_for(mutant_name, path, span):
+        if mutant_name == "pkg.m.x_h__mutmut_1":
+            return {"tests/test_m.py::test_h"}
+        return set()
+
+    monkeypatch.setattr(mutmut.__main__, "get_tests_for_mutant", tests_for)
+    runner = Mock(spec=MutantRunner)
+    runner.run_clean_tests.return_value = 0
+    runner.has_capacity.return_value = True
+    runner.pending_count.side_effect = [1, 0]
+    runner.wait_for_result.return_value = MutantResult("pkg.m.x_h__mutmut_1", 1, 0.1)
+
+    tested, stopped = _retest_unconfirmed_mutants(
+        [(killed, "pkg.m.x_f__mutmut_1"), (missed, "pkg.m.x_h__mutmut_1")],
+        runner,
+        2,
+        {},
+        {},
+    )
+
+    assert tested == 1
+    assert stopped is False
+    assert killed.exit_code_by_key["pkg.m.x_f__mutmut_1"] == 33
+    submitted = runner.submit.call_args.args
+    assert submitted[0] == "pkg.m.x_h__mutmut_1"
+    assert submitted[1] == ["tests/test_m.py::test_h"]
+    runner.startup.assert_called_once()
+    runner.shutdown.assert_called_once()
     reset_state()
 
 

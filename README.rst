@@ -960,7 +960,10 @@ and editor metadata, ...). Exclude additional noisy files with
 When a watched file changes, `on_dependency_change` controls what happens:
 
 - `warn` (default): list the changed files and keep the cache.
-- `rerun`: re-test all mutants.
+- `rerun`: re-test all mutants, after collecting the stats again.
+- `confirm`: re-test all mutants on the kept stats. A mutant that is not killed
+  is tested again after the stats are collected again; a run that kills every
+  mutant it tests does not collect the stats again.
 - `ignore`: do nothing.
 
 .. code-block:: toml
