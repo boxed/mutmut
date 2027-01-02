@@ -56,19 +56,21 @@ def compute_function_hashes(
     *,
     first_lines: dict[int, str] | None = None,
 ) -> dict[str, str]:
-    """class-qualified mangled key (x_foo / xǁClassǁmethod) -> 12-char sha256 of the func AST."""
+    """class-qualified mangled key (x_foo / xǁClassǁmethod) -> 12-char sha256 of the func AST.
+
+    A key with several definitions, such as a property with its setter, gets one hash of all of them."""
     try:
         tree = ast.parse(source_code)
     except SyntaxError:
         return {}
-    hashes: dict[str, str] = {}
+    definitions: dict[str, list[str]] = {}
 
     def _visit(stmts: list[ast.stmt], class_name: str = "") -> None:
         for node in stmts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 key = mangle_function_name(name=node.name, class_name=class_name or None)
                 if accept is None or accept(key):
-                    hashes[key] = hashlib.sha256(ast.dump(node, annotate_fields=False).encode()).hexdigest()[:12]
+                    definitions.setdefault(key, []).append(ast.dump(node, annotate_fields=False))
                     if first_lines is not None:
                         first = node.decorator_list[0] if node.decorator_list else node
                         first_lines[first.lineno] = key
@@ -76,7 +78,7 @@ def compute_function_hashes(
                 _visit(node.body, node.name if not class_name else f"{class_name}.{node.name}")
 
     _visit(tree.body)
-    return hashes
+    return {key: hashlib.sha256("\n".join(dumps).encode()).hexdigest()[:12] for key, dumps in definitions.items()}
 
 
 def _compute_mutated_function_hashes(
