@@ -297,6 +297,9 @@ def copy_src_dir(*, copy_python_files_again: bool = False, copies: ResourceCopie
     for path in config().source_paths:
         if isdir(path):
             remove_files_missing_from_source(path, mutants_dir / path)
+        elif not os.path.lexists(path) and isfile(mutants_dir / path):
+            for suffix in ("", ".meta", ".spans"):
+                _remove_copy_of_missing_path(mutants_dir / f"{path}{suffix}")
 
     return reusable
 
@@ -412,6 +415,8 @@ def copy_also_copy_files(reusable: set[Path] | None = None, *, copies: ResourceC
             path = Path(path)
             destination = mutants_dir / path
             if not path.exists():
+                if not os.path.lexists(path):
+                    _remove_copy_of_missing_path(destination)
                 continue
             if path.is_file():
                 destination.parent.mkdir(exist_ok=True, parents=True)
@@ -419,6 +424,20 @@ def copy_also_copy_files(reusable: set[Path] | None = None, *, copies: ResourceC
             else:
                 shutil.copytree(path, destination, copy_function=copy, dirs_exist_ok=True)
                 remove_files_missing_from_source(path, destination)
+
+    for copied_test_file in mutants_dir.glob("test*.py"):
+        if not os.path.lexists(copied_test_file.name):
+            _remove_copy_of_missing_path(copied_test_file)
+
+
+def _remove_copy_of_missing_path(destination: Path) -> None:
+    """Remove the copy of a file or directory that is gone from the project, if the copy is in the mutants directory."""
+    if get_mutants_dir().resolve() not in destination.resolve().parents:
+        return
+    if destination.is_dir() and not destination.is_symlink():
+        shutil.rmtree(destination)
+    elif os.path.lexists(destination):
+        destination.unlink()
 
 
 def remove_files_missing_from_source(source: Path, destination: Path) -> None:

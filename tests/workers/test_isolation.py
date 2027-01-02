@@ -453,6 +453,84 @@ def test_processes_started_by_a_mutant_end_with_it(isolation, tmp_path, monkeypa
             pass
 
 
+class _Passes:
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
+        return 0
+
+
+class _NeverEnds:
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
+        while True:
+            pass
+
+
+def _exit_code_under_a_hard_cpu_limit(isolation: str, test_runner_class: type, hard_limit: int) -> int:
+    """The exit code of a worker whose own CPU limit is above `hard_limit`.
+
+    A hard limit cannot be raised again, so a child of the test process takes it and reports through a pipe."""
+    import resource
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        exit_code = 98
+        try:
+            resource.setrlimit(resource.RLIMIT_CPU, (hard_limit, hard_limit))
+            limited_process = os.getpid()
+            if isolation == "fork":
+                runner = ForkRunner(max_workers=1, test_runner=test_runner_class())
+            else:
+                runner = ForkServerRunner(max_workers=1, test_runner_class=test_runner_class, test_runner_args={})
+            try:
+                runner.startup()
+                runner.submit("mod.x_foo__mutmut_1", ["test_x"], cpu_time_limit=hard_limit + 100, estimated_time=0.0)
+            finally:
+                if os.getpid() != limited_process:
+                    os._exit(1)  # a worker that failed before its tests must not go on as this test
+            runner.signal_work_complete()
+            exit_code = runner.wait_for_result().exit_code
+            runner.shutdown()
+        finally:
+            os.write(write_fd, str(exit_code).encode())
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(pid, 0)
+    reported = os.read(read_fd, 100)
+    os.close(read_fd)
+    return int(reported)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+@pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+def test_worker_runs_the_tests_under_a_hard_cpu_limit_below_its_own(isolation, tmp_path, monkeypatch):
+    """`ulimit -t` sets such a limit. The worker could not raise it and ended before its tests, as if killed."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_x": 0.0})
+
+    assert _exit_code_under_a_hard_cpu_limit(isolation, _Passes, hard_limit=3600) == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking not supported on Windows")
+@pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+def test_worker_that_uses_up_a_hard_cpu_limit_below_its_own_times_out(isolation, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_x": 0.0})
+
+    exit_code = _exit_code_under_a_hard_cpu_limit(isolation, _NeverEnds, hard_limit=2)
+
+    assert status_by_exit_code[exit_code] == "timeout"
+
+
 class _SlowTests:
     def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
         time.sleep(0.5)

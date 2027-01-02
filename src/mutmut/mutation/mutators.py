@@ -3,6 +3,7 @@
 import cmath
 import math
 import re
+import unicodedata
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Sequence
@@ -121,11 +122,16 @@ def operator_dict_arguments(node: cst.Call) -> Iterable[cst.Call]:
     if not m.matches(node.func, m.Name(value="dict")):
         return
 
+    # Python normalizes keyword identifiers before checking for duplicates.
+    keywords = {unicodedata.normalize("NFKC", arg.keyword.value) for arg in node.args if arg.keyword}
     for i, arg in enumerate(node.args):
         if not arg.keyword:
             return
         keyword = arg.keyword
-        mutated_keyword = keyword.with_changes(value=keyword.value + "XX")
+        mutated_name = keyword.value + "XX"
+        if unicodedata.normalize("NFKC", mutated_name) in keywords:
+            continue
+        mutated_keyword = keyword.with_changes(value=mutated_name)
         mutated_args = [
             *node.args[:i],
             node.args[i].with_changes(keyword=mutated_keyword),

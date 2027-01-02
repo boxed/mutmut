@@ -69,6 +69,74 @@ def test_deleted_test_directory_is_removed_from_mutants(project):
     assert Path("mutants/tests/test_a.py").exists()
 
 
+def test_deleted_also_copy_directory_is_removed_from_mutants(project):
+    copy_also_copy_files()
+    assert Path("mutants/tests/test_a.py").exists()
+
+    shutil.rmtree("tests")
+    Path("test").mkdir()
+    Path("test/test_a.py").write_text("def test_a(): pass\n")
+    project.also_copy = [Path("tests/"), Path("test/")]
+    copy_also_copy_files()
+
+    assert not Path("mutants/tests").exists()
+    assert Path("mutants/test/test_a.py").exists()
+
+
+def test_deleted_also_copy_file_is_removed_from_mutants(project):
+    project.also_copy = [Path("conftest.py")]
+    Path("conftest.py").write_text("")
+    copy_also_copy_files()
+    assert Path("mutants/conftest.py").exists()
+
+    Path("conftest.py").unlink()
+    copy_also_copy_files()
+
+    assert not Path("mutants/conftest.py").exists()
+
+
+def test_deleted_test_file_of_the_project_directory_is_removed_from_mutants(project):
+    Path("test_calc.py").write_text("def test_add(): pass\n")
+    Path("test_other.py").write_text("def test_other(): pass\n")
+    project.also_copy = [Path("test_calc.py"), Path("test_other.py")]
+    copy_also_copy_files()
+    Path("mutants/mutmut-stats.json").write_text("{}")
+
+    Path("test_calc.py").unlink()
+    project.also_copy = [Path("test_other.py")]  # what `test*.py` of the default list now expands to
+    copy_also_copy_files()
+
+    assert sorted(p.name for p in Path("mutants").iterdir()) == ["mutmut-stats.json", "test_other.py"]
+
+
+def test_missing_also_copy_path_outside_mutants_dir_removes_nothing(project):
+    kept = Path("shared/own.py")
+    kept.parent.mkdir()
+    kept.write_text("y = 2\n")
+    project.also_copy = [Path("../shared")]  # missing, and its place in the mutants directory is ./shared
+
+    copy_also_copy_files()
+
+    assert kept.read_text() == "y = 2\n"
+
+
+def test_deleted_single_file_source_path_is_removed_from_mutants(project):
+    project.source_paths = [Path("calc.py"), Path("other.py")]
+    Path("calc.py").write_text("x = 1\n")
+    Path("other.py").write_text("y = 2\n")
+    copy_src_dir()
+    for name in ["calc.py.meta", "other.py.meta", "other.py.spans"]:
+        Path("mutants", name).write_text("{}")
+
+    Path("other.py").unlink()
+    copy_src_dir()
+
+    assert sorted(p.name for p in Path("mutants").iterdir() if p.name != "mutmut-sources.json") == [
+        "calc.py",
+        "calc.py.meta",
+    ]
+
+
 def test_pycache_of_existing_directory_is_kept(project):
     copy_also_copy_files()
     cached = Path("mutants/tests/__pycache__/test_a.cpython-313-pytest-9.0.0.pyc")

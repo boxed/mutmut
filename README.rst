@@ -96,9 +96,10 @@ source code control and committed before you apply a mutant!
 To read the results in a browser, or share them with someone who doesn't run
 mutmut, `mutmut export-html` writes a static report to `html/` (change it with
 `--output`), with one page per source file. Pass files or directories, like
-`mutmut export-html src/my_lib/`, to report on only those. Each page shows the
-source with the lines that have mutants highlighted, and the diff of each
-mutant under the line it changes. Like `browse`, it hides killed mutants unless
+`mutmut export-html src/my_lib/`, to report on only those. Use `--only-survivors`
+to include only files with surviving mutants. The summary counts all mutants
+in those files. Each page highlights lines with mutants and shows the diff of
+each mutant under the line it changes. Like `browse`, it hides killed mutants unless
 you pass `--show-killed`, and lists shadowed mutants inside the mutant that
 shadows them. The report only reads the results of the last `mutmut run`; use
 `browse` to retest. You may want to add `html/` to your `.gitignore`.
@@ -267,8 +268,9 @@ anything, like a mutant in a function that no test calls.
 changed since the stats run, its mutants get every test that calls it until the
 stats are collected again. A change elsewhere, say in a helper that decides
 which branch a test takes, is not noticed, just as with the tests per function:
-delete ``mutants/mutmut-stats.json`` to collect the stats again. Mutants in
-default argument values always get every test that calls the function. On
+delete ``mutants/mutmut-stats.json`` to collect the stats again.
+Mutmut then tests every mutant again: the file also holds what the results were made with, so without it mutmut cannot tell which of them are still right.
+Mutants in default argument values always get every test that calls the function. On
 older Pythons, mutants get every test that calls their function.
 
 

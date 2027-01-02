@@ -1,5 +1,7 @@
+import ast
 import codecs
 import dataclasses
+import hashlib
 import os
 import pathlib
 import shutil
@@ -459,6 +461,16 @@ def concat():
     mutants = mutants_for_source(source)
 
     assert sorted(mutants) == []
+
+
+@pytest.mark.parametrize("other_key", ["aXX", "ａXX"])
+def test_dict_keyword_mutation_does_not_duplicate_a_keyword(other_key):
+    source = f"def foo():\n    return dict(a=1, {other_key}=2)\n"
+    mutants = mutants_for_source(source)
+
+    for mutant in mutants:
+        compile(mutant, "<mutant>", "exec")
+    assert source.replace(f"{other_key}=2", f"{other_key}XX=2") in mutants
 
 
 def test_match_case_does_not_flip_unary_sign():
@@ -2181,6 +2193,42 @@ def test_compute_function_hashes_changes_on_body_change():
     source1 = "def foo():\n    return 1\n"
     source2 = "def foo():\n    return 2\n"
     assert compute_function_hashes(source1)["x_foo"] != compute_function_hashes(source2)["x_foo"]
+
+
+PROPERTY_WITH_SETTER = """
+class Account:
+    @property
+    def balance(self):
+        return self._balance + 1
+
+    @balance.setter
+    def balance(self, value):
+        self._balance = value
+""".strip()
+
+
+@pytest.mark.parametrize("old, new", [("self._balance + 1", "self._balance + 2"), ("= value", "= -value")])
+def test_compute_function_hashes_changes_when_the_getter_or_the_setter_of_a_property_changes(old, new):
+    changed = PROPERTY_WITH_SETTER.replace(old, new)
+
+    assert compute_function_hashes(PROPERTY_WITH_SETTER) != compute_function_hashes(changed)
+
+
+def test_hash_of_a_mutated_property_with_a_setter_changes_with_its_getter():
+    changed = PROPERTY_WITH_SETTER.replace("self._balance + 1", "self._balance + 2")
+
+    hashes = mutate_file_contents("test.py", PROPERTY_WITH_SETTER).hash_by_function_name
+    changed_hashes = mutate_file_contents("test.py", changed).hash_by_function_name
+
+    assert set(hashes) == set(changed_hashes) == {"xǁAccountǁbalance"}
+    assert hashes != changed_hashes
+
+
+def test_compute_function_hashes_of_a_function_with_one_definition_is_the_hash_of_its_ast():
+    source = "def foo():\n    return 1\n"
+    dump = ast.dump(ast.parse(source).body[0], annotate_fields=False)
+
+    assert compute_function_hashes(source) == {"x_foo": hashlib.sha256(dump.encode()).hexdigest()[:12]}
 
 
 def test_compute_function_hashes_insensitive_to_comments():

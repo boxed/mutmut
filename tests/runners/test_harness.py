@@ -279,3 +279,53 @@ class TestStatsRunUnderXdist:
         collector.pytest_runtest_logreport(SimpleNamespace(when="call", nodeid=nodeid, duration=4.0))
 
         assert state().duration_by_test[nodeid] == 0.25
+
+
+class TestRepeatedCollection:
+    @staticmethod
+    def _collect_twice(patch_config, tmp_path, monkeypatch, filename, test_source):
+        (tmp_path / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = "function"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / filename).write_text(test_source, encoding="utf-8")
+        patch_config("pytest_add_cli_args", [])
+        patch_config("pytest_add_cli_args_test_selection", [])
+        patch_config("pytest_add_cli_args_clean_run", [])
+        patch_config("pytest_add_cli_args_stats_run", [])
+
+        nodeids = []
+
+        class Collector:
+            def pytest_collection_modifyitems(self, items):
+                nodeids.append([item.nodeid for item in items])
+
+        monkeypatch.chdir(tmp_path)
+        runner = PytestRunner()
+        for _ in range(2):
+            assert runner.execute_pytest(["--collect-only", "-q", filename], plugins=[Collector()]) == 0
+        return nodeids
+
+    def test_parametrized_ids_are_the_same_when_pytest_collects_twice(self, patch_config, tmp_path, monkeypatch):
+        nodeids = self._collect_twice(
+            patch_config,
+            tmp_path,
+            monkeypatch,
+            "test_unicode_ids.py",
+            "import pytest\n@pytest.mark.parametrize('label', ['café'], ids=str)\ndef test_label(label): pass\n",
+        )
+
+        assert nodeids == [["test_unicode_ids.py::test_label[caf\\xe9]"]] * 2
+
+    def test_ids_from_an_iterator_are_kept_when_pytest_collects_twice(self, patch_config, tmp_path, monkeypatch):
+        nodeids = self._collect_twice(
+            patch_config,
+            tmp_path,
+            monkeypatch,
+            "test_iterator_ids.py",
+            "import pytest\n"
+            "@pytest.mark.parametrize('value', [10, 20], ids=(name for name in ['a', 'b']))\n"
+            "def test_value(value): pass\n",
+        )
+
+        assert nodeids == [["test_iterator_ids.py::test_value[a]", "test_iterator_ids.py::test_value[b]"]] * 2

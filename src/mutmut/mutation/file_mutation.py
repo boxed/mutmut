@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -56,19 +57,21 @@ def compute_function_hashes(
     *,
     first_lines: dict[int, str] | None = None,
 ) -> dict[str, str]:
-    """class-qualified mangled key (x_foo / xǁClassǁmethod) -> 12-char sha256 of the func AST."""
+    """class-qualified mangled key (x_foo / xǁClassǁmethod) -> 12-char sha256 of the func AST.
+
+    A key with several definitions, such as a property with its setter, gets one hash of all of them."""
     try:
         tree = ast.parse(source_code)
     except SyntaxError:
         return {}
-    hashes: dict[str, str] = {}
+    definitions: dict[str, list[str]] = {}
 
     def _visit(stmts: list[ast.stmt], class_name: str = "") -> None:
         for node in stmts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 key = mangle_function_name(name=node.name, class_name=class_name or None)
                 if accept is None or accept(key):
-                    hashes[key] = hashlib.sha256(ast.dump(node, annotate_fields=False).encode()).hexdigest()[:12]
+                    definitions.setdefault(key, []).append(ast.dump(node, annotate_fields=False))
                     if first_lines is not None:
                         first = node.decorator_list[0] if node.decorator_list else node
                         first_lines[first.lineno] = key
@@ -76,7 +79,7 @@ def compute_function_hashes(
                 _visit(node.body, node.name if not class_name else f"{class_name}.{node.name}")
 
     _visit(tree.body)
-    return hashes
+    return {key: hashlib.sha256("\n".join(dumps).encode()).hexdigest()[:12] for key, dumps in definitions.items()}
 
 
 def _compute_mutated_function_hashes(
@@ -1056,16 +1059,25 @@ def read_line(path: Path, line_number: int) -> str:
         return next(islice(file, line_number - 1, None), "")
 
 
+LINE_NUMBER_IN_MESSAGE = re.compile(r"\bline \d+\b")
+
+
 def _places_in_function(error: TypeCheckingError, location: MutatedMethodLocation) -> set[tuple[str, int, str]]:
     """Where a type error is in a generated function, in a form that is the same for all copies of that function.
 
     A mutant has the lines of the unmutated copy, except that a mutation can add or remove
     lines. The lines above it are then the same counted from the start, and those below it
     counted from the end.
+
+    A message can name the copy it is in: pyrefly calls a class defined in the function
+    ``x_f__mutmut_1.Local``, and mypy says ``already defined on line 12``. Messages are
+    compared without the name of the copy and without such lines.
     """
+    description = error.error_description.replace(location.function_name, "")
+    description = LINE_NUMBER_IN_MESSAGE.sub("line N", description)
     return {
-        ("from start", error.line_number - location.line_number_start, error.error_description),
-        ("from end", location.line_number_end - error.line_number, error.error_description),
+        ("from start", error.line_number - location.line_number_start, description),
+        ("from end", location.line_number_end - error.line_number, description),
     }
 
 
