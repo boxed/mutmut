@@ -1182,6 +1182,10 @@ def collect_or_load_stats(
     invalidate_stale_callers: bool = True,
 ) -> None:
     did_load = load_stats()
+    if not did_load:
+        reset = _reset_mutant_results(lambda key, exit_code: True)
+        if reset:
+            print(f"    Re-testing {reset} mutant(s) because the stats of the run that tested them are missing")
 
     # Only `run` generates mutants, so only `run` knows the hashes of the functions on
     # disk. For a command that just reads the cache the stored hashes are still the truth:
@@ -2166,15 +2170,19 @@ def results(all: bool) -> None:
     help="Directory to write the report to.",
 )
 @click.option("--show-killed", is_flag=True, default=False, help="Include mutants killed by tests and type checker.")
-def export_html(paths: tuple[Path, ...], output: Path, show_killed: bool) -> None:
+@click.option("--only-survivors", is_flag=True, help="Only include files with at least one surviving mutant.")
+def export_html(paths: tuple[Path, ...], output: Path, show_killed: bool, only_survivors: bool) -> None:
     """Write a static HTML report of the results of the last run, with one page per source file.
 
     PATHS are the source files, or directories of source files, to report on. The default is all of them."""
-    reports = write_html_report(output, show_killed=show_killed, selected=paths)
-    if not reports and paths:
+    reports = write_html_report(output, show_killed=show_killed, selected=paths, only_survivors=only_survivors)
+    if reports is None and paths:
         raise click.ClickException(f"No mutation results for {', '.join(str(p) for p in paths)}")
-    if not reports:
+    if reports is None:
         print('No previous mutation data found. Run "mutmut run" first.')
+        return
+    if not reports:
+        print(f"No surviving mutants. Saved empty HTML report to {output / 'index.html'}")
         return
     files = "file" if len(reports) == 1 else "files"
     print(f"Saved HTML report for {len(reports)} {files} to {output / 'index.html'}")

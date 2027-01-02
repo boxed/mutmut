@@ -366,6 +366,19 @@ class RunningWorker(NamedTuple):
     estimated_time: float
 
 
+def _limit_cpu_time(cpu_time_limit: int) -> None:
+    """Signal SIGXCPU to this process after the CPU limit, and SIGKILL one second later if it is still running.
+
+    A hard limit that is already set, such as that of ``ulimit -t``, cannot be raised, so both stay within it."""
+    soft = cpu_time_limit + int(process_time())
+    hard = soft + 1
+    inherited_hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
+    if inherited_hard != resource.RLIM_INFINITY and inherited_hard < hard:
+        hard = inherited_hard
+        soft = min(soft, max(hard - 1, 0))
+    resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))
+
+
 def _fastest_first(tests: list[str] | None) -> list[str]:
     """The test ids in the order a worker runs them.
 
@@ -722,8 +735,7 @@ class ForkServerRunner(MutantRunner):
 
                 sys.stdout = sys.stderr = open(os.devnull, "w")
 
-                limit = cpu_time_limit + int(process_time())
-                resource.setrlimit(resource.RLIMIT_CPU, (limit, limit + 1))
+                _limit_cpu_time(cpu_time_limit)
 
                 set_mutant_under_test(mutant_name)
                 try:
@@ -1012,10 +1024,7 @@ class ForkRunner(MutantRunner):
             # Run fast tests first.
             tests_sorted = _fastest_first(tests)
 
-            # Signal SIGXCPU after the CPU limit, and SIGKILL one second later if
-            # it is still running.
-            limit = cpu_time_limit + int(process_time())
-            resource.setrlimit(resource.RLIMIT_CPU, (limit, limit + 1))
+            _limit_cpu_time(cpu_time_limit)
 
             if not self.debug:
                 sys.stdout = sys.stderr = open(os.devnull, "w")

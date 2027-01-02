@@ -355,6 +355,93 @@ def test_filter_mutants_finds_the_place_below_a_mutation_that_removed_a_line(tmp
     assert _filter_with_errors(tmp_path, monkeypatch, {7: "bad", 15: "bad"}) == {}
 
 
+def test_filter_mutants_rejects_no_mutant_for_an_error_that_names_a_line_of_its_copy(tmp_path, monkeypatch):
+    """mypy names the line of the first definition, which is another line in every copy of the function."""
+    errors = {
+        7: 'Name "result" already defined on line 5',
+        10: 'Name "result" already defined on line 8',
+        13: 'Name "result" already defined on line 11',
+        15: 'Name "result" already defined on line 14',
+    }
+
+    assert _filter_with_errors(tmp_path, monkeypatch, errors) == {}
+
+
+def test_filter_mutants_rejects_no_mutant_for_an_error_that_names_its_copy(tmp_path, monkeypatch):
+    """pyrefly names a class that is defined in a function after the function, which is the copy here."""
+    errors = {
+        7: "`x_f__mutmut_orig.Local` is not assignable to `int`",
+        10: "`x_f__mutmut_1.Local` is not assignable to `int`",
+        13: "`x_f__mutmut_2.Local` is not assignable to `int`",
+        15: "`x_f__mutmut_3.Local` is not assignable to `int`",
+    }
+
+    assert _filter_with_errors(tmp_path, monkeypatch, errors) == {}
+
+
+def test_filter_mutants_rejects_the_mutant_with_an_error_of_its_own_next_to_errors_that_name_the_copy(
+    tmp_path, monkeypatch
+):
+    errors = {
+        7: 'Name "result" already defined on line 5',
+        10: 'Name "result" already defined on line 8',
+        11: "bad",
+        13: 'Name "result" already defined on line 11',
+        15: 'Name "result" already defined on line 14',
+    }
+
+    assert _filter_with_errors(tmp_path, monkeypatch, errors) == {"module.x_f__mutmut_2": "bad"}
+
+
+def _mutants_rejected_by_the_type_checker(tmp_path, monkeypatch, patch_config, source: str, command: list[str]):
+    mutated = mutate_file_contents("src/pkg/mod.py", source)
+    mutated_file = tmp_path / "mutants" / "src" / "pkg" / "mod.py"
+    mutated_file.parent.mkdir(parents=True)
+    mutated_file.write_text(mutated.code, encoding="utf-8")
+    (tmp_path / "mutants" / "pyproject.toml").write_text("[tool.pyrefly]\n")
+
+    monkeypatch.chdir(tmp_path)
+    MutantLineSpans(path="src/pkg/mod.py", span_by_function_name=dict(mutated.line_span_by_function_name)).save()
+    patch_config("type_check_command", command)
+
+    return set(filter_mutants_with_type_checker())
+
+
+def test_filter_mutants_with_mypy_when_the_source_defines_a_name_twice(tmp_path, monkeypatch, patch_config):
+    """mypy reports the second annotation in every copy. Only `result: int = None` is an error of a mutant."""
+    source = (
+        "def pick(flag: bool) -> int:\n"
+        "    if flag:\n"
+        "        result: int = 1\n"
+        "    else:\n"
+        "        result: int = 2\n"
+        "    return result + 1\n"
+    )
+
+    failed = _mutants_rejected_by_the_type_checker(tmp_path, monkeypatch, patch_config, source, MYPY_COMMAND)
+
+    assert failed == {"pkg.mod.x_pick__mutmut_1"}
+
+
+def test_filter_mutants_with_pyrefly_when_the_source_misuses_a_class_of_the_function(
+    tmp_path, monkeypatch, patch_config
+):
+    """pyrefly reports `size: int = Local()` in every copy. Only `size: int = None` is an error of a mutant."""
+    source = (
+        "def measure(value: int) -> int:\n"
+        "    class Local:\n"
+        "        pass\n"
+        "\n"
+        "    size: int = Local()\n"
+        "    return value + 1\n"
+    )
+    command = ["pyrefly", "check", "--output-format=json", "--use-ignore-files=false"]
+
+    failed = _mutants_rejected_by_the_type_checker(tmp_path, monkeypatch, patch_config, source, command)
+
+    assert failed == {"pkg.mod.x_measure__mutmut_1"}
+
+
 def test_filter_mutants_with_mypy_when_a_mutant_changes_how_other_methods_are_checked(
     tmp_path, monkeypatch, patch_config
 ):
