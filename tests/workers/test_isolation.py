@@ -1354,3 +1354,103 @@ class TestForkServerRunnerNeverRunsTestsInTheMainProcess:
         runner = self._runner()
         assert runner.test_runner_class is _RecordingTestRunner
         assert not any(isinstance(value, _RecordingTestRunner) for value in vars(runner).values())
+
+
+class _CheckingCoreLimitTestRunner:
+    def warm_up(self) -> None:
+        pass
+
+    def run_tests(self, *, mutant_name: str, tests: list[str]) -> int:
+        import resource
+        import subprocess
+
+        assert signal.getsignal(signal.SIGXCPU) is signal.SIG_DFL
+        core_soft, core_hard = resource.getrlimit(resource.RLIMIT_CORE)
+        assert core_soft == 1
+        assert core_hard == resource.RLIM_INFINITY or core_hard >= 1
+
+        inherited_soft = int(
+            subprocess.check_output(
+                [sys.executable, "-c", "import resource; print(resource.getrlimit(resource.RLIMIT_CORE)[0])"],
+                text=True,
+            ).strip()
+        )
+        assert inherited_soft == 1
+        return 0
+
+
+def _run_worker_in_fork(isolation: str, test_runner_class: type) -> int:
+    if isolation == "fork":
+        runner = ForkRunner(max_workers=1, test_runner=test_runner_class())
+    else:
+        runner = ForkServerRunner(max_workers=1, test_runner_class=test_runner_class, test_runner_args={})
+    runner.startup()
+    try:
+        runner.submit("mod.x_foo__mutmut_1", ["test_a"], cpu_time_limit=10, estimated_time=0.0)
+        return runner.wait_for_result(timeout=5.0).exit_code
+    finally:
+        runner.shutdown()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking and RLIMIT_CORE are not supported on Windows")
+@pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+def test_worker_sets_soft_core_limit_to_one_and_keeps_default_sigxcpu(isolation, tmp_path, monkeypatch):
+    import resource
+
+    if not hasattr(resource, "RLIMIT_CORE"):
+        pytest.skip("RLIMIT_CORE is not available")
+    _, core_hard = resource.getrlimit(resource.RLIMIT_CORE)
+    if core_hard != resource.RLIM_INFINITY and core_hard < 1:
+        pytest.skip("RLIMIT_CORE hard limit is below 1")
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_a": 0.0})
+    monkeypatch.setattr("mutmut.workers.isolation.set_mutant_under_test", lambda _name: None)
+
+    assert _run_worker_in_fork(isolation, _CheckingCoreLimitTestRunner) == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Forking and RLIMIT_CORE are not supported on Windows")
+@pytest.mark.parametrize("isolation", ["fork", "forkserver"])
+def test_worker_handles_zero_hard_core_limit(isolation, tmp_path, monkeypatch):
+    import resource
+
+    if not hasattr(resource, "RLIMIT_CORE"):
+        pytest.skip("RLIMIT_CORE is not available")
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    reset_config()
+    monkeypatch.setattr(state(), "duration_by_test", {"test_a": 0.0})
+    monkeypatch.setattr("mutmut.workers.isolation.set_mutant_under_test", lambda _name: None)
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        exit_code = 98
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            limited_process = os.getpid()
+            if isolation == "fork":
+                runner = ForkRunner(max_workers=1, test_runner=_Passes())
+            else:
+                runner = ForkServerRunner(max_workers=1, test_runner_class=_Passes, test_runner_args={})
+            try:
+                runner.startup()
+                runner.submit("mod.x_foo__mutmut_1", ["test_a"], cpu_time_limit=10, estimated_time=0.0)
+            finally:
+                if os.getpid() != limited_process:
+                    os._exit(1)
+            runner.signal_work_complete()
+            exit_code = runner.wait_for_result(timeout=5.0).exit_code
+            runner.shutdown()
+        finally:
+            os.write(write_fd, str(exit_code).encode())
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(pid, 0)
+    reported = os.read(read_fd, 100)
+    os.close(read_fd)
+    assert int(reported) == 0

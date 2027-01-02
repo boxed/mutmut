@@ -369,7 +369,10 @@ class RunningWorker(NamedTuple):
 def _limit_cpu_time(cpu_time_limit: int) -> None:
     """Signal SIGXCPU to this process after the CPU limit, and SIGKILL one second later if it is still running.
 
-    A hard limit that is already set, such as that of ``ulimit -t``, cannot be raised, so both stay within it."""
+    A hard limit that is already set, such as that of ``ulimit -t``, cannot be raised, so both stay within it.
+    Also lower soft ``RLIMIT_CORE`` to 1 (when the hard limit allows it) so timed-out mutants do not dump core
+    under a piped ``core_pattern`` such as ``systemd-coredump``, which ignores 0 per ``core(5)``. Keeping
+    ``SIGXCPU`` on ``SIG_DFL`` still terminates workers blocked in C code and lets subprocesses inherit it."""
     soft = cpu_time_limit + int(process_time())
     hard = soft + 1
     inherited_hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
@@ -377,6 +380,10 @@ def _limit_cpu_time(cpu_time_limit: int) -> None:
         hard = inherited_hard
         soft = min(soft, max(hard - 1, 0))
     resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))
+    if hasattr(resource, "RLIMIT_CORE"):
+        _, core_hard = resource.getrlimit(resource.RLIMIT_CORE)
+        if core_hard == resource.RLIM_INFINITY or core_hard >= 1:
+            resource.setrlimit(resource.RLIMIT_CORE, (1, core_hard))
 
 
 def _fastest_first(tests: list[str] | None) -> list[str]:
