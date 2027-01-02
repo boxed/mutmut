@@ -39,6 +39,9 @@ class MutmutState:
     import_time_functions: set[str] = field(default_factory=set)
     # Whether the stats run could not record which tests call functions that only_mutate excludes.
     copied_functions_not_tracked: bool = False
+    # With on_dependency_change = "confirm", whether a watched file changed and the first pass
+    # is testing on the kept stats.
+    confirming_dependency_change: bool = False
     _covered_lines: dict[str, set[int]] | None = None
     _excluded_lines: dict[str, set[int]] | None = None
 
