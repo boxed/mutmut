@@ -30,6 +30,18 @@ def change_cwd(path: Path | str) -> Iterator[None]:
         os.chdir(old_cwd)
 
 
+def _is_mutants_dir(path: Path | str) -> bool:
+    """The mutants directory is inside the project directory, which can be a source path or an `also_copy` entry."""
+    try:
+        return os.path.samefile(path, get_mutants_dir())
+    except OSError:
+        return False
+
+
+def _names_of_mutants_dir(directory: str, names: list[str]) -> list[str]:
+    return [name for name in names if _is_mutants_dir(os.path.join(directory, name))]
+
+
 def walk_all_files() -> Iterator[tuple[str, str]]:
     for path in config().source_paths:
         if not isdir(path):
@@ -37,6 +49,8 @@ def walk_all_files() -> Iterator[tuple[str, str]]:
                 yield "", str(path)
                 continue
         for root, dirs, files in walk(path):
+            for name in _names_of_mutants_dir(root, dirs):
+                dirs.remove(name)
             for filename in files:
                 yield root, filename
 
@@ -306,6 +320,8 @@ def _also_copy_python_targets(path: Path, destination: Path) -> list[str]:
             for entry in entries:
                 child_src = current_src / entry.name
                 child_dst = current_dst / entry.name
+                if _is_mutants_dir(child_src):
+                    continue
                 if entry.is_dir(follow_symlinks=True):
                     _collect(child_src, child_dst, next_ancestors)
                 elif entry.name.lower().endswith(".py"):
@@ -349,7 +365,9 @@ def copy_also_copy_files(reusable: set[Path] | None = None) -> None:
             destination.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy2(path, destination)
         else:
-            shutil.copytree(path, destination, copy_function=_copy_file, dirs_exist_ok=True)
+            shutil.copytree(
+                path, destination, copy_function=_copy_file, dirs_exist_ok=True, ignore=_names_of_mutants_dir
+            )
             remove_files_missing_from_source(path, destination)
 
     for copied_test_file in mutants_dir.glob("test*.py"):
