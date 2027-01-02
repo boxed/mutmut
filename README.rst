@@ -225,9 +225,7 @@ directories and files to `also_copy` in your `setup.cfg`:
         iommi/snapshots/
         conftest.py
 
-These are always copied when they exist: `tests/`, `test/`, `test*.py`, `setup.cfg`,
-`pyproject.toml`, `manage.py`, `pyrefly.toml`, and the lock files `uv.lock`, `poetry.lock`,
-`Pipfile.lock` and `pdm.lock`.
+These are always copied when they exist: `tests/`, `test/`, `test*.py`, `conftest.py`, `setup.cfg`, `pyproject.toml`, `pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `tox.ini`, `manage.py`, `pyrefly.toml`, and the lock files `uv.lock`, `poetry.lock`, `Pipfile.lock` and `pdm.lock`.
 
 
 Limit stack depth

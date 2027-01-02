@@ -471,6 +471,12 @@ disable_mutation_types = ["string.typo"]
         assert Path("test/") in config.also_copy
         assert Path("setup.cfg") in config.also_copy
         assert Path("pyproject.toml") in config.also_copy
+        assert Path("pytest.ini") in config.also_copy
+        assert Path(".pytest.ini") in config.also_copy
+        assert Path("pytest.toml") in config.also_copy
+        assert Path(".pytest.toml") in config.also_copy
+        assert Path("tox.ini") in config.also_copy
+        assert Path("conftest.py") in config.also_copy
         assert Path("uv.lock") in config.also_copy
         assert Path("poetry.lock") in config.also_copy
         assert Path("Pipfile.lock") in config.also_copy
