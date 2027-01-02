@@ -16,7 +16,10 @@ from mutmut.configuration import config
 from mutmut.configuration import get_mutants_dir
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.source_index import SourceIndex
+from mutmut.mutation.source_index import SourceVersion
 from mutmut.mutation.source_index import current_generation_fingerprint
+from mutmut.mutation.source_index import digest_of_file
+from mutmut.mutation.source_index import stat_of_source
 from mutmut.mutation.source_index import target_path_identity
 
 
@@ -110,6 +113,11 @@ def _copy_file(source: str | Path, destination: str | Path) -> None:
     # service in the project. Such a file cannot be copied, and reading one can block.
 
 
+def _resolves_into_mutants_dir(target_path: Path) -> bool:
+    """An absolute source path or one like "../shared" can point at the project's own files."""
+    return target_path.parent.resolve().is_relative_to(get_mutants_dir().resolve())
+
+
 def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: SourceIndex) -> bool:
     """Whether the copy of a source file in the mutants directory can stay as it is.
 
@@ -128,8 +136,9 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: Sour
     unmutated source rather than old mutated code (including when a coarse file system clock
     gives both the same timestamp).
 
-    For non-Python files, a copy is as old as its source and is copied again only when the source
-    is newer.
+    Refresh a data file when the source is newer or its contents changed since the last copy.
+    A test may have edited the copy, so compare the source with the index. Outside the mutants
+    directory, keep the existing timestamp check.
     """
     if not target_path.exists():
         return False
@@ -162,7 +171,9 @@ def _copy_is_up_to_date(source_path: Path, target_path: Path, source_index: Sour
         target_mtime = os.path.getmtime(target_path)
     except OSError:
         return False
-    return source_mtime <= target_mtime
+    return source_mtime <= target_mtime and (
+        not isfile(source_path) or source_index.is_unchanged(source_path) or not _resolves_into_mutants_dir(target_path)
+    )
 
 
 def _reset_meta_verdicts(path: Path | str) -> None:
@@ -230,8 +241,18 @@ def copy_src_dir(*, copy_python_files_again: bool = False) -> set[Path]:
             shutil.copytree(source_path, target_path, copy_function=_copy_file)
         else:
             target_path.parent.mkdir(exist_ok=True, parents=True)
-            # copy mtime, so we later know that when source_mtime == target_mtime, the file is not (yet) mutated.
-            _copy_file(source_path, target_path)
+            if source_path.suffix != ".py" and isfile(source_path) and _resolves_into_mutants_dir(target_path):
+                # A test can leave a link here. copy2 would follow it, even to a directory.
+                if target_path.is_symlink() or not target_path.is_dir():
+                    target_path.unlink(missing_ok=True)
+                else:
+                    _remove_copy_of_missing_path(target_path)  # a directory replaced by a file
+                source_stat = stat_of_source(source_path)
+                _copy_file(source_path, target_path)
+                source_index.set(source_path, SourceVersion(digest_of_file(target_path), source_stat))
+            else:
+                _copy_file(source_path, target_path)
+    source_index.save()
 
     for path in config().source_paths:
         if isdir(path):

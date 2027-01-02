@@ -17,7 +17,7 @@ _CTIME_SHOWS_EDITS = os.name != "nt"
 
 
 class SourceVersion(NamedTuple):
-    """What a source file was when its mutants were generated."""
+    """What a source file was when its mutants were generated, or a non-Python file when it was copied."""
 
     digest: str
     #: mtime, ctime, size and inode. Tools can set the mtime back after an edit, but not the ctime.
@@ -31,6 +31,14 @@ def stat_of_source(path: Path) -> tuple[int, int, int, int]:
 
 def digest_of_source(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def digest_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while block := file.read(2**20):  # a data file can be larger than the memory
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def target_path_identity(path: Path) -> str:
@@ -57,6 +65,7 @@ class SourceIndex:
     It is one small file, so that checking every source file takes little more than reading them.
     A source file without an entry gets its mutants generated again. So the entry must be removed
     before the generated file is overwritten, for the case that mutmut is stopped in between.
+    The same goes for the non-Python files in the source paths and their copies.
     """
 
     format_version = 1
@@ -179,7 +188,8 @@ class SourceIndex:
             stat = stat_of_source(source)
             if config().check_only_ctime and _CTIME_SHOWS_EDITS and stat == known.stat:
                 return True
-            if digest_of_source(source.read_bytes()) != known.digest:
+            digest = digest_of_source(source.read_bytes()) if source.suffix == ".py" else digest_of_file(source)
+            if digest != known.digest:
                 return False
         except OSError:
             return False

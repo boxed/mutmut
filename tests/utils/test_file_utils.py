@@ -13,6 +13,7 @@ import mutmut.utils.file_utils
 from mutmut.mutation.data import SourceFileMutationData
 from mutmut.mutation.source_index import SourceIndex
 from mutmut.mutation.source_index import SourceVersion
+from mutmut.mutation.source_index import digest_of_file
 from mutmut.mutation.source_index import digest_of_source
 from mutmut.mutation.source_index import stat_of_source
 from mutmut.mutation.source_index import target_path_identity
@@ -220,6 +221,241 @@ def test_copy_newer_than_its_source_is_kept(project):
 
     assert Path("mutants/src/mod.py").read_text() == "mutated code of x = 1\n"
     assert Path("mutants/src/data.json").read_text() == "written by a test"
+
+
+@pytest.mark.parametrize("seconds", [0, -10])
+def test_changed_data_file_that_is_not_newer_than_its_copy_is_copied_again(project, seconds):
+    Path("src").mkdir()
+    Path("src/data.json").write_text("[1]")
+    copy_src_dir()
+
+    Path("src/data.json").write_text("[2]")
+    mtime = os.stat("mutants/src/data.json").st_mtime_ns + seconds * 10**9
+    os.utime("src/data.json", ns=(mtime, mtime))
+    copy_src_dir()
+
+    assert Path("mutants/src/data.json").read_text() == "[2]"
+
+    # Only once: a checkout can write the same content to a new file.
+    Path("mutants/src/data.json").write_text("written by a test")
+    shutil.copy2("src/data.json", "new.json")
+    os.replace("new.json", "src/data.json")
+    copy_src_dir()
+
+    assert Path("mutants/src/data.json").read_text() == "written by a test"
+
+
+def test_digest_of_a_file_is_the_digest_of_its_content(tmp_path):
+    content = bytes(2**20) + b"more than one block"
+    (tmp_path / "data").write_bytes(content)
+
+    assert digest_of_file(tmp_path / "data") == digest_of_source(content)
+
+
+def test_changed_data_file_is_copied_again_when_the_mutants_directory_is_a_link(project, tmp_path_factory):
+    Path("src").mkdir()
+    Path("src/data.json").write_text("[1]")
+    Path("mutants").rmdir()
+    try:
+        Path("mutants").symlink_to(tmp_path_factory.mktemp("elsewhere"))
+    except OSError:
+        pytest.skip("creating symlinks is not allowed here")
+    copy_src_dir()
+
+    Path("src/data.json").write_text("[2]")
+    set_mtime("src/data.json", -10)
+    copy_src_dir()
+
+    assert Path("mutants/src/data.json").read_text() == "[2]"
+
+
+def test_touched_data_file_replaces_what_a_test_wrote_to_the_copy(project):
+    Path("src").mkdir()
+    Path("src/data.json").write_text("[1]")
+    copy_src_dir()
+    Path("mutants/src/data.json").write_text("written by a test")
+
+    set_mtime("src/data.json", 10)
+    copy_src_dir()
+
+    assert Path("mutants/src/data.json").read_text() == "[1]"
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_new_copy_of_a_data_file_replaces_a_link_that_a_test_left(project, link):
+    Path("src").mkdir()
+    Path("src/data.json").write_text("[1]")
+    copy_src_dir()
+    Path("mutants/src/data.json").unlink()
+    Path("other.json").write_text("not to be changed")
+    set_mtime("other.json", 10)
+    try:
+        link(Path("other.json").resolve(), "mutants/src/data.json")
+    except OSError:
+        pytest.skip("creating links is not allowed here")
+
+    Path("src/data.json").write_text("[2]")
+    copy_src_dir()
+
+    assert Path("mutants/src/data.json").read_text() == "[2]"
+    assert Path("other.json").read_text() == "not to be changed"
+
+
+def test_file_behind_a_directory_link_in_the_mutants_directory_is_left_alone(project, tmp_path_factory):
+    other = tmp_path_factory.mktemp("other") / "data.json"
+    other.write_text("not to be changed")
+    set_mtime(other, 10)
+    Path("src/data").mkdir(parents=True)
+    Path("src/data/data.json").write_text("[1]")
+    Path("mutants/src").mkdir()
+    try:
+        Path("mutants/src/data").symlink_to(other.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("creating symlinks is not allowed here")
+
+    copy_src_dir()
+
+    assert other.read_text() == "not to be changed"
+
+
+def test_directory_that_became_a_data_file_is_replaced(project):
+    Path("src/data").mkdir(parents=True)
+    Path("src/data/1.json").write_text("[1]")
+    copy_src_dir()
+
+    shutil.rmtree("src/data")
+    Path("src/data").write_text("[2]")
+    copy_src_dir()
+    assert Path("mutants/src/data").read_text() == "[2]"
+
+
+def test_changed_data_file_replaces_a_link_to_a_directory(project, tmp_path_factory):
+    source = Path("src/data")
+    source.parent.mkdir()
+    source.write_text("old")
+    copy_src_dir()
+    target = Path("mutants/src/data")
+    target.unlink()
+    other = tmp_path_factory.mktemp("other")
+    (other / "data").write_text("keep")
+    try:
+        target.symlink_to(other, target_is_directory=True)
+    except OSError:
+        pytest.skip("creating symlinks is not allowed here")
+
+    source.write_text("new")
+    set_mtime(source, -10)
+    copy_src_dir()
+    assert (other / "data").read_text() == "keep"
+    assert target.read_text() == "new"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+def test_an_indexed_file_replaced_by_a_pipe_is_not_read(project, monkeypatch):
+    source = Path("src/data")
+    source.parent.mkdir()
+    source.write_text("original")
+    copy_src_dir()
+    source.unlink()
+    os.mkfifo(source)
+    set_mtime(source, -10)
+
+    def fail_if_read(path):
+        pytest.fail(f"tried to read {path}")
+
+    monkeypatch.setattr(mutmut.mutation.source_index, "digest_of_file", fail_if_read)
+    monkeypatch.setattr(mutmut.utils.file_utils, "digest_of_file", fail_if_read)
+    copy_src_dir()
+
+
+def test_data_file_in_an_absolute_source_path_is_left_alone(project, tmp_path_factory):
+    """Joined to the mutants directory, an absolute path is still the path of the source file."""
+    data = tmp_path_factory.mktemp("outside") / "data.json"
+    data.write_text("[1]")
+    project.source_paths = [data.parent]
+
+    copy_src_dir()
+
+    assert data.read_text() == "[1]"
+
+
+@pytest.fixture
+def shared(project, tmp_path_factory):
+    """A source path like "../shared". Joined to the mutants directory, it is a directory of the project itself."""
+    path = Path("..", tmp_path_factory.mktemp("shared").name)
+    (path / "data.json").write_text("[1]")
+    project.source_paths = [path]
+    return path
+
+
+def test_newer_file_of_the_project_itself_is_left_alone(shared):
+    Path(shared.name).mkdir()
+    Path(shared.name, "data.json").write_text("not to be changed")
+    set_mtime(Path(shared.name, "data.json"), 10)
+
+    copy_src_dir()
+
+    assert Path(shared.name, "data.json").read_text() == "not to be changed"
+
+
+def test_read_only_file_of_the_project_itself_is_not_deleted(shared, monkeypatch):
+    def refuse(source, target):
+        raise PermissionError(target)
+
+    Path(shared.name).mkdir()
+    Path(shared.name, "data.json").write_text("not to be changed")
+    set_mtime(Path(shared.name, "data.json"), -10)
+
+    with monkeypatch.context() as patch, pytest.raises(PermissionError):
+        patch.setattr(mutmut.utils.file_utils, "_copy_file", refuse)
+        copy_src_dir()
+
+    assert Path(shared.name, "data.json").read_text() == "not to be changed"
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_data_file_is_copied_again_after_a_run_that_stopped_while_copying_it(project, monkeypatch, restored):
+    def stop_halfway(source, target):
+        target.write_text("[")
+        raise KeyboardInterrupt
+
+    Path("src").mkdir()
+    Path("src/data.json").write_text("[1]")
+    copy_src_dir()
+    os.replace("src/data.json", "backup.json")
+    Path("src/data.json").write_text("[2]")
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(mutmut.utils.file_utils, "_copy_file", stop_halfway)
+        copy_src_dir()
+
+    if restored:
+        os.replace("backup.json", "src/data.json")
+    copy_src_dir()
+
+    assert Path("mutants/src/data.json").read_text() == ("[1]" if restored else "[2]")
+
+
+def test_data_file_that_changes_while_it_is_copied_is_copied_again(project, monkeypatch):
+    def copy_and_edit(source, target):
+        # The original has the same contents before and after the copy.
+        source.write_text("[2]")
+        shutil.copy2(source, target)
+        source.write_text("[1]")
+        mtime = target.stat().st_mtime_ns
+        os.utime(source, ns=(mtime, mtime))
+
+    project.check_only_ctime = True
+    Path("src").mkdir()
+    Path("src/data.json").write_text("[1]")
+    with monkeypatch.context() as patch:
+        patch.setattr(mutmut.utils.file_utils, "_copy_file", copy_and_edit)
+        copy_src_dir()
+
+    target = Path("mutants/src/data.json")
+    assert target.read_text() == "[2]"
+    copy_src_dir()
+
+    assert target.read_text() == "[1]"
 
 
 def test_python_copy_as_old_as_its_source_is_copied_again(project):
