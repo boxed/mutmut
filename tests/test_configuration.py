@@ -471,12 +471,72 @@ disable_mutation_types = ["string.typo"]
         assert Path("test/") in config.also_copy
         assert Path("setup.cfg") in config.also_copy
         assert Path("pyproject.toml") in config.also_copy
+        assert Path("pytest.ini") in config.also_copy
+        assert Path(".pytest.ini") in config.also_copy
+        assert Path("pytest.toml") in config.also_copy
+        assert Path(".pytest.toml") in config.also_copy
+        assert Path("tox.ini") in config.also_copy
+        assert Path("conftest.py") in config.also_copy
         assert Path("uv.lock") in config.also_copy
         assert Path("poetry.lock") in config.also_copy
         assert Path("Pipfile.lock") in config.also_copy
         assert Path("pdm.lock") in config.also_copy
         assert Path("manage.py") in config.also_copy
         assert Path("pyrefly.toml") in config.also_copy
+
+    @pytest.mark.parametrize(
+        "name, content",
+        [
+            ("pytest.ini", ""),
+            (".pytest.ini", ""),
+            ("pytest.toml", ""),
+            ("tox.ini", "[pytest]\n"),
+            ("setup.cfg", "[tool:pytest]\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ],
+        ids=["pytest.ini", ".pytest.ini", "pytest.toml", "tox.ini", "setup.cfg", "pyproject.toml"],
+    )
+    def test_conftest_is_not_copied_when_pytest_takes_its_config_from_above(
+        self, in_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch, name: str, content: str
+    ):
+        """pytest then loads the conftest.py of the project directory, and would load the copy as well."""
+        (in_tmp_dir / name).write_text(content)
+        project = in_tmp_dir / "packages" / "project"
+        (project / "src").mkdir(parents=True)
+        monkeypatch.chdir(project)
+
+        assert Path("conftest.py") not in _load_config().also_copy
+
+    @pytest.mark.parametrize(
+        "name, content",
+        [
+            ("tox.ini", "[tox]\n"),
+            ("setup.cfg", "[metadata]\n"),
+            ("pyproject.toml", "[tool.ruff]\n"),
+            ("pyproject.toml", "not toml ["),
+        ],
+        ids=["tox.ini", "setup.cfg", "pyproject.toml", "pyproject.toml that cannot be read"],
+    )
+    def test_conftest_is_copied_when_the_file_above_does_not_configure_pytest(
+        self, in_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch, name: str, content: str
+    ):
+        (in_tmp_dir / name).write_text(content)
+        project = in_tmp_dir / "packages" / "project"
+        (project / "src").mkdir(parents=True)
+        monkeypatch.chdir(project)
+
+        assert Path("conftest.py") in _load_config().also_copy
+
+    def test_conftest_is_copied_when_the_project_has_a_pytest_config_of_its_own(
+        self, in_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        (in_tmp_dir / "pytest.ini").write_text("")
+        project = in_tmp_dir / "packages" / "project"
+        (project / "src").mkdir(parents=True)
+        (project / "tox.ini").write_text("[pytest]\n")
+        monkeypatch.chdir(project)
+
+        assert Path("conftest.py") in _load_config().also_copy
 
 
 class TestMutantsDirConfig:

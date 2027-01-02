@@ -7,6 +7,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from configparser import ConfigParser
+from configparser import Error as ConfigParserError
 from configparser import NoOptionError
 from configparser import NoSectionError
 from dataclasses import dataclass
@@ -192,6 +193,48 @@ def _validate_mutants_dir_overlap(mutants_dir: Path, source_paths: list[Path], a
             )
 
 
+_PYTEST_CONFIG_FILES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+
+
+def _configures_pytest(path: Path) -> bool:
+    """Whether pytest takes the file at ``path`` as its config file."""
+    if not path.is_file():
+        return False
+    if path.name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"):
+        return True
+    try:
+        if path.name == "pyproject.toml":
+            if sys.version_info >= (3, 11):
+                from tomllib import loads
+            else:
+                # noinspection PyPackageRequirements
+                from toml import loads
+            tool = loads(path.read_text("utf-8")).get("tool")
+            return isinstance(tool, dict) and "pytest" in tool
+        config_parser = ConfigParser()
+        config_parser.read(path, encoding="utf-8")
+        return config_parser.has_section("pytest" if path.name == "tox.ini" else "tool:pytest")
+    except (OSError, ValueError, ConfigParserError):
+        return False
+
+
+def _pytest_config_is_above_the_project() -> bool:
+    """pytest then loads the ``conftest.py`` of the project directory itself, and would load a copy of it as well."""
+    project = Path.cwd().resolve()
+    for directory in (project, *project.parents):
+        if any(_configures_pytest(directory / name) for name in _PYTEST_CONFIG_FILES):
+            return directory != project
+    return False
+
+
 def _load_config() -> Config:
     s = _config_reader()
 
@@ -257,6 +300,12 @@ def _load_config() -> Config:
             Path("test/"),
             Path("setup.cfg"),
             Path("pyproject.toml"),
+            Path("pytest.ini"),
+            Path(".pytest.ini"),
+            Path("pytest.toml"),
+            Path(".pytest.toml"),
+            Path("tox.ini"),
+            *([] if _pytest_config_is_above_the_project() else [Path("conftest.py")]),
             Path("uv.lock"),
             Path("poetry.lock"),
             Path("Pipfile.lock"),
