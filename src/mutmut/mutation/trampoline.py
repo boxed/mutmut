@@ -386,12 +386,14 @@ def wrap_in_trampoline(
         def update_defaults() -> None:
             # The wrapper hands on every argument, so the mutant never uses its own defaults. A mutant
             # that changes a default only has an effect if the wrapper has the default of the mutant.
+            # inspect.signature() follows __wrapped__, which has to show the same defaults.
             source: Any = decorated_func
             target = find_target(_mutant_under_test)
             if target is not None and target is not mutants_dict["_mutmut_orig"]:
                 source = getattr(target, "__func__", target)  # of a classmethod, which is bound
             wrapper.__defaults__ = source.__defaults__
             wrapper.__kwdefaults__ = source.__kwdefaults__
+            wrapper.__wrapped__ = source
 
         def on_complete() -> None:
             # The first name is that of a mutant, if there is one: the original comes last.

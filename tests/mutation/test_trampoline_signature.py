@@ -15,6 +15,7 @@ from types import ModuleType
 import pytest
 
 import mutmut.mutation.trampoline
+from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.trampoline import MutantDict
 from mutmut.mutation.trampoline import set_mutant_under_test
 from mutmut.mutation.trampoline import wrap_in_trampoline
@@ -346,3 +347,42 @@ def test_mutants_of_defaults_are_killed(tmp_path, isolation):
     assert survived == {"x_default_not_used__mutmut_1"}
     assert set(exit_codes.values()) == {0, 1}
     assert len(exit_codes) == 9
+
+
+@pytest.fixture
+def page():
+    """`page` of a mutated module. Mutant 1 has `number=2`, and mutant 3 changes the body."""
+    mutated = mutate_file_contents("test.py", "def page(number=1, size=20):\n    return (number, size)\n")
+    assert mutated.mutant_names[0] == "x_page__mutmut_1"
+    set_mutant_under_test("")
+    namespace = {"__name__": "signature_test_module"}
+    exec(mutated.code, namespace)
+    yield namespace["page"]
+    set_mutant_under_test("")
+
+
+def test_signature_shows_the_default_of_the_active_mutant(page):
+    set_mutant_under_test("signature_test_module.x_page__mutmut_1")
+
+    assert page() == (2, 20)
+    assert str(inspect.signature(page)) == "(number=2, size=20)"
+
+
+def test_call_with_the_defaults_of_the_signature_runs_the_mutant(page):
+    """What a command line or web framework does: read the parameters, fill in the defaults, call."""
+    set_mutant_under_test("signature_test_module.x_page__mutmut_1")
+
+    arguments = {name: parameter.default for name, parameter in inspect.signature(page).parameters.items()}
+
+    assert page(**arguments) == (2, 20)
+
+
+def test_signature_is_that_of_the_source_without_a_mutant_of_a_default(page):
+    assert str(inspect.signature(page)) == "(number=1, size=20)"
+
+    set_mutant_under_test("signature_test_module.x_page__mutmut_1")
+    set_mutant_under_test("")
+    assert str(inspect.signature(page)) == "(number=1, size=20)"
+
+    set_mutant_under_test("signature_test_module.x_page__mutmut_3")
+    assert str(inspect.signature(page)) == "(number=1, size=20)"
